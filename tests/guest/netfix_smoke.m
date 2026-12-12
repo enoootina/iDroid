@@ -556,6 +556,19 @@ int main(int argc,char **argv) {
         int h2=https(@"https://www.apple.com/",NO);
         int h3=https(@"https://apps.apple.com/us/",NO);
         int network=direct && udp && dns && apple && store && h1 && h2 && h3;
+        // Require a second successful round before calling the external network
+        // smoke stable. A first failure remains a failure; do not retry it away.
+        if(network) {
+            puts("NETFIX phase=network-repeat");
+            int d2=libc_and_tcp("example.com");
+            int a2=libc_and_tcp("www.apple.com");
+            int s2=libc_and_tcp("apps.apple.com");
+            int h4=https(@"https://example.com/",NO);
+            int h5=https(@"https://www.apple.com/",NO);
+            int h6=https(@"https://apps.apple.com/us/",NO);
+            network &= d2 && a2 && s2 && h4 && h5 && h6;
+            printf("NETFIX_NETWORK_REPEAT %s\n",network?"PASS":"FAIL");
+        } else puts("NETFIX_NETWORK_REPEAT NOT_RUN (first round failed)");
         printf("NETFIX_NETWORK %s\n",network?"PASS":"FAIL");
 
         puts("NETFIX phase=resolver-control");
