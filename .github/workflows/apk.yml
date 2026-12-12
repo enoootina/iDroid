@@ -29,6 +29,8 @@ permissions:
 
 jobs:
   build:
+    # The control branch is a Linux guest-test experiment, not an APK candidate.
+    if: ${{ github.head_ref != 'netfix-upstream-control' && github.ref_name != 'netfix-upstream-control' }}
     runs-on: xcode-27
     timeout-minutes: 120
     env:

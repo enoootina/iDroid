@@ -47,6 +47,20 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
 
+// Control-run instrumentation only. Log syscall outcomes and byte counts
+// for the resolver and the synthetic probe; never log addresses or payloads.
+void control_ipc_result(const char* op, int fd, Sys result) {
+  if (!log_on(Log::kMissing)) return;
+  std::string_view name(g_exe_path);
+  const char* role = name.ends_with("/mDNSResponder") ? "daemon" :
+                     name.ends_with("/netfix_smoke") ? "probe" : nullptr;
+  if (!role || result.err == d::EAGAIN_) return;
+  static std::atomic<unsigned> count{0};
+  if (count.fetch_add(1, std::memory_order_relaxed) >= 160) return;
+  logf("NETFIX IPC role=%s op=%s fd=%d errno=%d result=%llu",
+       role, op, fd, result.err, static_cast<unsigned long long>(result.err ? 0 : result.v0));
+}
+
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
 // Linux allocates its unique local address (autobind). Its queue and address therefore
 // follow the socket through dup and fork without another descriptor to close or inherit.
@@ -758,6 +772,28 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // A launchd-provided pathname socket is a real Unix stream listener.
+  // Its identity and listener state must not be reported as zero: callers
+  // (including service activation consumers) may reject that descriptor.
+  // Keep the existing behavior for other local options and inert controls.
+  if (domain == AF_UNIX && !is_inert_ctl(fd) && level == 0xffff &&
+      (opt == 2 || opt == 0x1007 || opt == 0x1008)) {
+    if (!get) return Sys::fail(d::ENOPROTOOPT_);
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
+    int value = 0;
+    socklen_t size = sizeof value;
+    int native = opt == 2 ? SO_ACCEPTCONN : opt == 0x1007 ? SO_ERROR : SO_TYPE;
+    if (getsockopt(fd, SOL_SOCKET, native, &value, &size) < 0)
+      return Sys::fail(d::err(errno));
+    if (native == SO_ERROR && value) value = d::err(value);
+    if (native == SO_TYPE && value == SOCK_SEQPACKET) value = 5; // Darwin SOCK_SEQPACKET
+    memcpy(gp<void>(a[3]), &value, sizeof value);
+    *len = sizeof value;
+    return Sys::ok();
+  }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
     // Local socket pairs and inert control sockets have advisory options.
@@ -873,7 +909,9 @@ bool ipv4_route() {
   dst.sin_port = htons(80);
   dst.sin_addr.s_addr = htonl(0xc0000201);
   bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  int saved = ok ? 0 : errno;
   close(fd);
+  errno = saved;
   return ok;
 }
 
@@ -913,6 +951,18 @@ Sys necp_action(const uint64_t* a) {
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
       bool up = ipv4_route();
+      int route_error = up ? 0 : errno;
+      if (log_on(Log::kMissing)) {
+        static std::atomic<unsigned> samples{0};
+        unsigned n = samples.fetch_add(1, std::memory_order_relaxed);
+        if (n < 32)
+          logf("NETFIX PATH action=%u up=%d errno=%d", static_cast<unsigned>(a[1]), up, route_error);
+        else if (!up) {
+          static std::atomic<unsigned> failures{0};
+          if (failures.fetch_add(1, std::memory_order_relaxed) < 32)
+            logf("NETFIX PATH action=%u up=%d errno=%d", static_cast<unsigned>(a[1]), up, route_error);
+        }
+      }
       Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
@@ -1253,6 +1303,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         else if (done) *out = Sys::ok();
         else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(fd, addr, connect_socket(fd, addr));
       }
+      control_ipc_result(n == B_bind ? "bind" : "connect", fd, *out);
       return true;
     }
     case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
@@ -1306,10 +1357,17 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         return true;
       }
       *out = socket_message(fd, a[1], message_flags(a[2]), recv);
+      control_ipc_result(recv ? "recvmsg" : "sendmsg", fd, *out);
       return true;
     }
-    case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
-    case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;
+    case B_listen:
+      *out = listen_socket(fd, static_cast<int>(a[1]));
+      control_ipc_result("listen", fd, *out);
+      return true;
+    case B_accept: case B_accept_nocancel:
+      *out = accept_socket(fd, a[1], a[2]);
+      control_ipc_result("accept", fd, *out);
+      return true;
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);

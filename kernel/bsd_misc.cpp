@@ -9,6 +9,13 @@
 #include <cstdio>
 #include <sys/syscall.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/random.h>
+#include <poll.h>
+#include <cstddef>
+#include <string_view>
 
 #include <atomic>
 #include <cstring>
@@ -20,8 +27,13 @@
 #include "log.h"
 #include "proc.h"
 #include "shm.h"
+#include "signals.h"
+#include "torch.h"
+#include "vm.h"
 #include "trap.h"
 #include "gen/trap_names.inc"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -150,22 +162,306 @@ PersonaTable* personas() {
 // duplicate at a high descriptor; another process takes it over with pidfd_getfd (or, if
 // that is refused, reopens it through /proc, which works for files).
 struct Fileport { int32_t host_pid; int32_t fd; };
+// Experimental sender-mediated transport for launchd's named Unix listeners.
+// These entries never recycle within a boot. A repeated export of the same
+// open socket reuses its retained duplicate, avoiding per-activation leaks.
+constexpr uint64_t kSocketExport = uint64_t{1} << 63;
+constexpr unsigned kSocketExports = 256;
+constexpr socklen_t kBrokerAddrLen = offsetof(sockaddr_un, sun_path) + 17;
+struct SocketExport {
+  int fd;
+  uint64_t dev, ino;
+  uint8_t token[16];
+};
 struct FileportTable {
   shm::Lock lock;
   uint32_t n;
   Fileport f[4096];
+  int32_t broker_pid;
+  sockaddr_un broker_address;
+  uint32_t exported;
+  SocketExport sockets[kSocketExports];
 };
+static_assert(sizeof(FileportTable) <= 64 * 1024, "proc shared fileports slot");
 FileportTable* fileports() {
   static FileportTable* t;
   if (!t) t = static_cast<FileportTable*>(proc::shared_slot("fileports", sizeof(FileportTable)));
   return t;
 }
 
+// Observe only the actual fileport path of the launchd/activation experiment.
+void fileport_trace(const char* stage, int value, int error, int kind) {
+  if (!log_on(Log::kMissing)) return;
+  std::string_view path(g_exe_path);
+  const char* role = path.ends_with("/launchd") ? "launchd" :
+                     path.ends_with("/mDNSResponder") ? "mdns" :
+                     path.ends_with("/netfix_smoke") ? "probe" : nullptr;
+  if (!role) return;
+  static std::atomic<unsigned> count{0};
+  if (count.fetch_add(1, std::memory_order_relaxed) >= 160) return;
+  logf("NETFIX FILEPORT role=%s stage=%s value=%d errno=%d kind=%d", role, stage, value, error, kind);
+}
+
+int fileport_kind(int fd) {
+  struct stat st{};
+  return fstat(fd, &st) == 0 ? (S_ISSOCK(st.st_mode) ? 1 : S_ISREG(st.st_mode) ? 2 : 3) : 0;
+}
+
+// The broker only exports a socket explicitly made into a Mach fileport by
+// launchd. It does not expose a PID/fd lookup service. Its address and tokens
+// live in the internal shared arena, not the guest address space.
+struct BrokerRequest {
+  uint32_t index;
+  uint8_t token[16];
+};
+std::atomic<int> g_fileport_broker{-1};
+
+bool broker_address(sockaddr_un* addr) {
+  memset(addr, 0, sizeof *addr);
+  addr->sun_family = AF_UNIX;
+  ssize_t n;
+  do { n = getrandom(addr->sun_path + 1, 16, 0); } while (n < 0 && errno == EINTR);
+  if (n == 16) return true;
+  if (n >= 0) errno = EIO;
+  return false;
+}
+
+bool named_unix_listener(int fd) {
+  int domain = 0, type = 0, listening = 0;
+  socklen_t len = sizeof(int);
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) || domain != AF_UNIX)
+    return false;
+  len = sizeof(int);
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM)
+    return false;
+  len = sizeof(int);
+  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) || !listening)
+    return false;
+  sockaddr_un addr{};
+  len = sizeof addr;
+  return !getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) &&
+         len > offsetof(sockaddr_un, sun_path) + 1 && addr.sun_path[0] != 0;
+}
+
+bool same_export(int fd, const SocketExport& entry) {
+  struct stat st{};
+  return fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_dev) == entry.dev &&
+         static_cast<uint64_t>(st.st_ino) == entry.ino && named_unix_listener(fd);
+}
+
+void* fileport_broker_main(void* opaque) {
+  auto* table = static_cast<FileportTable*>(opaque);
+  const int server = g_fileport_broker.load();
+  for (;;) {
+    BrokerRequest req{};
+    sockaddr_un from{};
+    iovec iov{&req, sizeof req};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(4*sizeof(int))]{};
+    msghdr m{};
+    m.msg_name = &from; m.msg_namelen = sizeof from;
+    m.msg_iov = &iov; m.msg_iovlen = 1;
+    m.msg_control = control; m.msg_controllen = sizeof control;
+    ssize_t n = recvmsg(server, &m, MSG_CMSG_CLOEXEC);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return nullptr;
+    }
+    struct ucred cred{};
+    bool authenticated = false, unwanted = false;
+    for (cmsghdr* h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m,h)) {
+      if (h->cmsg_level != SOL_SOCKET) { unwanted = true; continue; }
+      if (h->cmsg_type == SCM_CREDENTIALS && h->cmsg_len == CMSG_LEN(sizeof cred)) {
+        memcpy(&cred, CMSG_DATA(h), sizeof cred);
+        authenticated = true;
+      } else if (h->cmsg_type == SCM_RIGHTS && h->cmsg_len >= CMSG_LEN(0)) {
+        size_t count = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < count; ++i) {
+          int fd; memcpy(&fd, CMSG_DATA(h)+i*sizeof(int), sizeof fd); close(fd);
+        }
+        unwanted = true;
+      } else unwanted = true;
+    }
+    if (n != sizeof req || (m.msg_flags & (MSG_TRUNC|MSG_CTRUNC)) || unwanted ||
+        !authenticated || cred.uid != getuid() || cred.pid <= 0 ||
+        proc::guest_pid_of(cred.pid) <= 0 ||
+        m.msg_namelen != kBrokerAddrLen || from.sun_family != AF_UNIX || from.sun_path[0])
+      continue;
+    // The request is generated only after the receiver's Mach send right
+    // has been checked. The random per-export capability authenticates it.
+    int sendfd = -1;
+    {
+      shm::Hold hold(table->lock);
+      if (req.index < table->exported) {
+        const auto& entry = table->sockets[req.index];
+        if (!memcmp(req.token, entry.token, sizeof req.token) && same_export(entry.fd, entry))
+          sendfd = fcntl(entry.fd, F_DUPFD_CLOEXEC, 0);
+      }
+    }
+    if (sendfd < 0) continue;
+    char ack = 'F';
+    iovec riov{&ack, 1};
+    alignas(cmsghdr) char rights[CMSG_SPACE(sizeof(int))]{};
+    msghdr reply{};
+    reply.msg_name = &from; reply.msg_namelen = m.msg_namelen;
+    reply.msg_iov = &riov; reply.msg_iovlen = 1;
+    reply.msg_control = rights; reply.msg_controllen = sizeof rights;
+    auto* h = CMSG_FIRSTHDR(&reply);
+    h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS;
+    h->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(h), &sendfd, sizeof sendfd);
+    sendmsg(server, &reply, MSG_DONTWAIT | MSG_NOSIGNAL);
+    close(sendfd);
+  }
+}
+
+// Called with the table lock. Only launchd starts the broker. A child
+// must not keep the inherited receiving endpoint alive.
+void close_inherited_fileport_broker() {
+  int fd = g_fileport_broker.exchange(-1);
+  if (fd >= 0) close(fd);
+}
+
+bool start_fileport_broker(FileportTable* table) {
+  if (table->broker_pid == getpid() && g_fileport_broker.load() >= 0) return true;
+  sockaddr_un addr{};
+  if (!broker_address(&addr)) return false;
+  int sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) return false;
+  int server = fcntl(sock, F_DUPFD_CLOEXEC, 1900);
+  int e = errno;
+  close(sock);
+  if (server < 0) { errno = e; return false; }
+  int on = 1;
+  if (setsockopt(server, SOL_SOCKET, SO_PASSCRED, &on, sizeof on) ||
+      bind(server, reinterpret_cast<sockaddr*>(&addr), kBrokerAddrLen)) {
+    e = errno; close(server); errno = e; return false;
+  }
+  int rc = pthread_atfork(nullptr, nullptr, close_inherited_fileport_broker);
+  if (rc) { close(server); errno = rc; return false; }
+  g_fileport_broker.store(server);
+  pthread_t thread{};
+  rc = create_host_thread(&thread, nullptr, fileport_broker_main, table);
+  if (rc) {
+    g_fileport_broker.store(-1);
+    close(server); errno = rc; return false;
+  }
+  pthread_detach(thread);
+  table->broker_address = addr;
+  table->broker_pid = getpid();
+  return true;
+}
+
+Sys export_launchd_listener(FileportTable* table, int fd, uint64_t name_out) {
+  if (!vm::range_in_guest(name_out, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+  if (torch::is_writable_fd(fd)) return Sys::fail(d::EPERM_);
+  struct stat st{};
+  if (fstat(fd, &st) < 0) return Sys::fail(d::err(errno));
+  unsigned index;
+  {
+    shm::Hold hold(table->lock);
+    if (!start_fileport_broker(table)) return Sys::fail(d::err(errno));
+    for (index = 0; index < table->exported; ++index)
+      if (same_export(fd, table->sockets[index]) &&
+          same_export(table->sockets[index].fd, table->sockets[index])) break;
+    if (index == table->exported) {
+      if (index >= kSocketExports) return Sys::fail(d::ENOMEM_);
+      auto& entry = table->sockets[index];
+      ssize_t n = getrandom(entry.token, sizeof entry.token, 0);
+      if (n != sizeof entry.token) return Sys::fail(d::err(n < 0 ? errno : EIO));
+      entry.fd = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
+      if (entry.fd < 0) return Sys::fail(d::err(errno));
+      entry.dev = static_cast<uint64_t>(st.st_dev);
+      entry.ino = static_cast<uint64_t>(st.st_ino);
+      ++table->exported;
+    }
+  }
+  uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, kSocketExport | index);
+  memcpy(gp<uint8_t>(name_out), &name, sizeof name);
+  fileport_trace("socketexport", static_cast<int>(index), 0, 1);
+  return Sys::ok(0);
+}
+
+int receive_launchd_listener(FileportTable* table, uint64_t index) {
+  BrokerRequest req{};
+  sockaddr_un server{};
+  SocketExport entry{};
+  int32_t owner;
+  {
+    shm::Hold hold(table->lock);
+    if (index >= table->exported || index >= kSocketExports || table->broker_pid <= 0) {
+      errno = EINVAL; return -1;
+    }
+    entry = table->sockets[index];
+    owner = table->broker_pid;
+    server = table->broker_address;
+    req.index = static_cast<uint32_t>(index);
+    memcpy(req.token, entry.token, sizeof req.token);
+  }
+  if (owner == getpid()) {
+    if (!same_export(entry.fd, entry)) { errno = EBADF; return -1; }
+    return fcntl(entry.fd, F_DUPFD, 0);
+  }
+  sockaddr_un local{};
+  if (!broker_address(&local)) return -1;
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return -1;
+  int result = -1, error = 0;
+  do {
+    if (bind(fd, reinterpret_cast<sockaddr*>(&local), kBrokerAddrLen) ||
+        connect(fd, reinterpret_cast<sockaddr*>(&server), kBrokerAddrLen)) { error = errno; break; }
+    if (send(fd, &req, sizeof req, MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof req) {
+      error = errno ? errno : EIO; break;
+    }
+    pollfd ready{fd, POLLIN, 0};
+    int r = poll(&ready, 1, 3000);
+    if (r <= 0 || !(ready.revents & POLLIN)) { error = r < 0 ? errno : ETIMEDOUT; break; }
+    char ack = 0;
+    iovec iov{&ack, 1};
+    alignas(cmsghdr) char control[CMSG_SPACE(4*sizeof(int))]{};
+    msghdr m{};
+    m.msg_iov = &iov; m.msg_iovlen = 1;
+    m.msg_control = control; m.msg_controllen = sizeof control;
+    ssize_t n = recvmsg(fd, &m, MSG_CMSG_CLOEXEC);
+    if (n < 0) { error = errno; break; }
+    int count = 0;
+    for (cmsghdr* h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m,h)) {
+      if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS ||
+          h->cmsg_len < CMSG_LEN(0)) continue;
+      size_t nfds = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      for (size_t i = 0; i < nfds; ++i) {
+        int received; memcpy(&received, CMSG_DATA(h)+i*sizeof(int), sizeof received);
+        if (!count++) result = received;
+        else close(received);
+      }
+    }
+    if (n != 1 || ack != 'F' || count != 1 || (m.msg_flags & (MSG_TRUNC|MSG_CTRUNC)) ||
+        !same_export(result, entry)) {
+      if (result >= 0) close(result);
+      result = -1; error = EIO; break;
+    }
+    if (fcntl(result, F_SETFD, 0) < 0) {
+      error = errno; close(result); result = -1; break;
+    }
+  } while (false);
+  close(fd);
+  if (result < 0) errno = error ? error : EIO;
+  return result;
+}
+
 Sys fileport_makeport(int fd, uint64_t name_out) {
   FileportTable* t = fileports();
   if (!t) return Sys::fail(d::ENOMEM_);
+  // Scope the new transport to the actual launchd listener activation case.
+  if (proc::self_pid() == 1 && std::string_view(g_exe_path) == "/sbin/launchd" &&
+      named_unix_listener(fd))
+    return export_launchd_listener(t, fd, name_out);
   int keep = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
-  if (keep < 0) return Sys::fail(d::err(errno));
+  if (keep < 0) {
+    int e = errno;
+    fileport_trace("duplicate", -1, e, 0);
+    return Sys::fail(d::err(e));
+  }
+  fileport_trace("duplicate", keep, 0, fileport_kind(keep));
   uint32_t idx;
   {
     shm::Hold h(t->lock);
@@ -179,8 +475,20 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
 
 Sys fileport_makefd(uint32_t name) {
   uint64_t idx = 0;
-  if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
+  if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) {
+    fileport_trace("lookup", -1, EINVAL, 0);
+    return Sys::fail(d::EINVAL_);
+  }
   FileportTable* t = fileports();
+  if (!t) return Sys::fail(d::ENOMEM_);
+  if (idx & kSocketExport) {
+    uint32_t rights = 0;
+    if (ipc::port_type(name, &rights) || !(rights & ipc::TYPE_SEND)) return Sys::fail(d::EPERM_);
+    int fd = receive_launchd_listener(t, idx & ~kSocketExport);
+    int e = fd < 0 ? errno : 0;
+    fileport_trace("socketimport", fd, e, fd >= 0 ? fileport_kind(fd) : 0);
+    return fd < 0 ? Sys::fail(d::err(e)) : Sys::ok(static_cast<uint64_t>(fd));
+  }
   Fileport fp;
   {
     shm::Hold h(t->lock);
@@ -189,17 +497,27 @@ Sys fileport_makefd(uint32_t name) {
   int fd = -1;
   if (fp.host_pid == getpid()) {
     fd = fcntl(fp.fd, F_DUPFD, 0);
+    int e = fd < 0 ? errno : 0;
+    fileport_trace("sameprocess", fd, e, fd >= 0 ? fileport_kind(fd) : 0);
+    if (fd < 0) errno = e;
   } else {
     int pfd = static_cast<int>(syscall(SYS_pidfd_open, fp.host_pid, 0));
+    int pe = pfd < 0 ? errno : 0;
+    fileport_trace("pidfdopen", pfd, pe, 0);
     if (pfd >= 0) {
       fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
+      int e = fd < 0 ? errno : 0;
       close(pfd);
+      fileport_trace("pidfdgetfd", fd, e, fd >= 0 ? fileport_kind(fd) : 0);
     }
     if (fd < 0) {
       char p[64];
       snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);
       fd = open(p, O_RDWR);
       if (fd < 0) fd = open(p, O_RDONLY);
+      int e = fd < 0 ? errno : 0;
+      fileport_trace("procreopen", fd, e, fd >= 0 ? fileport_kind(fd) : 0);
+      if (fd < 0) errno = e;
     }
   }
   if (fd < 0) {
