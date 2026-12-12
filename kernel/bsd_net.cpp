@@ -618,6 +618,18 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       if (index) append_if(index);
       continue;
     }
+    // Linux delivers the received IPv4 TTL as an int; XNU delivers one byte
+    // under IP_RECVTTL (24). Never invent a TTL for a converted Unix socket.
+    if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL &&
+        c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+      int ttl;
+      memcpy(&ttl, CMSG_DATA(c), sizeof ttl);
+      if (ttl >= 0 && ttl <= 255) {
+        uint8_t value = static_cast<uint8_t>(ttl);
+        append(IPPROTO_IP, 24, &value, sizeof value);
+      }
+      continue;
+    }
     if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO &&
         c->cmsg_len >= CMSG_LEN(20)) {
       struct { in6_addr addr; uint32_t index; } info{};
@@ -964,6 +976,24 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     if (size && device[0]) return Sys::fail(d::ENOPROTOOPT_);
     return Sys::ok();  // verified equivalent host socket state, no policy change
   }
+  // Darwin IPV6_USE_MIN_MTU: the explicit enable/disable modes can use
+  // Linux's per-socket IPv6 MTU cap. Do not equate the Darwin default (-1)
+  // multicast policy or its readback with Linux's connected path-MTU query.
+  if (level == IPPROTO_IPV6 && opt == 42) {
+    if (get || domain != AF_INET6) return Sys::fail(d::ENOPROTOOPT_);
+    if (a[4] != sizeof(int)) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
+    int enabled;
+    memcpy(&enabled, gp<void>(a[3]), sizeof enabled);
+    if (enabled != 0 && enabled != 1) return Sys::fail(d::ENOPROTOOPT_);
+    int type = 0;
+    socklen_t len = sizeof type;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0)
+      return Sys::fail(d::err(errno));
+    if (type != SOCK_DGRAM) return Sys::fail(d::ENOPROTOOPT_);
+    int mtu = enabled ? 1280 : 0;
+    return host(setsockopt(fd, IPPROTO_IPV6, IPV6_MTU, &mtu, sizeof mtu));
+  }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
   bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
@@ -1008,6 +1038,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 4: opt = IP_TTL; break;
       case 7: opt = kHostRecvDst; break;  // IP_RECVDSTADDR
       case 20: opt = IP_PKTINFO; break;   // IP_RECVIF
+      case 24: opt = IP_RECVTTL; break;   // IP_RECVTTL; native IPv4 only
       case 10: opt = IP_MULTICAST_TTL; break;
       case 11: opt = IP_MULTICAST_LOOP; break;
       default: return Sys::fail(d::ENOPROTOOPT_);
@@ -1028,6 +1059,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 27: opt = IPV6_V6ONLY; break;
       case 36: opt = IPV6_TCLASS; break;
       case 61: opt = IPV6_RECVPKTINFO; break;
+      case 62: opt = IPV6_DONTFRAG; break;
       case 37: opt = IPV6_RECVHOPLIMIT; break;
       case 10: opt = IPV6_MULTICAST_HOPS; break;
       case 11: opt = IPV6_MULTICAST_LOOP; break;
