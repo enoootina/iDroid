@@ -4,6 +4,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
 #include <netdb.h>
 #include <poll.h>
 #include <stdio.h>
@@ -75,14 +77,29 @@ static int libc_and_tcp(const char *host) {
     return dns && tcp;
 }
 
-static int https(NSString *url) {
+// Do not follow redirects when measuring a particular authentication host.
+// No custom authentication-challenge handler: Foundation uses normal trust.
+@interface NetFixNoRedirect : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation NetFixNoRedirect
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+    newRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)session; (void)task; (void)response; (void)request;
+    completionHandler(nil);
+}
+@end
+
+static int https(NSString *url, BOOL endpointOnly) {
     NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.HTTPCookieStorage=nil;
+    cfg.HTTPShouldSetCookies=NO;
     cfg.URLCredentialStorage=nil;
     cfg.URLCache=nil;
     cfg.timeoutIntervalForRequest=15;
     cfg.timeoutIntervalForResource=20;
-    NSURLSession *session=[NSURLSession sessionWithConfiguration:cfg];
+    NSURLSession *session=endpointOnly ? [NSURLSession sessionWithConfiguration:cfg delegate:[NetFixNoRedirect new] delegateQueue:nil] : [NSURLSession sessionWithConfiguration:cfg];
     dispatch_semaphore_t finished=dispatch_semaphore_create(0);
     __block NSInteger status=0;
     __block NSInteger code=0;
@@ -94,15 +111,49 @@ static int https(NSString *url) {
         (void)data;
         if([response isKindOfClass:NSHTTPURLResponse.class]) status=((NSHTTPURLResponse *)response).statusCode;
         code=error ? error.code : 0;
-        ok=!error && status>=200 && status<400;
+        BOOL correctHost=[response.URL.host.lowercaseString isEqualToString:request.URL.host.lowercaseString] &&
+                         [response.URL.scheme.lowercaseString isEqualToString:@"https"];
+        // A 401/403/404/405 can be normal for a credential-free HEAD. It is
+        // evidence of an HTTP response, not successful authentication.
+        ok=!error && (endpointOnly ? correctHost && status>=100 && status<=599 : status>=200 && status<400);
         dispatch_semaphore_signal(finished);
       }];
     [task resume];
     long waited=dispatch_semaphore_wait(finished,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC));
     if(waited) { [task cancel]; [session invalidateAndCancel]; printf("NETFIX https host=%s timeout\n",request.URL.host.UTF8String); return 0; }
-    printf("NETFIX https host=%s ok=%d status=%ld error=%ld\n",request.URL.host.UTF8String,ok,(long)status,(long)code);
+    printf("NETFIX %s host=%s ok=%d status=%ld error=%ld\n",endpointOnly?"auth-transport":"https",request.URL.host.UTF8String,ok,(long)status,(long)code);
     [session finishTasksAndInvalidate];
     return ok;
+}
+
+// Credential-free lookup in the normal mobile bootstrap namespace. This tests
+// reachability of a registered Mach service, not its privileged methods or an account.
+// Access denial can be a probe entitlement limitation, and is never treated as success.
+static int account_service(const char *name) {
+    typedef kern_return_t (*lookup_fn)(mach_port_t, const char *, mach_port_t *);
+    lookup_fn lookup=(lookup_fn)dlsym(RTLD_DEFAULT,"bootstrap_look_up");
+    if(!lookup) {
+        printf("NETFIX auth-service name=%s unavailable=bootstrap_look_up\n",name);
+        return 0;
+    }
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block kern_return_t result=KERN_FAILURE;
+    __block BOOL found=NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        mach_port_t bootstrap=MACH_PORT_NULL, service=MACH_PORT_NULL;
+        result=task_get_special_port(mach_task_self(),TASK_BOOTSTRAP_PORT,&bootstrap);
+        if(result==KERN_SUCCESS && MACH_PORT_VALID(bootstrap)) result=lookup(bootstrap,name,&service);
+        found=result==KERN_SUCCESS && MACH_PORT_VALID(service);
+        if(MACH_PORT_VALID(service)) mach_port_deallocate(mach_task_self(),service);
+        if(MACH_PORT_VALID(bootstrap)) mach_port_deallocate(mach_task_self(),bootstrap);
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))) {
+        printf("NETFIX auth-service name=%s timeout\n",name);
+        return 0;
+    }
+    printf("NETFIX auth-service name=%s lookup=%d kr=%d\n",name,found,result);
+    return found;
 }
 
 int main(void) {
@@ -116,10 +167,31 @@ int main(void) {
         int dns=libc_and_tcp("example.com");
         int apple=libc_and_tcp("www.apple.com");
         int store=libc_and_tcp("apps.apple.com");
-        int h1=https(@"https://example.com/");
-        int h2=https(@"https://www.apple.com/");
-        int h3=https(@"https://apps.apple.com/us/");
-        int ok=host && udp && dns && apple && store && h1 && h2 && h3;
+        int h1=https(@"https://example.com/",NO);
+        int h2=https(@"https://www.apple.com/",NO);
+        int h3=https(@"https://apps.apple.com/us/",NO);
+        int network=host && udp && dns && apple && store && h1 && h2 && h3;
+        printf("NETFIX_NETWORK %s\n",network?"PASS":"FAIL");
+
+        // Apple's published enterprise network requirements (support.apple.com/101555).
+        const char *hosts[]={"account.apple.com","appleid.cdn-apple.com","idmsa.apple.com","gsa.apple.com"};
+        int transport=1;
+        for(unsigned i=0;i<sizeof hosts/sizeof hosts[0];++i) {
+            int d=libc_and_tcp(hosts[i]);
+            int h=https([NSString stringWithFormat:@"https://%s/",hosts[i]],YES);
+            transport &= d && h;
+        }
+        // These names come from the original firmware jobs, not fabricated endpoints.
+        int ak=account_service("com.apple.ak.auth.xpc");
+        int aa=account_service("com.apple.aa.daemon.xpc");
+        int setup=account_service("com.apple.appleidsetup.xpc");
+        int services=ak && aa && setup;
+        int web=https(@"https://www.icloud.com/",NO);
+        printf("NETFIX_AUTH_TRANSPORT %s\n",transport?"PASS":"FAIL");
+        printf("NETFIX_AUTH_SERVICE_LOOKUP %s\n",services?"PASS":"UNVERIFIED");
+        printf("NETFIX_ICLOUD_WEB_HTTP %s\n",web?"PASS":"FAIL");
+        printf("NETFIX_SIGNIN NOT_RUN (no credentials or interactive 2FA)\n");
+        int ok=network && transport && services && web;
         printf("NETFIX_RESULT %s\n",ok?"PASS":"FAIL");
         return ok?0:1;
     }
