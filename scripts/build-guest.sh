@@ -11,7 +11,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
   name=$(basename "${src%.*}")
   extra=
   case "$name" in
-    netfix_smoke) extra="-framework Security" ;;
+    netfix_smoke) extra="-framework Security -framework WebKit -framework UIKit" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
     metaldev) extra="-framework Metal" ;;
     tone) extra="-framework AVFAudio" ;;
