@@ -18,11 +18,17 @@ O=build/apk
 # VERSION_CODE give them.
 if [ -z "$VERSION_NAME" ]; then
   VERSION_NAME="$(git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null | sed 's/^v//')"
-  [ -n "$VERSION_NAME" ] || { VERSION_NAME=0.0-unknown; echo "build-apk.sh: no git tag: version $VERSION_NAME"; }
+  if [ -z "$VERSION_NAME" ]; then
+    REV="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    VERSION_NAME="0.0-experimental${REV:+-g$REV}"
+    # A fork may have history but no tags. Do not confuse this version warning
+    # with the "build-apk.sh: no ..." missing-component checks in APK CI.
+    echo "build-apk.sh: warning: no git tag: version $VERSION_NAME"
+  fi
 fi
 if [ -z "$VERSION_CODE" ]; then
   VERSION_CODE="$(git rev-list --count HEAD 2>/dev/null)"
-  [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: no git history: version code 1"; }
+  [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: warning: no git history: version code 1"; }
 fi
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
@@ -152,5 +158,10 @@ KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+# Verify the candidate before it is handed to the artifact uploader.
+if ! "$BT/apksigner" verify --verbose --print-certs "$O/idroid.apk"; then
+  rm -f "$O/idroid.apk"
+  exit 1
+fi
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"
