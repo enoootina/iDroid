@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <netdb.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -1237,31 +1238,61 @@ Sys resolve4(const uint64_t* a) {
   sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
   char query[320];
   int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(a[5]), name) + 1;
-  char status[4];
-  bool used_android_dns = false;
-  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
-    used_android_dns = true;
-    if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
-        !memcmp(status, "222", 4)) {
-      // Presence, flags, family, type, protocol and address length are big-endian.
-      // The sockaddr itself is native. No canonical name was requested.
-      uint32_t present;
-      struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
-      static_assert(sizeof(Result) == 40);
-      while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-             recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
-             ntohl(result.header[4]) == sizeof(sockaddr_in) &&
-             result.addr.sin_family == AF_INET && !result.canon_len) {
-        memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-        *len += 4;
-      }
-    }
-  }
-  close(fd);
-  if (!used_android_dns) {
+  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) != 0) {
+    int e = errno;
+    close(fd);
+    // The standalone Linux test host has no Android resolver. Never fall
+    // back to a different DNS path on an Android device.
+    if (e != ENOENT || access("/system/bin/app_process", F_OK) == 0) return Sys::fail(d::err(e));
     resolve4_linux_dns(name, a[5], gp<uint8_t>(a[2]), cap, len);
+    return Sys::ok();
   }
-  return Sys::ok();
+  auto finish = [&](int error) {
+    close(fd);
+    if (!error) return Sys::ok();
+    *len = 0;
+    ILOG(kMissing, "NETFIX Android resolver failed errno %d", error);
+    return Sys::fail(error);
+  };
+  auto receive_exact = [&](void* dst, size_t size) {
+    ssize_t r = recv(fd, dst, size, MSG_WAITALL);
+    if (r < 0) return d::err(errno);
+    return r == static_cast<ssize_t>(size) ? 0 : d::EIO_;
+  };
+  ssize_t written = send(fd, query, n, MSG_NOSIGNAL);
+  if (written != n) return finish(written < 0 ? d::err(errno) : d::EIO_);
+  char status[4];
+  if (int e = receive_exact(status, sizeof status)) return finish(e);
+  // Android dnsproxyd ResponseCode: 222 = results; 401 = operation failed
+  // with a BE32 length followed by the native getaddrinfo error code.
+  if (!memcmp(status, "401", 4)) {
+    uint32_t size;
+    int32_t result;
+    if (int e = receive_exact(&size, sizeof size)) return finish(e);
+    if (ntohl(size) != sizeof result) return finish(d::EIO_);
+    if (int e = receive_exact(&result, sizeof result)) return finish(e);
+    if (result == EAI_NONAME || result == EAI_NODATA) return finish(0);
+    if (result == EAI_AGAIN) return finish(d::EAGAIN_);
+    if (result == EAI_MEMORY) return finish(d::ENOMEM_);
+    return finish(d::EIO_);
+  }
+  if (memcmp(status, "222", 4)) return finish(d::EIO_);
+  // Presence, flags, family, type, protocol and address length are big-endian.
+  // The sockaddr itself is native. No canonical name was requested.
+  struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
+  static_assert(sizeof(Result) == 40);
+  while (cap - *len >= 4) {
+    uint32_t present;
+    if (int e = receive_exact(&present, sizeof present)) return finish(e);
+    if (!present) break;
+    if (ntohl(present) != 1) return finish(d::EIO_);
+    if (int e = receive_exact(&result, sizeof result)) return finish(e);
+    if (ntohl(result.header[4]) != sizeof(sockaddr_in) ||
+        result.addr.sin_family != AF_INET || result.canon_len) return finish(d::EIO_);
+    memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
+    *len += 4;
+  }
+  return finish(0);
 }
 
 bool net_call(int n, const uint64_t* a, Sys* out) {
