@@ -4,6 +4,7 @@
 import os
 import pathlib
 import plistlib
+import re
 import shutil
 import signal
 import subprocess
@@ -90,6 +91,7 @@ def main():
         with (work / "netfix-boot.log").open("wb") as boot:
             proc = subprocess.Popen([str(kernel), "--root", str(root),
                                      "--panel-port", "0",
+                                     "--log", "missing",
                                      "--guest-env", "CA_DISABLE_ASYNCHRONOUS=1",
                                      "/sbin/launchd"],
                                     cwd=work, stdout=boot, stderr=subprocess.STDOUT,
@@ -140,6 +142,18 @@ def main():
             results.extend(dns_lines[-100:])
         else:
             results.append("NETFIX DNS service log unavailable")
+        # Extract only our fixed-format resolver events, never the full boot log.
+        trace = work / "netfix-boot.log"
+        pattern = re.compile(r"NETFIX MDNS op=[a-z]+ fd=-?\d+ level=-?\d+ option=-?\d+ errno=-?\d+")
+        events = []
+        if trace.is_file():
+            with trace.open(errors="replace") as stream:
+                for line in stream:
+                    match = pattern.search(line)
+                    if match and len(events) < 480:
+                        events.append(match.group(0))
+        results.append("NETFIX MDNS captured_events=" + str(len(events)))
+        results.extend(events)
         report.write_text("\n".join(results) + "\n")
         print(report.read_text(), end="")
     return status
