@@ -13,6 +13,7 @@
 #include <sys/un.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
@@ -201,8 +202,13 @@ static void dns_record(DNSServiceRef ref,DNSServiceFlags flags,uint32_t iface,
 }
 
 static void dnssd_inner(int query) {
-    void *lib=dlopen("/usr/lib/libdns_sd.dylib",RTLD_LAZY);
-    if(!lib) { printf("NETFIX control dnssd mode=%d library=unavailable\n",query); return; }
+    // DNS-SD is part of libSystem on iOS, not a separate libdns_sd
+    // image. Try the normal global exports, then the actual system image.
+    void *lib=RTLD_DEFAULT;
+    if(!dlsym(lib,"DNSServiceQueryRecord") || !dlsym(lib,"DNSServiceGetAddrInfo")) {
+        lib=dlopen("/usr/lib/system/libsystem_dnssd.dylib",RTLD_LAZY);
+        if(!lib) { printf("NETFIX control dnssd mode=%d library=unavailable\n",query); return; }
+    }
     __typeof__(&DNSServiceQueryRecord) qr=(__typeof__(qr))dlsym(lib,"DNSServiceQueryRecord");
     __typeof__(&DNSServiceGetAddrInfo) ai=(__typeof__(ai))dlsym(lib,"DNSServiceGetAddrInfo");
     __typeof__(&DNSServiceRefSockFD) sock=(__typeof__(sock))dlsym(lib,"DNSServiceRefSockFD");
@@ -238,6 +244,84 @@ static void dnssd_bounded(int query) {
     });
     if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC)))
         printf("NETFIX control dnssd mode=%d timeout\n",query);
+}
+
+// Read the actual resolver snapshot used by mDNSResponder, not only
+// the Dynamic Store keys that IPMonitor publishes. Prefix layouts from
+// Apple's configd/dnsinfo/dnsinfo.h (DNSINFO_VERSION 20170629, pack(4)).
+// Do not modify the configuration or emit any names or addresses.
+#pragma pack(push,4)
+struct ResolverPrefix {
+    const char *domain;
+    int32_t n_nameserver;
+    struct sockaddr **nameserver;
+};
+struct ConfigPrefix {
+    int32_t n_resolver;
+    struct ResolverPrefix **resolver;
+    int32_t n_scoped_resolver;
+    struct ResolverPrefix **scoped_resolver;
+    uint64_t generation;
+    int32_t n_service_specific_resolver;
+    struct ResolverPrefix **service_specific_resolver;
+    uint32_t version;
+};
+#pragma pack(pop)
+_Static_assert(offsetof(struct ConfigPrefix, version)==44,"dns_config_t prefix");
+_Static_assert(offsetof(struct ResolverPrefix,nameserver)==12,"dns_resolver_t prefix");
+
+static void inspect_dns_snapshot_inner(void) {
+    typedef struct ConfigPrefix *(*copy_fn)(void);
+    typedef void (*free_fn)(struct ConfigPrefix *);
+    void *lib=RTLD_DEFAULT;
+    copy_fn copy=(copy_fn)dlsym(lib,"dns_configuration_copy");
+    free_fn release=(free_fn)dlsym(lib,"dns_configuration_free");
+    if(!copy || !release) {
+        lib=dlopen("/usr/lib/system/libsystem_configuration.dylib",RTLD_LAZY);
+        if(lib) {
+            copy=(copy_fn)dlsym(lib,"dns_configuration_copy");
+            release=(free_fn)dlsym(lib,"dns_configuration_free");
+        }
+    }
+    if(!copy || !release) {
+        puts("NETFIX control dns_snapshot symbols=unavailable");
+        return;
+    }
+    struct ConfigPrefix *cfg=copy();
+    if(!cfg) { puts("NETFIX control dns_snapshot null=1"); return; }
+    printf("NETFIX control dns_snapshot version=%u ordinary=%d scoped=%d service=%d\n",
+           cfg->version,cfg->n_resolver,cfg->n_scoped_resolver,cfg->n_service_specific_resolver);
+    if(cfg->version==20170629) {
+        int32_t counts[]={cfg->n_resolver,cfg->n_scoped_resolver,cfg->n_service_specific_resolver};
+        struct ResolverPrefix **lists[]={cfg->resolver,cfg->scoped_resolver,cfg->service_specific_resolver};
+        for(int group=0;group<3;++group) {
+            if(counts[group]<0 || counts[group]>128 || (counts[group] && !lists[group])) continue;
+            int servers=0, loopback=0;
+            for(int i=0;i<counts[group];++i) {
+                struct ResolverPrefix *r=lists[group][i];
+                if(!r || r->n_nameserver<0 || r->n_nameserver>64 ||
+                   (r->n_nameserver && !r->nameserver)) continue;
+                servers+=r->n_nameserver;
+                for(int j=0;j<r->n_nameserver;++j) {
+                    const struct sockaddr *sa=r->nameserver[j];
+                    if(sa && sa->sa_family==AF_INET && sa->sa_len>=sizeof(struct sockaddr_in) &&
+                       ((const struct sockaddr_in*)sa)->sin_addr.s_addr==htonl(INADDR_LOOPBACK)) ++loopback;
+                }
+            }
+            printf("NETFIX control dns_snapshot group=%d nameservers=%d loopback=%d\n",group,servers,loopback);
+        }
+    } else puts("NETFIX control dns_snapshot layout=unverified");
+    release(cfg);
+}
+
+static void inspect_dns_snapshot(void) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        inspect_dns_snapshot_inner();
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC)))
+        puts("NETFIX control dns_snapshot timeout");
 }
 
 static void numeric_name(void) {
@@ -350,6 +434,7 @@ int main(void) {
         puts("NETFIX phase=resolver-control");
         numeric_name();
         local_dns_socket();
+        inspect_dns_snapshot();
         dnssd_bounded(1);
         dnssd_bounded(0);
         libc_and_tcp("example.com.");
