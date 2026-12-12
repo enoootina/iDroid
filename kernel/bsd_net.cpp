@@ -909,7 +909,9 @@ bool ipv4_route() {
   dst.sin_port = htons(80);
   dst.sin_addr.s_addr = htonl(0xc0000201);
   bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  int saved = ok ? 0 : errno;
   close(fd);
+  errno = saved;
   return ok;
 }
 
@@ -949,6 +951,18 @@ Sys necp_action(const uint64_t* a) {
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
       bool up = ipv4_route();
+      int route_error = up ? 0 : errno;
+      if (log_on(Log::kMissing)) {
+        static std::atomic<unsigned> samples{0};
+        unsigned n = samples.fetch_add(1, std::memory_order_relaxed);
+        if (n < 32)
+          logf("NETFIX PATH action=%u up=%d errno=%d", static_cast<unsigned>(a[1]), up, route_error);
+        else if (!up) {
+          static std::atomic<unsigned> failures{0};
+          if (failures.fetch_add(1, std::memory_order_relaxed) < 32)
+            logf("NETFIX PATH action=%u up=%d errno=%d", static_cast<unsigned>(a[1]), up, route_error);
+        }
+      }
       Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
