@@ -428,6 +428,9 @@ static int activation_server(void) {
     int ok=0;
     if(!rc && count==1 && fds) {
         int fd=fds[0], type=0, listening=0;
+        int valid=fcntl(fd,F_GETFD);
+        int valid_error=valid<0?errno:0;
+        printf("NETFIX activation server fd=%d valid=%d errno=%d\n",fd,valid>=0,valid_error);
         socklen_t len=sizeof type;
         int t=getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&len);
         len=sizeof listening;
