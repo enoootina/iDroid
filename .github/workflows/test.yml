@@ -261,27 +261,21 @@ jobs:
           [ -e build/android/ikernel-base ] || { echo "no ikernel of the base: nothing to compare"; exit 0; }
           scripts/bench-compare.py --summary "$GITHUB_STEP_SUMMARY" "$IDROID_LOCAL_DIR/root" \
             build/android/ikernel-base build/android/ikernel
-      - name: Upstream control network smoke (Linux ARM64)
-        id: smoke
-        run: python3 scripts/netfix-cloud-smoke.py
       - name: DNS-SD-style local IPC regression
-        if: ${{ !cancelled() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure') }}
+        id: ipc
         run: |
           set -o pipefail
           timeout 40s scripts/run.sh /usr/local/bin/netfix_ipc 2>&1 | tee netfix-ipc-report.txt
-          grep -q '^done
+          grep -q '^done$' netfix-ipc-report.txt
+      - name: Upstream control network smoke (Linux ARM64)
+        if: ${{ !cancelled() && (steps.ipc.outcome == 'success' || steps.ipc.outcome == 'failure') }}
+        run: python3 scripts/netfix-cloud-smoke.py
       - name: Publish control report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: netfix-upstream-control-report
-          path: netfix-smoke-report.txt
-          if-no-files-found: warn
- netfix-ipc-report.txt
-      - name: Publish control report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: netfix-upstream-control-report
-          path: netfix-smoke-report.txt
+          path: |
+            netfix-smoke-report.txt
+            netfix-ipc-report.txt
           if-no-files-found: warn
