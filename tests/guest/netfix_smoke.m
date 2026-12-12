@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Booted-system smoke probe. No credentials, account access, or custom TLS trust.
+#import <Foundation/Foundation.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <ifaddrs.h>
+#include <dispatch/dispatch.h>
+#include <netdb.h>
+#include <dns_sd.h>
+#include <sys/un.h>
+#include <sys/event.h>
+#include <stdlib.h>
+#include <stddef.h>
+#include <time.h>
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+static int direct_resolver(const char *host) {
+    unsigned char addresses[64];
+    size_t size = sizeof addresses;
+    int r = sysctlbyname("net.idroid.resolve4", addresses, &size, (void *)host, strlen(host));
+    int e = r ? errno : 0;
+    int ok = !r && size >= 4 && size <= sizeof addresses && size % 4 == 0;
+    printf("NETFIX resolver host=%s ok=%d errno=%d records=%zu\n", host, ok, e, ok ? size/4 : 0);
+    return ok;
+}
+
+// Query the private UDP listener through the guest socket ABI, not through Android run-as.
+static int private_dns(void) {
+    unsigned char q[] = {0x4e,0x46,1,0,0,1,0,0,0,0,0,0,
+                          7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1};
+    unsigned char r[512];
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) return 0;
+    struct sockaddr_in dst = {.sin_len=sizeof dst, .sin_family=AF_INET, .sin_port=htons(53)};
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int ok = 0;
+    if (connect(fd,(struct sockaddr *)&dst,sizeof dst) == 0 &&
+        send(fd,q,sizeof q,0) == sizeof q) {
+        struct pollfd p = {fd,POLLIN,0};
+        if (poll(&p,1,5000) == 1 && (p.revents & POLLIN)) {
+            ssize_t n = recv(fd,r,sizeof r,MSG_DONTWAIT);
+            ok = n >= 12 && r[0]==q[0] && r[1]==q[1] &&
+                 (r[2]&0x82)==0x80 && (r[3]&15)==0 && (r[6]||r[7]);
+        }
+    }
+    close(fd);
+    printf("NETFIX guest-udp53 ok=%d\n",ok);
+    return ok;
+}
+
+static int tcp_one(const struct addrinfo *a) {
+    int fd=socket(a->ai_family,a->ai_socktype,a->ai_protocol);
+    if(fd<0) return 0;
+    int ok=0;
+    if(fcntl(fd,F_SETFL,O_NONBLOCK)==0) {
+        if(connect(fd,a->ai_addr,a->ai_addrlen)==0) ok=1;
+        else if(errno==EINPROGRESS) {
+            struct pollfd p={fd,POLLOUT,0};
+            int error=-1;
+            socklen_t len=sizeof error;
+            if(poll(&p,1,5000)==1 &&
+               getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&len)==0 && !error) ok=1;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+// Separate DNS configuration from actual connectivity. Log no addresses.
+static void inspect_configuration(void) {
+    struct ifaddrs *list=NULL;
+    int e=getifaddrs(&list), en=0, lo=0;
+    if(!e) for(struct ifaddrs *i=list;i;i=i->ifa_next) {
+        if(!i->ifa_addr || i->ifa_addr->sa_family!=AF_INET) continue;
+        if(!strcmp(i->ifa_name,"en0")) en=1;
+        if(!strcmp(i->ifa_name,"lo0")) lo=1;
+    }
+    if(list) freeifaddrs(list);
+    printf("NETFIX config interfaces_rc=%d en0_ipv4=%d lo0_ipv4=%d\n",e,en,lo);
+    void *lib=dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration",RTLD_LAZY);
+    if(!lib) { puts("NETFIX config store_library=unavailable"); return; }
+    typedef CFTypeRef (*create_fn)(CFAllocatorRef,CFStringRef,void*,void*);
+    typedef CFPropertyListRef (*copy_fn)(CFTypeRef,CFStringRef);
+    create_fn create=(create_fn)dlsym(lib,"SCDynamicStoreCreate");
+    copy_fn copy=(copy_fn)dlsym(lib,"SCDynamicStoreCopyValue");
+    CFTypeRef store=create&&copy?create(NULL,CFSTR("netfix.smoke"),NULL,NULL):NULL;
+    if(!store) { puts("NETFIX config store_session=unavailable"); return; }
+    CFStringRef keys[]={CFSTR("State:/Network/Service/dev.idroid.en0/IPv4"),
+                       CFSTR("State:/Network/Service/dev.idroid.en0/DNS"),
+                       CFSTR("State:/Network/Global/IPv4"),
+                       CFSTR("State:/Network/Global/DNS")};
+    const char *names[]={"service_ipv4","service_dns","global_ipv4","global_dns"};
+    for(int i=0;i<4;i++) {
+        CFPropertyListRef value=copy(store,keys[i]);
+        int loop=0, count=0;
+        if(value && CFGetTypeID(value)==CFDictionaryGetTypeID()) {
+            CFTypeRef servers=CFDictionaryGetValue((CFDictionaryRef)value,CFSTR("ServerAddresses"));
+            if(servers && CFGetTypeID(servers)==CFArrayGetTypeID()) {
+                count=(int)CFArrayGetCount((CFArrayRef)servers);
+                loop=CFArrayContainsValue((CFArrayRef)servers,CFRangeMake(0,count),CFSTR("127.0.0.1"));
+            }
+        }
+        printf("NETFIX config key=%s present=%d servers=%d loopback=%d\n",names[i],value!=NULL,count,loop);
+        if(value) CFRelease(value);
+    }
+    CFRelease(store);
+}
+
+static int numeric_tcp(const char *host) {
+    uint32_t addresses[16];
+    size_t size=sizeof addresses;
+    int ok=0;
+    if(!sysctlbyname("net.idroid.resolve4",addresses,&size,(void*)host,strlen(host)) &&
+       size<=sizeof addresses && size%4==0) {
+        for(size_t i=0;i<size/4 && i<2 && !ok;i++) {
+            struct sockaddr_in dst={.sin_len=sizeof dst,.sin_family=AF_INET,.sin_port=htons(443)};
+            dst.sin_addr.s_addr=addresses[i];
+            struct addrinfo a={.ai_family=AF_INET,.ai_socktype=SOCK_STREAM,
+                               .ai_protocol=IPPROTO_TCP,.ai_addrlen=sizeof dst,
+                               .ai_addr=(struct sockaddr*)&dst};
+            ok=tcp_one(&a);
+        }
+    }
+    printf("NETFIX numeric-tcp host=%s ok=%d\n",host,ok);
+    return ok;
+}
+
+static int libc_and_tcp_inner(const char *host) {
+    struct addrinfo hints={.ai_family=AF_INET,.ai_socktype=SOCK_STREAM};
+    struct addrinfo *list=NULL;
+    int e=getaddrinfo(host,"443",&hints,&list);
+    int dns=!e && list!=NULL, tcp=0, attempts=0;
+    if(dns) for(struct addrinfo *a=list;a && !tcp && attempts<3;a=a->ai_next,++attempts) tcp=tcp_one(a);
+    if(list) freeaddrinfo(list);
+    printf("NETFIX libc host=%s ok=%d gai=%d tcp443=%d\n",host,dns,e,tcp);
+    return dns && tcp;
+}
+
+// Bound each lookup independently; a stalled libc call must not suppress all
+// later endpoint/service observations. The worker owns its result variables.
+static int libc_and_tcp(const char *host) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block int ok=0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        ok=libc_and_tcp_inner(host);
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC))) {
+        printf("NETFIX libc host=%s timeout\n",host);
+        return 0;
+    }
+    return ok;
+}
+
+// Do not follow redirects when measuring a particular authentication host.
+// No custom authentication-challenge handler: Foundation uses normal trust.
+@interface NetFixNoRedirect : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation NetFixNoRedirect
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+    newRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)session; (void)task; (void)response; (void)request;
+    completionHandler(nil);
+}
+@end
+
+static int https(NSString *url, BOOL endpointOnly) {
+    NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.HTTPCookieStorage=nil;
+    cfg.HTTPShouldSetCookies=NO;
+    cfg.URLCredentialStorage=nil;
+    cfg.URLCache=nil;
+    cfg.timeoutIntervalForRequest=15;
+    cfg.timeoutIntervalForResource=20;
+    NSURLSession *session=endpointOnly ? [NSURLSession sessionWithConfiguration:cfg delegate:[NetFixNoRedirect new] delegateQueue:nil] : [NSURLSession sessionWithConfiguration:cfg];
+    dispatch_semaphore_t finished=dispatch_semaphore_create(0);
+    __block NSInteger status=0;
+    __block NSInteger code=0;
+    __block BOOL ok=NO;
+    NSMutableURLRequest *request=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    request.HTTPMethod=@"HEAD";
+    NSURLSessionDataTask *task=[session dataTaskWithRequest:request completionHandler:
+      ^(NSData *data, NSURLResponse *response, NSError *error) {
+        (void)data;
+        if([response isKindOfClass:NSHTTPURLResponse.class]) status=((NSHTTPURLResponse *)response).statusCode;
+        code=error ? error.code : 0;
+        BOOL correctHost=[response.URL.host.lowercaseString isEqualToString:request.URL.host.lowercaseString] &&
+                         [response.URL.scheme.lowercaseString isEqualToString:@"https"];
+        // A 401/403/404/405 can be normal for a credential-free HEAD. It is
+        // evidence of an HTTP response, not successful authentication.
+        ok=!error && (endpointOnly ? correctHost && status>=100 && status<=599 : status>=200 && status<400);
+        dispatch_semaphore_signal(finished);
+      }];
+    [task resume];
+    long waited=dispatch_semaphore_wait(finished,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC));
+    if(waited) { [task cancel]; [session invalidateAndCancel]; printf("NETFIX https host=%s timeout\n",request.URL.host.UTF8String); return 0; }
+    printf("NETFIX %s host=%s ok=%d status=%ld error=%ld\n",endpointOnly?"auth-transport":"https",request.URL.host.UTF8String,ok,(long)status,(long)code);
+    [session finishTasksAndInvalidate];
+    return ok;
+}
+
+// Credential-free lookup in the normal mobile bootstrap namespace. This tests
+// reachability of a registered Mach service, not its privileged methods or an account.
+// Access denial can be a probe entitlement limitation, and is never treated as success.
+static int account_service(const char *name) {
+    typedef kern_return_t (*lookup_fn)(mach_port_t, const char *, mach_port_t *);
+    lookup_fn lookup=(lookup_fn)dlsym(RTLD_DEFAULT,"bootstrap_look_up");
+    if(!lookup) {
+        printf("NETFIX auth-service name=%s unavailable=bootstrap_look_up\n",name);
+        return 0;
+    }
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block kern_return_t result=KERN_FAILURE;
+    __block BOOL found=NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        mach_port_t bootstrap=MACH_PORT_NULL, service=MACH_PORT_NULL;
+        result=task_get_special_port(mach_task_self(),TASK_BOOTSTRAP_PORT,&bootstrap);
+        if(result==KERN_SUCCESS && MACH_PORT_VALID(bootstrap)) result=lookup(bootstrap,name,&service);
+        found=result==KERN_SUCCESS && MACH_PORT_VALID(service);
+        if(MACH_PORT_VALID(service)) mach_port_deallocate(mach_task_self(),service);
+        if(MACH_PORT_VALID(bootstrap)) mach_port_deallocate(mach_task_self(),bootstrap);
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))) {
+        printf("NETFIX auth-service name=%s timeout\n",name);
+        return 0;
+    }
+    printf("NETFIX auth-service name=%s lookup=%d kr=%d\n",name,found,result);
+    return found;
+}
+
+// Check the local daemon endpoint separately from DNS-SD client processing.
+static void local_dns_socket(void) {
+    int fd=socket(AF_UNIX,SOCK_STREAM,0);
+    int ok=0,e=0;
+    struct sockaddr_un a={.sun_len=sizeof a,.sun_family=AF_UNIX};
+    strlcpy(a.sun_path,"/var/run/mDNSResponder",sizeof a.sun_path);
+    if(fd<0) e=errno;
+    else if(fcntl(fd,F_SETFL,O_NONBLOCK)<0) e=errno;
+    else if(connect(fd,(struct sockaddr*)&a,sizeof a)==0) ok=1;
+    else if(errno==EINPROGRESS) {
+        struct pollfd p={fd,POLLOUT,0};
+        socklen_t len=sizeof e;
+        if(poll(&p,1,3000)>0 && getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&len)==0) ok=!e;
+        else e=ETIMEDOUT;
+    } else e=errno;
+    if(fd>=0) close(fd);
+    printf("NETFIX control mdns_socket_connect=%d errno=%d\n",ok,e);
+}
+
+struct DNSProbe {
+    int callbacks, addresses;
+    DNSServiceErrorType last;
+};
+
+static void dns_address(DNSServiceRef ref,DNSServiceFlags flags,uint32_t iface,
+    DNSServiceErrorType error,const char *host,const struct sockaddr *addr,
+    uint32_t ttl,void *context) {
+    (void)ref; (void)iface; (void)host; (void)ttl;
+    struct DNSProbe *p=context;
+    ++p->callbacks; p->last=error;
+    if(!error && (flags & kDNSServiceFlagsAdd) && addr && addr->sa_family==AF_INET)
+        ++p->addresses;
+}
+
+static void dns_record(DNSServiceRef ref,DNSServiceFlags flags,uint32_t iface,
+    DNSServiceErrorType error,const char *host,uint16_t type,uint16_t cls,
+    uint16_t len,const void *data,uint32_t ttl,void *context) {
+    (void)ref; (void)iface; (void)host; (void)ttl; (void)cls;
+    struct DNSProbe *p=context;
+    ++p->callbacks; p->last=error;
+    if(!error && (flags & kDNSServiceFlagsAdd) && type==1 && len==4 && data)
+        ++p->addresses;
+}
+
+static void dnssd_inner(int query) {
+    // DNS-SD is part of libSystem on iOS, not a separate libdns_sd
+    // image. Try the normal global exports, then the actual system image.
+    void *lib=RTLD_DEFAULT;
+    if(!dlsym(lib,"DNSServiceQueryRecord") || !dlsym(lib,"DNSServiceGetAddrInfo")) {
+        lib=dlopen("/usr/lib/system/libsystem_dnssd.dylib",RTLD_LAZY);
+        if(!lib) { printf("NETFIX control dnssd mode=%d library=unavailable\n",query); return; }
+    }
+    __typeof__(&DNSServiceQueryRecord) qr=(__typeof__(qr))dlsym(lib,"DNSServiceQueryRecord");
+    __typeof__(&DNSServiceGetAddrInfo) ai=(__typeof__(ai))dlsym(lib,"DNSServiceGetAddrInfo");
+    __typeof__(&DNSServiceRefSockFD) sock=(__typeof__(sock))dlsym(lib,"DNSServiceRefSockFD");
+    __typeof__(&DNSServiceProcessResult) process=(__typeof__(process))dlsym(lib,"DNSServiceProcessResult");
+    __typeof__(&DNSServiceRefDeallocate) release=(__typeof__(release))dlsym(lib,"DNSServiceRefDeallocate");
+    if(!qr || !ai || !sock || !process || !release) {
+        printf("NETFIX control dnssd mode=%d symbols=unavailable\n",query); return;
+    }
+    DNSServiceRef ref=NULL;
+    struct DNSProbe result={0};
+    DNSServiceErrorType start=query ? qr(&ref,0,0,"example.com.",kDNSServiceType_A,kDNSServiceClass_IN,dns_record,&result)
+        : ai(&ref,0,0,kDNSServiceProtocol_IPv4,"example.com.",dns_address,&result);
+    printf("NETFIX control dnssd mode=%d start=%d\n",query,start);
+    if(start || !ref) return;
+    int fd=sock(ref), ready=0, processed=0;
+    for(int i=0;i<3 && !result.callbacks;i++) {
+        struct pollfd p={fd,POLLIN,0};
+        ready=poll(&p,1,3000);
+        if(ready<=0 || !(p.revents&POLLIN)) break;
+        processed=process(ref);
+        if(processed) break;
+    }
+    printf("NETFIX control dnssd mode=%d fd_valid=%d poll=%d process=%d callbacks=%d addresses=%d error=%d\n",
+           query,fd>=0,ready,processed,result.callbacks,result.addresses,result.last);
+    release(ref);
+}
+
+static void dnssd_bounded(int query) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        dnssd_inner(query);
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC)))
+        printf("NETFIX control dnssd mode=%d timeout\n",query);
+}
+
+// Read the actual resolver snapshot used by mDNSResponder, not only
+// the Dynamic Store keys that IPMonitor publishes. Prefix layouts from
+// Apple's configd/dnsinfo/dnsinfo.h (DNSINFO_VERSION 20170629, pack(4)).
+// Do not modify the configuration or emit any names or addresses.
+#pragma pack(push,4)
+struct ResolverPrefix {
+    const char *domain;
+    int32_t n_nameserver;
+    struct sockaddr **nameserver;
+};
+struct ConfigPrefix {
+    int32_t n_resolver;
+    struct ResolverPrefix **resolver;
+    int32_t n_scoped_resolver;
+    struct ResolverPrefix **scoped_resolver;
+    uint64_t generation;
+    int32_t n_service_specific_resolver;
+    struct ResolverPrefix **service_specific_resolver;
+    uint32_t version;
+};
+#pragma pack(pop)
+_Static_assert(offsetof(struct ConfigPrefix, version)==44,"dns_config_t prefix");
+_Static_assert(offsetof(struct ResolverPrefix,nameserver)==12,"dns_resolver_t prefix");
+
+static void inspect_dns_snapshot_inner(void) {
+    typedef struct ConfigPrefix *(*copy_fn)(void);
+    typedef void (*free_fn)(struct ConfigPrefix *);
+    void *lib=RTLD_DEFAULT;
+    copy_fn copy=(copy_fn)dlsym(lib,"dns_configuration_copy");
+    free_fn release=(free_fn)dlsym(lib,"dns_configuration_free");
+    if(!copy || !release) {
+        lib=dlopen("/usr/lib/system/libsystem_configuration.dylib",RTLD_LAZY);
+        if(lib) {
+            copy=(copy_fn)dlsym(lib,"dns_configuration_copy");
+            release=(free_fn)dlsym(lib,"dns_configuration_free");
+        }
+    }
+    if(!copy || !release) {
+        puts("NETFIX control dns_snapshot symbols=unavailable");
+        return;
+    }
+    struct ConfigPrefix *cfg=copy();
+    if(!cfg) { puts("NETFIX control dns_snapshot null=1"); return; }
+    printf("NETFIX control dns_snapshot version=%u ordinary=%d scoped=%d service=%d\n",
+           cfg->version,cfg->n_resolver,cfg->n_scoped_resolver,cfg->n_service_specific_resolver);
+    if(cfg->version==20170629) {
+        int32_t counts[]={cfg->n_resolver,cfg->n_scoped_resolver,cfg->n_service_specific_resolver};
+        struct ResolverPrefix **lists[]={cfg->resolver,cfg->scoped_resolver,cfg->service_specific_resolver};
+        for(int group=0;group<3;++group) {
+            if(counts[group]<0 || counts[group]>128 || (counts[group] && !lists[group])) continue;
+            int servers=0, loopback=0;
+            for(int i=0;i<counts[group];++i) {
+                struct ResolverPrefix *r=lists[group][i];
+                if(!r || r->n_nameserver<0 || r->n_nameserver>64 ||
+                   (r->n_nameserver && !r->nameserver)) continue;
+                servers+=r->n_nameserver;
+                for(int j=0;j<r->n_nameserver;++j) {
+                    const struct sockaddr *sa=r->nameserver[j];
+                    if(sa && sa->sa_family==AF_INET && sa->sa_len>=sizeof(struct sockaddr_in) &&
+                       ((const struct sockaddr_in*)sa)->sin_addr.s_addr==htonl(INADDR_LOOPBACK)) ++loopback;
+                }
+            }
+            printf("NETFIX control dns_snapshot group=%d nameservers=%d loopback=%d\n",group,servers,loopback);
+        }
+    } else puts("NETFIX control dns_snapshot layout=unverified");
+    release(cfg);
+}
+
+static void inspect_dns_snapshot(void) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        inspect_dns_snapshot_inner();
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC)))
+        puts("NETFIX control dns_snapshot timeout");
+}
+
+static void numeric_name(void) {
+    struct addrinfo hints={.ai_family=AF_INET,.ai_socktype=SOCK_STREAM,.ai_flags=AI_NUMERICHOST},*list=NULL;
+    int e=getaddrinfo("127.0.0.1","443",&hints,&list);
+    printf("NETFIX control numeric_getaddrinfo=%d gai=%d\n",!e&&list!=NULL,e);
+    if(list) freeaddrinfo(list);
+}
+
+// Read actual SystemConfiguration reachability without forcing flags.
+static void reachability_inner(void) {
+    void *lib=dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration",RTLD_LAZY);
+    if(!lib) { puts("NETFIX reachability library=unavailable"); return; }
+    typedef CFTypeRef (*addr_fn)(CFAllocatorRef,const struct sockaddr*);
+    typedef CFTypeRef (*name_fn)(CFAllocatorRef,const char*);
+    typedef Boolean (*flags_fn)(CFTypeRef,uint32_t*);
+    addr_fn address=(addr_fn)dlsym(lib,"SCNetworkReachabilityCreateWithAddress");
+    name_fn name=(name_fn)dlsym(lib,"SCNetworkReachabilityCreateWithName");
+    flags_fn flags=(flags_fn)dlsym(lib,"SCNetworkReachabilityGetFlags");
+    if(!address || !name || !flags) { puts("NETFIX reachability symbols=unavailable"); return; }
+    struct sockaddr_in zero={.sin_len=sizeof zero,.sin_family=AF_INET};
+    const char* labels[]={"default-route","example.com","www.apple.com"};
+    for(int i=0;i<3;i++) {
+        CFTypeRef ref=i?name(NULL,labels[i]):address(NULL,(struct sockaddr*)&zero);
+        uint32_t bits=0; int rc=ref?flags(ref,&bits):0;
+        printf("NETFIX reachability target=%s ok=%d flags=0x%x reachable=%d connection_required=%d\n",
+               labels[i],rc,bits,!!(bits&2),!!(bits&4));
+        if(ref) CFRelease(ref);
+    }
+}
+static void reachability(void) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        reachability_inner();
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC)))
+        puts("NETFIX reachability timeout");
+}
+// CI-only synthetic socket activation. This does not touch the real DNS job.
+static int activation_server(void) {
+    typedef int (*activate_fn)(const char*,int**,size_t*);
+    activate_fn activate=(activate_fn)dlsym(RTLD_DEFAULT,"launch_activate_socket");
+    if(!activate) {
+        void *lib=dlopen("/usr/lib/system/libxpc.dylib",RTLD_LAZY);
+        if(lib) activate=(activate_fn)dlsym(lib,"launch_activate_socket");
+    }
+    if(!activate) { puts("NETFIX activation server symbol=unavailable"); return 1; }
+    int *fds=NULL; size_t count=0;
+    puts("NETFIX activation server phase=activate");
+    int rc=activate("Listener",&fds,&count);
+    printf("NETFIX activation server rc=%d count=%zu\n",rc,count);
+    int ok=0;
+    if(!rc && count==1 && fds) {
+        int fd=fds[0], type=0, listening=0;
+        int valid=fcntl(fd,F_GETFD);
+        int valid_error=valid<0?errno:0;
+        printf("NETFIX activation server fd=%d valid=%d errno=%d\n",fd,valid>=0,valid_error);
+        socklen_t len=sizeof type;
+        int t=getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&len);
+        len=sizeof listening;
+        int l=getsockopt(fd,SOL_SOCKET,SO_ACCEPTCONN,&listening,&len);
+        printf("NETFIX activation server type_rc=%d type=%d listen_rc=%d listening=%d\n",t,type,l,listening);
+        int kq=kqueue();
+        if(kq>=0) {
+            struct kevent64_s ev={.ident=(uint64_t)fd,.filter=EVFILT_READ,.flags=EV_ADD|EV_ONESHOT};
+            struct timespec wait={8,0};
+            int n=kevent64(kq,&ev,1,&ev,1,0,&wait);
+            printf("NETFIX activation server event=%d flags=%u data=%lld\n",n,n==1?ev.flags:0,n==1?(long long)ev.data:0);
+            if(n==1 && !(ev.flags&(EV_ERROR|EV_EOF)) && ev.data>0) {
+                int peer=accept(fd,NULL,NULL);
+                printf("NETFIX activation server accept=%d errno=%d\n",peer>=0,peer<0?errno:0);
+                if(peer>=0) {
+                    struct pollfd p={peer,POLLIN,0};
+                    char b=0;
+                    int ready=poll(&p,1,8000);
+                    int poll_error=ready<0?errno:0;
+                    ssize_t nr=(ready==1 && (p.revents&POLLIN))?recv(peer,&b,1,MSG_DONTWAIT):-1;
+                    int read_error=nr<0?errno:0;
+                    printf("NETFIX activation server read poll=%d revents=%d poll_errno=%d n=%zd errno=%d\n",
+                           ready,p.revents,poll_error,nr,read_error);
+                    // Use send, whose kernel translation suppresses host SIGPIPE.
+                    // A client that timed out must not kill the diagnostic before its report.
+                    ssize_t nw=(nr==1 && b=='Q')?send(peer,"R",1,0):-1;
+                    int write_error=nw<0?errno:0;
+                    printf("NETFIX activation server reply n=%zd errno=%d\n",nw,write_error);
+                    ok=!t && type==SOCK_STREAM && !l && listening && nr==1 && b=='Q' && nw==1;
+                    close(peer);
+                }
+            }
+            close(kq);
+        }
+    }
+    if(!rc && fds) for(size_t i=0;i<count;i++) close(fds[i]);
+    free(fds);
+    printf("NETFIX activation server result=%d\n",ok);
+    return !ok;
+}
+
+static int activation_client(void) {
+    int fd=socket(AF_UNIX,SOCK_STREAM,0), ok=0, e=0;
+    struct sockaddr_un a={.sun_len=sizeof a,.sun_family=AF_UNIX};
+    strlcpy(a.sun_path,"/private/var/tmp/netfix-activation.sock",sizeof a.sun_path);
+    if(fd>=0 && fcntl(fd,F_SETFL,O_NONBLOCK)==0) {
+        int rc=connect(fd,(struct sockaddr*)&a,sizeof a);
+        if(rc<0 && errno==EINPROGRESS) {
+            struct pollfd p={fd,POLLOUT,0}; socklen_t len=sizeof e;
+            if(poll(&p,1,3000)==1 && !getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&len) && !e) rc=0;
+            else e=e?e:ETIMEDOUT;
+        } else if(rc<0) e=errno;
+        printf("NETFIX activation client connect=%d errno=%d\n",rc==0,e);
+        if(!rc && send(fd,"Q",1,0)==1) {
+            struct pollfd p={fd,POLLIN,0}; char b=0;
+            // The previous run accepted the connection, but the client gave
+            // up at 20s before the server could report its reply. Allow cold
+            // launchd activation time, recording the actual poll result.
+            int ready=poll(&p,1,90000);
+            int pe=ready<0?errno:0;
+            ssize_t n=(ready==1 && (p.revents&POLLIN))?recv(fd,&b,1,MSG_DONTWAIT):-1;
+            printf("NETFIX activation client read poll=%d revents=%d poll_errno=%d n=%zd\n",ready,p.revents,pe,n);
+            ok=n==1 && b=='R';
+        }
+    }
+    if(fd>=0) close(fd);
+    printf("NETFIX activation client result=%d\n",ok);
+    return ok;
+}
+
+int main(int argc,char **argv) {
+    setvbuf(stdout,NULL,_IONBF,0);
+    if(argc==2 && !strcmp(argv[1],"activation-server")) return activation_server();
+    @autoreleasepool {
+        // configd and mDNSResponder start asynchronously during a cold boot.
+        sleep(20);
+        puts("NETFIX phase=activation");
+        int activation=activation_client();
+        printf("NETFIX_ACTIVATION %s\n",activation?"PASS":"FAIL");
+        puts("NETFIX phase=network");
+        inspect_configuration();
+        int direct=direct_resolver("example.com");
+        numeric_tcp("example.com");
+        numeric_tcp("www.apple.com");
+        int udp=0;
+        for(int i=0;i<4 && !udp;i++) { udp=private_dns(); if(!udp) sleep(5); }
+        int dns=libc_and_tcp("example.com");
+        int apple=libc_and_tcp("www.apple.com");
+        int store=libc_and_tcp("apps.apple.com");
+        reachability();
+        int h1=https(@"https://example.com/",NO);
+        int h2=https(@"https://www.apple.com/",NO);
+        int h3=https(@"https://apps.apple.com/us/",NO);
+        int network=direct && udp && dns && apple && store && h1 && h2 && h3;
+        // Require a second successful round before calling the external network
+        // smoke stable. A first failure remains a failure; do not retry it away.
+        if(network) {
+            puts("NETFIX phase=network-repeat");
+            int d2=libc_and_tcp("example.com");
+            int a2=libc_and_tcp("www.apple.com");
+            int s2=libc_and_tcp("apps.apple.com");
+            int h4=https(@"https://example.com/",NO);
+            int h5=https(@"https://www.apple.com/",NO);
+            int h6=https(@"https://apps.apple.com/us/",NO);
+            network &= d2 && a2 && s2 && h4 && h5 && h6;
+            printf("NETFIX_NETWORK_REPEAT %s\n",network?"PASS":"FAIL");
+        } else puts("NETFIX_NETWORK_REPEAT NOT_RUN (first round failed)");
+        printf("NETFIX_NETWORK %s\n",network?"PASS":"FAIL");
+
+        puts("NETFIX phase=resolver-control");
+        numeric_name();
+        local_dns_socket();
+        inspect_dns_snapshot();
+        dnssd_bounded(1);
+        dnssd_bounded(0);
+        libc_and_tcp("example.com.");
+        puts("NETFIX phase=auth-transport");
+        // Apple's published enterprise network requirements (support.apple.com/101555).
+        const char *hosts[]={"account.apple.com","appleid.cdn-apple.com","idmsa.apple.com","gsa.apple.com"};
+        int transport=1;
+        for(unsigned i=0;i<sizeof hosts/sizeof hosts[0];++i) {
+            int d=libc_and_tcp(hosts[i]);
+            int h=https([NSString stringWithFormat:@"https://%s/",hosts[i]],YES);
+            transport &= d && h;
+        }
+        // These names come from the original firmware jobs, not fabricated endpoints.
+        puts("NETFIX phase=auth-services");
+        int ak=account_service("com.apple.ak.auth.xpc");
+        int aa=account_service("com.apple.aa.daemon.xpc");
+        int setup=account_service("com.apple.appleidsetup.xpc");
+        int services=ak && aa && setup;
+        int web=https(@"https://www.icloud.com/",NO);
+        printf("NETFIX_AUTH_TRANSPORT %s\n",transport?"PASS":"FAIL");
+        printf("NETFIX_AUTH_SERVICE_LOOKUP %s\n",services?"PASS":"UNVERIFIED");
+        printf("NETFIX_ICLOUD_WEB_HTTP %s\n",web?"PASS":"FAIL");
+        printf("NETFIX_SIGNIN NOT_RUN (no credentials or interactive 2FA)\n");
+        int ok=activation && network && transport && services && web;
+        printf("NETFIX_RESULT %s\n",ok?"PASS":"FAIL");
+        return ok?0:1;
+    }
+}
