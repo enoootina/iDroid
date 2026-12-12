@@ -650,6 +650,47 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   return Sys::ok(r);
 }
 
+// Darwin LP64 msghdr_x extends msghdr (48 bytes) with an 8-byte receive length
+// (interface layout: sys/socket_private.h). Deliberately limited to UDP with
+// no ancillary data; do not silently discard unsupported control messages.
+Sys socket_batch(int fd, uint64_t addr, uint64_t count, uint64_t flags, bool receive) {
+  constexpr uint64_t kStride = 56, kDataLen = 48, kMaxBatch = 256;
+  constexpr uint64_t kDontWait = 0x80;  // Darwin MSG_DONTWAIT
+  if (!receive && torch::is_inherited_writable(fd)) return Sys::fail(d::EPERM_);
+  if (!count || count > kMaxBatch || (flags & ~kDontWait)) return Sys::fail(d::EINVAL_);
+  if (!vm::range_in_guest(addr, count * kStride)) return Sys::fail(d::EFAULT_);
+
+  int type = 0, domain = 0;
+  socklen_t len = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0) return Sys::fail(d::err(errno));
+  len = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) < 0) return Sys::fail(d::err(errno));
+  if (type != SOCK_DGRAM || (domain != AF_INET && domain != AF_INET6 &&
+      !(domain == AF_UNIX && lo_bound_port(fd) >= 0))) return Sys::fail(d::EOPNOTSUPP_);
+
+  // Validate unsupported header fields before sending any messages.
+  // Send batches use the connected peer; the datalen field is not an output.
+  for (uint64_t i = 0; i < count; ++i) {
+    const uint64_t m = addr + i * kStride;
+    if (*gp<uint64_t>(m + 32) || *gp<uint32_t>(m + 40)) return Sys::fail(d::EOPNOTSUPP_);
+    if (!receive && (*gp<uint64_t>(m) || *gp<uint32_t>(m + 8) ||
+        *gp<uint32_t>(m + 44) || *gp<uint64_t>(m + kDataLen))) return Sys::fail(d::EINVAL_);
+  }
+
+  // NETFIX: use the same address translation, descriptor protections and
+  // error mapping as ordinary sendmsg/recvmsg. Once a datagram completes,
+  // drain additional messages without blocking; return the completed count.
+  const int host_flags = message_flags(static_cast<uint32_t>(flags));
+  uint64_t completed = 0;
+  for (; completed < count; ++completed) {
+    uint64_t m = addr + completed * kStride;
+    Sys r = socket_message(fd, m, host_flags | (completed ? MSG_DONTWAIT : 0), receive);
+    if (r.err) return completed ? Sys::ok(completed) : r;
+    if (receive) *gp<uint64_t>(m + kDataLen) = r.v0;
+  }
+  return Sys::ok(completed);
+}
+
 Sys open_socket(int domain, int type, int protocol) {
   if (domain == 2 || domain == 30) {
     if ((type != SOCK_STREAM && type != SOCK_DGRAM) ||
@@ -1347,6 +1388,9 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = socket_message(fd, a[1], message_flags(a[2]), recv);
       return true;
     }
+    case B_sendmsg_x: case B_recvmsg_x:
+      *out = socket_batch(fd, a[1], a[2], a[3], n == B_recvmsg_x);
+      return true;
     case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
     case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
