@@ -6,8 +6,10 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <netdb.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -649,6 +651,47 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   return Sys::ok(r);
 }
 
+// Darwin LP64 msghdr_x extends msghdr (48 bytes) with an 8-byte receive length
+// (interface layout: sys/socket_private.h). Deliberately limited to UDP with
+// no ancillary data; do not silently discard unsupported control messages.
+Sys socket_batch(int fd, uint64_t addr, uint64_t count, uint64_t flags, bool receive) {
+  constexpr uint64_t kStride = 56, kDataLen = 48, kMaxBatch = 256;
+  constexpr uint64_t kDontWait = 0x80;  // Darwin MSG_DONTWAIT
+  if (!receive && torch::is_inherited_writable(fd)) return Sys::fail(d::EPERM_);
+  if (!count || count > kMaxBatch || (flags & ~kDontWait)) return Sys::fail(d::EINVAL_);
+  if (!vm::range_in_guest(addr, count * kStride)) return Sys::fail(d::EFAULT_);
+
+  int type = 0, domain = 0;
+  socklen_t len = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0) return Sys::fail(d::err(errno));
+  len = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) < 0) return Sys::fail(d::err(errno));
+  if (type != SOCK_DGRAM || (domain != AF_INET && domain != AF_INET6 &&
+      !(domain == AF_UNIX && lo_bound_port(fd) >= 0))) return Sys::fail(d::EOPNOTSUPP_);
+
+  // Validate unsupported header fields before sending any messages.
+  // Send batches use the connected peer; the datalen field is not an output.
+  for (uint64_t i = 0; i < count; ++i) {
+    const uint64_t m = addr + i * kStride;
+    if (*gp<uint64_t>(m + 32) || *gp<uint32_t>(m + 40)) return Sys::fail(d::EOPNOTSUPP_);
+    if (!receive && (*gp<uint64_t>(m) || *gp<uint32_t>(m + 8) ||
+        *gp<uint32_t>(m + 44) || *gp<uint64_t>(m + kDataLen))) return Sys::fail(d::EINVAL_);
+  }
+
+  // NETFIX: use the same address translation, descriptor protections and
+  // error mapping as ordinary sendmsg/recvmsg. Once a datagram completes,
+  // drain additional messages without blocking; return the completed count.
+  const int host_flags = message_flags(static_cast<uint32_t>(flags));
+  uint64_t completed = 0;
+  for (; completed < count; ++completed) {
+    uint64_t m = addr + completed * kStride;
+    Sys r = socket_message(fd, m, host_flags | (completed ? MSG_DONTWAIT : 0), receive);
+    if (r.err) return completed ? Sys::ok(completed) : r;
+    if (receive) *gp<uint64_t>(m + kDataLen) = r.v0;
+  }
+  return Sys::ok(completed);
+}
+
 Sys open_socket(int domain, int type, int protocol) {
   if (domain == 2 || domain == 30) {
     if ((type != SOCK_STREAM && type != SOCK_DGRAM) ||
@@ -773,19 +816,27 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   bool nosigpipe = false;
   bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
   bool is_timeval = false;
+  int queue_ioctl = 0;
   if (level == 0xffff) {
     level = SOL_SOCKET;
     switch (opt) {
+      case 2: opt = SO_ACCEPTCONN; break;
       case 4: opt = SO_REUSEADDR; break;
       case 8: opt = SO_KEEPALIVE; break;
+      case 0x10: opt = SO_DONTROUTE; break;
+      case 0x100: opt = SO_OOBINLINE; break;
       case 0x20: opt = SO_BROADCAST; break;
       case 0x200: opt = SO_REUSEPORT; break;
       case 0x1001: opt = SO_SNDBUF; break;
       case 0x1002: opt = SO_RCVBUF; break;
+      case 0x1004: opt = SO_RCVLOWAT; break;
       case 0x1005: opt = SO_SNDTIMEO; is_timeval = true; break;
       case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
       case 0x1007: opt = SO_ERROR; break;
       case 0x1008: opt = SO_TYPE; break;
+      case 0x1020: queue_ioctl = FIONREAD; break;  // SO_NREAD
+      case 0x1024: queue_ioctl = TIOCOUTQ; break;  // SO_NWRITE
+      case 0x1080: opt = SO_LINGER; break;         // SO_LINGER_SEC
       case 0x1022:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
@@ -799,14 +850,44 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         break;
       default: return Sys::fail(d::ENOPROTOOPT_);
     }
-  } else if (level == IPPROTO_IP && opt == 3) {
-    opt = IP_TOS;
-  } else if (level == IPPROTO_TCP && opt == 1) {
-    opt = TCP_NODELAY;
-  } else if (level == IPPROTO_IPV6 && opt == 27) {
-    opt = IPV6_V6ONLY;
+  } else if (!out_if && level == IPPROTO_IP) {
+    switch (opt) {
+      case 3: opt = IP_TOS; break;
+      case 4: opt = IP_TTL; break;
+      default: return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_TCP) {
+    switch (opt) {
+      case 1: opt = TCP_NODELAY; break;
+      case 2: opt = TCP_MAXSEG; break;
+      case 0x10: opt = TCP_KEEPIDLE; break;
+      case 0x101: opt = TCP_KEEPINTVL; break;
+      case 0x102: opt = TCP_KEEPCNT; break;
+      case 0x201: opt = TCP_NOTSENT_LOWAT; break;
+      default: return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_IPV6) {
+    switch (opt) {
+      case 4: opt = IPV6_UNICAST_HOPS; break;
+      case 27: opt = IPV6_V6ONLY; break;
+      case 36: opt = IPV6_TCLASS; break;
+      default: return Sys::fail(d::ENOPROTOOPT_);
+    }
   } else if (!out_if) {
     return Sys::fail(d::ENOPROTOOPT_);
+  }
+  // NETFIX: only report a queue size when the host actually returned one.
+  if (queue_ioctl) {
+    if (!get) return Sys::fail(d::ENOPROTOOPT_);
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
+    int value = 0;
+    if (ioctl(fd, queue_ioctl, &value) < 0) return Sys::fail(d::err(errno));
+    *gp<int>(a[3]) = value;
+    *len = sizeof value;
+    return Sys::ok();
   }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
   struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };
@@ -1157,31 +1238,61 @@ Sys resolve4(const uint64_t* a) {
   sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
   char query[320];
   int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(a[5]), name) + 1;
-  char status[4];
-  bool used_android_dns = false;
-  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
-    used_android_dns = true;
-    if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
-        !memcmp(status, "222", 4)) {
-      // Presence, flags, family, type, protocol and address length are big-endian.
-      // The sockaddr itself is native. No canonical name was requested.
-      uint32_t present;
-      struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
-      static_assert(sizeof(Result) == 40);
-      while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-             recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
-             ntohl(result.header[4]) == sizeof(sockaddr_in) &&
-             result.addr.sin_family == AF_INET && !result.canon_len) {
-        memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-        *len += 4;
-      }
-    }
-  }
-  close(fd);
-  if (!used_android_dns) {
+  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) != 0) {
+    int e = errno;
+    close(fd);
+    // The standalone Linux test host has no Android resolver. Never fall
+    // back to a different DNS path on an Android device.
+    if (e != ENOENT || access("/system/bin/app_process", F_OK) == 0) return Sys::fail(d::err(e));
     resolve4_linux_dns(name, a[5], gp<uint8_t>(a[2]), cap, len);
+    return Sys::ok();
   }
-  return Sys::ok();
+  auto finish = [&](int error) {
+    close(fd);
+    if (!error) return Sys::ok();
+    *len = 0;
+    ILOG(kMissing, "NETFIX Android resolver failed errno %d", error);
+    return Sys::fail(error);
+  };
+  auto receive_exact = [&](void* dst, size_t size) {
+    ssize_t r = recv(fd, dst, size, MSG_WAITALL);
+    if (r < 0) return d::err(errno);
+    return r == static_cast<ssize_t>(size) ? 0 : d::EIO_;
+  };
+  ssize_t written = send(fd, query, n, MSG_NOSIGNAL);
+  if (written != n) return finish(written < 0 ? d::err(errno) : d::EIO_);
+  char status[4];
+  if (int e = receive_exact(status, sizeof status)) return finish(e);
+  // Android dnsproxyd ResponseCode: 222 = results; 401 = operation failed
+  // with a BE32 length followed by the native getaddrinfo error code.
+  if (!memcmp(status, "401", 4)) {
+    uint32_t size;
+    int32_t result;
+    if (int e = receive_exact(&size, sizeof size)) return finish(e);
+    if (ntohl(size) != sizeof result) return finish(d::EIO_);
+    if (int e = receive_exact(&result, sizeof result)) return finish(e);
+    if (result == EAI_NONAME || result == EAI_NODATA) return finish(0);
+    if (result == EAI_AGAIN) return finish(d::EAGAIN_);
+    if (result == EAI_MEMORY) return finish(d::ENOMEM_);
+    return finish(d::EIO_);
+  }
+  if (memcmp(status, "222", 4)) return finish(d::EIO_);
+  // Presence, flags, family, type, protocol and address length are big-endian.
+  // The sockaddr itself is native. No canonical name was requested.
+  struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
+  static_assert(sizeof(Result) == 40);
+  while (cap - *len >= 4) {
+    uint32_t present;
+    if (int e = receive_exact(&present, sizeof present)) return finish(e);
+    if (!present) break;
+    if (ntohl(present) != 1) return finish(d::EIO_);
+    if (int e = receive_exact(&result, sizeof result)) return finish(e);
+    if (ntohl(result.header[4]) != sizeof(sockaddr_in) ||
+        result.addr.sin_family != AF_INET || result.canon_len) return finish(d::EIO_);
+    memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
+    *len += 4;
+  }
+  return finish(0);
 }
 
 bool net_call(int n, const uint64_t* a, Sys* out) {
@@ -1308,6 +1419,9 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = socket_message(fd, a[1], message_flags(a[2]), recv);
       return true;
     }
+    case B_sendmsg_x: case B_recvmsg_x:
+      *out = socket_batch(fd, a[1], a[2], a[3], n == B_recvmsg_x);
+      return true;
     case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
     case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;

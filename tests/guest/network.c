@@ -156,6 +156,8 @@ static int refused(void) {
 
 static int datagram(struct sockaddr* addr);
 static int sockopts_and_close_reuse(void);
+static int netfix_options(void);
+static int netfix_batch(int family);
 static int listener(void);
 static int http(int port);
 
@@ -163,9 +165,92 @@ int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
-            listener() | interfaces() | routing_socket() | refused();
+            listener() | interfaces() | routing_socket() | refused() | netfix_options() |
+            netfix_batch(AF_INET) | netfix_batch(AF_INET6);
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
+  return bad;
+}
+
+// Darwin private LP64 msghdr_x ABI (sys/socket_private.h), syscall numbers
+// from syscalls.master. Call the ABI directly rather than requiring private SDK headers.
+struct netfix_msg_x {
+  struct msghdr msg;
+  size_t datalen;
+};
+_Static_assert(sizeof(struct netfix_msg_x) == 56, "Darwin LP64 msghdr_x");
+enum { netfix_recv_x = 480, netfix_send_x = 481 };
+
+static int netfix_batch(int family) {
+  int fd = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) return 1;
+  int bad = 1;
+  struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET,
+                           .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6,
+                            .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+  struct sockaddr* addr = family == AF_INET ? (struct sockaddr*)&v4 : (struct sockaddr*)&v6;
+  socklen_t len = addr->sa_len;
+  if (bind(fd, addr, len) || getsockname(fd, addr, &len) || connect(fd, addr, len)) goto out;
+  char sent[2][4] = {"one", "two"}, received[3][8] = {};
+  struct iovec si[2] = {{sent[0], 3}, {sent[1], 3}};
+  struct iovec ri[3] = {{received[0], 8}, {received[1], 8}, {received[2], 8}};
+  struct netfix_msg_x tx[2] = {}, rx[3] = {};
+  for (int i = 0; i < 2; ++i) {
+    tx[i].msg.msg_iov = &si[i];
+    tx[i].msg.msg_iovlen = 1;
+  }
+  for (int i = 0; i < 3; ++i) {
+    rx[i].msg.msg_iov = &ri[i];
+    rx[i].msg.msg_iovlen = 1;
+  }
+  if (syscall(netfix_send_x, fd, tx, 2, 0) != 2 || tx[0].datalen || tx[1].datalen) goto out;
+  struct pollfd ready = {fd, POLLIN, 0};
+  if (poll(&ready, 1, 2000) != 1) goto out;
+  if (syscall(netfix_recv_x, fd, rx, 3, MSG_DONTWAIT) != 2 ||
+      rx[0].datalen != 3 || rx[1].datalen != 3 ||
+      memcmp(received[0], sent[0], 3) || memcmp(received[1], sent[1], 3)) goto out;
+  if (syscall(netfix_recv_x, fd, rx, 1, MSG_DONTWAIT) != -1 || errno != EAGAIN) goto out;
+  if (syscall(netfix_send_x, fd, tx, 0, 0) != -1 || errno != EINVAL) goto out;
+  bad = 0;
+out:
+  close(fd);
+  printf("NETFIX UDP batch family %d: %s\n", family, bad ? "failed" : "ok");
+  return bad;
+}
+
+// Local-only regression: no public DNS or external server needed.
+static int netfix_options(void) {
+  int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) return 1;
+  int kq = -1, bad = 1, ttl = 42, actual = 0;
+  socklen_t len = sizeof actual;
+  if (setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) ||
+      getsockopt(fd, IPPROTO_IP, IP_TTL, &actual, &len) || actual != ttl) goto out;
+  if (setsockopt(fd, IPPROTO_IP, 0x7fff, &ttl, sizeof ttl) != -1 ||
+      errno != ENOPROTOOPT) goto out;
+  struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  len = sizeof addr;
+  if (bind(fd, (struct sockaddr*)&addr, len) ||
+      getsockname(fd, (struct sockaddr*)&addr, &len) ||
+      connect(fd, (struct sockaddr*)&addr, len)) goto out;
+  if (send(fd, "ping", 4, 0) != 4) goto out;
+  struct pollfd ready = {fd, POLLIN, 0};
+  if (poll(&ready, 1, 2000) != 1) goto out;
+  len = sizeof actual;
+  if (getsockopt(fd, SOL_SOCKET, 0x1020, &actual, &len) || actual != 4) goto out;
+  kq = kqueue();
+  if (kq < 0) goto out;
+  struct kevent64_s ev = {.ident = (uint64_t)fd, .filter = EVFILT_WRITE, .flags = EV_ADD};
+  struct timespec timeout = {3, 0};
+  if (kevent64(kq, &ev, 1, &ev, 1, 0, &timeout) != 1 ||
+      ev.filter != EVFILT_WRITE || (ev.flags & (EV_ERROR | EV_EOF)) || ev.data <= 0) goto out;
+  bad = 0;
+out:
+  if (kq >= 0) close(kq);
+  close(fd);
+  printf("NETFIX options and writable event: %s\n", bad ? "failed" : "ok");
   return bad;
 }
 

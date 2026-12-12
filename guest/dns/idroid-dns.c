@@ -31,9 +31,21 @@ static void answer(xpc_connection_t peer, xpc_object_t request);
 static int serve_queries(void);
 static void publish_service(void);
 
+// A failed bind at boot is not permanent: XPC remains available while we retry.
+// Only publish the resolver after the private port is actually listening.
+static void start_udp_service(void) {
+  if (serve_queries()) {
+    fprintf(stderr, "NETFIX DNS UDP listener ready\n");
+    publish_service();
+  } else {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      start_udp_service();
+    });
+  }
+}
+
 int main(void) {
-  // en0's service names this daemon's server, so only once the server is there.
-  if (serve_queries()) publish_service();
+  start_udp_service();
   xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
     if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
@@ -48,12 +60,14 @@ int main(void) {
   dispatch_main();
 }
 
-static void add_record(xpc_object_t results, const char* name, int type, const void* addr) {
+// DNS-SD interface error values from dns_sd.h.
+enum { kDnsServiceUnknown = -65537, kDnsServiceNoRecord = -65554 };
+static void add_record(xpc_object_t results, const char* name, int type, const void* addr, int error) {
   xpc_object_t rr = xpc_dictionary_create(NULL, NULL, 0);
   xpc_dictionary_set_uint64(rr, "flags", 2);
   xpc_dictionary_set_uint64(rr, "rclass", 1);
   xpc_dictionary_set_uint64(rr, "interface_index", 0);
-  xpc_dictionary_set_int64(rr, "error", addr ? 0 : -65554);
+  xpc_dictionary_set_int64(rr, "error", error);
   xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? 4 : 0);
   xpc_dictionary_set_uint64(rr, "rtype", type);
   xpc_dictionary_set_string(rr, "rname", name);
@@ -96,13 +110,13 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     uint32_t addresses[16] = {0};
     size_t len = sizeof addresses;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
-      len = 0;
+    int failed = sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len);
+    if (failed || len < 4) len = 0;
     xpc_object_t results = xpc_array_create(NULL, 0);
-    if (q.want_svcb) add_record(results, q.name, 65, NULL);
-    add_record(results, q.name, 28, NULL);
-    if (!len) add_record(results, q.name, 1, NULL);
-    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+    if (q.want_svcb) add_record(results, q.name, 65, NULL, kDnsServiceNoRecord);
+    add_record(results, q.name, 28, NULL, kDnsServiceNoRecord);
+    if (!len) add_record(results, q.name, 1, NULL, failed ? kDnsServiceUnknown : kDnsServiceNoRecord);
+    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i], 0);
     xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(event, "id", q.req_id);
     xpc_dictionary_set_value(event, "results", results);
@@ -169,7 +183,11 @@ static void reply(struct Query* q) {
     uint32_t addresses[16];
     size_t size = sizeof addresses;
     name[name_len] = 0;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;
+    if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) {
+      // A resolver error is not proof of an empty DNS record set.
+      out[3] = 0x82;  // RA | SERVFAIL
+      size = 0;
+    }
     for (size_t i = 0; i < size / 4 && len + 16 <= sizeof out; ++i, ++count) {
       // The name is the question's (a pointer to offset 12), class IN, a minute.
       const uint8_t rr[12] = {0xc0, kDnsHeader, 0, 1, 0, 1, 0, 0, 0, kDnsTtl, 0, 4};
@@ -401,6 +419,7 @@ static void publish_service(void) {
       have = -1;
       return;
     }
+    fprintf(stderr, "NETFIX DNS service %s\n", up ? "published" : "withdrawn");
     last = now;
     have = up;
   });
