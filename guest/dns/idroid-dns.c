@@ -60,12 +60,14 @@ int main(void) {
   dispatch_main();
 }
 
-static void add_record(xpc_object_t results, const char* name, int type, const void* addr) {
+// DNS-SD interface error values from dns_sd.h.
+enum { kDnsServiceUnknown = -65537, kDnsServiceNoRecord = -65554 };
+static void add_record(xpc_object_t results, const char* name, int type, const void* addr, int error) {
   xpc_object_t rr = xpc_dictionary_create(NULL, NULL, 0);
   xpc_dictionary_set_uint64(rr, "flags", 2);
   xpc_dictionary_set_uint64(rr, "rclass", 1);
   xpc_dictionary_set_uint64(rr, "interface_index", 0);
-  xpc_dictionary_set_int64(rr, "error", addr ? 0 : -65554);
+  xpc_dictionary_set_int64(rr, "error", error);
   xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? 4 : 0);
   xpc_dictionary_set_uint64(rr, "rtype", type);
   xpc_dictionary_set_string(rr, "rname", name);
@@ -108,13 +110,13 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     uint32_t addresses[16] = {0};
     size_t len = sizeof addresses;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
-      len = 0;
+    int failed = sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len);
+    if (failed || len < 4) len = 0;
     xpc_object_t results = xpc_array_create(NULL, 0);
-    if (q.want_svcb) add_record(results, q.name, 65, NULL);
-    add_record(results, q.name, 28, NULL);
-    if (!len) add_record(results, q.name, 1, NULL);
-    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+    if (q.want_svcb) add_record(results, q.name, 65, NULL, kDnsServiceNoRecord);
+    add_record(results, q.name, 28, NULL, kDnsServiceNoRecord);
+    if (!len) add_record(results, q.name, 1, NULL, failed ? kDnsServiceUnknown : kDnsServiceNoRecord);
+    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i], 0);
     xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(event, "id", q.req_id);
     xpc_dictionary_set_value(event, "results", results);
