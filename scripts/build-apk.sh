@@ -31,10 +31,81 @@ if [ -z "$VERSION_CODE" ]; then
   [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: warning: no git history: version code 1"; }
 fi
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
-"$BT/aapt2" compile --dir app/res -o "$O/res.zip"
-"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
+# This branch builds a separately installed experimental app. Work in a staged
+# copy so the upstream Java package and its test sources remain unchanged.
+APP="$O/netfix-app"
+cp -R app "$APP"
+python3 - "$APP" <<'PY_NETFIX'
+from pathlib import Path
+import sys
+app = Path(sys.argv[1])
+for p in app.rglob("*"):
+    if p.is_file() and p.suffix in (".java", ".xml", ".c", ".h"):
+        text = p.read_text(encoding="utf-8")
+        text = text.replace("dev.idroid.panel", "dev.enoootina.netfix")
+        text = text.replace("dev/idroid/panel", "dev/enoootina/netfix")
+        text = text.replace("dev_idroid_panel", "dev_enoootina_netfix")
+        if p.suffix == ".xml" and p.parent.name.startswith("values"):
+            text = "\n".join(line if 'name="about_trademark"' in line else
+                             line.replace("iDroid", "NetFix Lab")
+                             for line in text.split("\n"))
+        p.write_text(text, encoding="utf-8")
+def change(path, old, new):
+    p = app / path
+    text = p.read_text(encoding="utf-8")
+    if text.count(old) != 1:
+        raise SystemExit("NETFIX staging anchor missing or ambiguous: " + path)
+    p.write_text(text.replace(old, new), encoding="utf-8")
+# The JNI source now lives under build/apk/netfix-app, not app/jni.
+# Resolve its shared protocol header from the original kernel include directory.
+change("jni/display.c", '#include "../../kernel/display_link.h"', '#include "display_link.h"')
+change("AndroidManifest.xml", 'android:label="iDroid"', 'android:label="NetFix Lab"')
+java = "src/dev/idroid/panel/"
+# The panel may otherwise mistake the original app's loopback listener for its
+# own boot. Use a distinct default pair and always pass it to the native kernel.
+change(java + "PanelLink.java", "static final int PORT = 27042;", "static final int PORT = 27142;")
+change(java + "Kernel.java", "if (override == null && port != PanelLink.PORT)", "if (override == null)")
+# Do not suggest upstream APKs (different identity and signing certificate).
+change(java + "UpdateCheck.java", 'static final String REPO = "tiann/iDroid";',
+       'static final String REPO = "enoootina/iDroid";')
+change(java + "MainActivity.java", "UpdateCheck.onLaunch(this);",
+       "/* NetFix Lab: no automatic release offers. */")
+# Original project artwork is not the identity of this modified build.
+icon = '''<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#4A90E2" android:pathData="M24,28 L36,28 L72,66 L72,28 L84,28 L84,80 L72,80 L36,42 L36,80 L24,80 Z"/>
+</vector>
+'''
+(app / "res/drawable/ic_launcher_foreground.xml").write_text(icon, encoding="utf-8")
+(app / "res/drawable/ic_launcher_monochrome.xml").write_text(icon.replace("#4A90E2", "#FFFFFF"), encoding="utf-8")
+(app / (java + "BootAnimation.java")).write_text('''// SPDX-License-Identifier: GPL-3.0-or-later
+package dev.enoootina.netfix;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+final class BootAnimation {
+    static final float INTRO = 0.6f, WIDTH = 232, TOP = -116, BOTTOM = 116;
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    void draw(Canvas c, float cx, float cy, float unit, float t) {
+        c.save();
+        c.translate(cx, cy);
+        c.scale(unit, unit);
+        paint.setColor(0xFF4A90E2);
+        Path n = new Path();
+        n.moveTo(-64, -64); n.lineTo(-40, -64); n.lineTo(40, 24);
+        n.lineTo(40, -64); n.lineTo(64, -64); n.lineTo(64, 64);
+        n.lineTo(40, 64); n.lineTo(-40, -24); n.lineTo(-40, 64);
+        n.lineTo(-64, 64); n.close();
+        c.drawPath(n, paint);
+        c.restore();
+    }
+}
+''', encoding="utf-8")
+PY_NETFIX
+"$BT/aapt2" compile --dir "$APP/res" -o "$O/res.zip"
+"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$APP/AndroidManifest.xml" --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
-javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
+javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find "$APP/src" "$O/gen" -name '*.java')
 "$BT/d8" --lib "$JAR" --min-api 26 --output "$O/dex" $(find "$O/classes" -name '*.class')
 (cd "$O/dex" && zip -q -j ../base.apk classes.dex)
 mkdir -p "$O/lib/arm64-v8a"
@@ -43,7 +114,7 @@ cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
-"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
+"$CC" -O2 -Wall -Wextra -shared -fPIC -I "$PWD/kernel" -o "$O/lib/arm64-v8a/libidroidpanel.so" "$APP/jni/display.c" \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
@@ -163,5 +234,6 @@ if ! "$BT/apksigner" verify --verbose --print-certs "$O/idroid.apk"; then
   rm -f "$O/idroid.apk"
   exit 1
 fi
+"$BT/aapt2" dump badging "$O/idroid.apk" | grep -q "^package: name='dev.enoootina.netfix'"
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"
