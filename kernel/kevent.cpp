@@ -75,6 +75,7 @@ struct Knote {
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
+  uint64_t deferred_stream;  // cookie of a fresh Internet stream, not yet connected/listening
   bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
@@ -235,6 +236,12 @@ int g_epoll = -1;
 pthread_t g_epoll_thread;
 constexpr int kSockBits = 1024;
 uint64_t g_sock_connecting[kSockBits / 64];
+// Only sockets observed at creation are eligible. Unknown/inherited sockets keep
+// the previous behavior. Bounded tracking avoids per-fd limits and unbounded state.
+constexpr unsigned kFreshStreamSlots = 256;
+uint64_t g_fresh_streams[kFreshStreamSlots];
+unsigned g_fresh_next;
+bool g_fresh_enabled = true;
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
 bool g_threads_started = false;
@@ -556,11 +563,52 @@ void kick_timers() {
   queue_wake(&g_timer_seq, false);
 }
 
+uint64_t stream_cookie(int fd) {
+#ifdef SO_COOKIE
+  uint64_t cookie = 0;
+  socklen_t len = sizeof cookie;
+  if (getsockopt(fd, SOL_SOCKET, SO_COOKIE, &cookie, &len) == 0 &&
+      len == sizeof cookie) return cookie;
+#else
+  (void)fd;
+#endif
+  return 0;
+}
+
+uint64_t fresh_cookie(int fd) {
+  if (!g_fresh_enabled) return 0;
+  uint64_t cookie = stream_cookie(fd);
+  if (!cookie) return 0;
+  for (uint64_t known : g_fresh_streams)
+    if (known == cookie) return cookie;
+  return 0;
+}
+
 void epoll_arm(int i) {
   Knote& k = g_knotes[i];
-  if (k.in_epoll || !epoll_events(k)) return;
+  if (k.in_epoll || k.deferred_stream || !epoll_events(k)) return;
   k.in_epoll = true;
   update_epoll(static_cast<int>(k.kev.ident));
+}
+
+// Caller holds g_lock. Release every registration for this socket, including
+// dup aliases and descriptors above the legacy EVFILT_SOCK bitmap.
+void release_fresh(uint64_t cookie) {
+  if (!cookie) return;
+  bool tracked = false;
+  for (auto& known : g_fresh_streams) {
+    if (known == cookie) {
+      known = 0;
+      tracked = true;
+    }
+  }
+  if (!tracked) return;
+  for (int i = 0; i < g_knote_end; ++i) {
+    auto& k = g_knotes[i];
+    if (!k.used || k.dying || k.deferred_stream != cookie) continue;
+    k.deferred_stream = 0;
+    if (k.enabled && !k.active) epoll_arm(i);
+  }
 }
 
 void timer_set(Knote& k) {
@@ -688,6 +736,9 @@ int apply(int kq, const Kev& c) {
       case EVFILT_READ:
       case EVFILT_WRITE:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        // Fresh TCP sockets produce a premature EPOLLHUP on Linux.
+        // Leave the knote parked until connect/listen changes the socket state.
+        k.deferred_stream = fresh_cookie(static_cast<int>(c.ident));
         epoll_arm(i);
         break;
       case EVFILT_SOCK:
@@ -1320,9 +1371,37 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
 namespace {
 }  // namespace
 
+// This lab implements the pre-connect observation from tiann/iDroid#455
+// without extending local socket or private EVFILT_SOCK semantics.
+void socket_opened_stream(int fd) {
+  KevHold h;
+  if (!g_fresh_enabled) return;
+  uint64_t cookie = stream_cookie(fd);
+  if (!cookie) return;
+  auto& slot = g_fresh_streams[g_fresh_next++ % kFreshStreamSlots];
+  // At capacity, fall back to the original epoll behavior for the evicted
+  // socket, rather than ever leaving a registration stranded.
+  release_fresh(slot);
+  slot = cookie;
+}
+
+void socket_stream_transition(int fd) {
+  KevHold h;
+  release_fresh(stream_cookie(fd));
+}
+
+void socket_before_fork() {
+  KevHold h;
+  // A socket inherited by another process can transition without our callback.
+  // Stop deferring in this parent and release its parked watches before fork.
+  g_fresh_enabled = false;
+  for (unsigned i = 0; i < kFreshStreamSlots; ++i) release_fresh(g_fresh_streams[i]);
+}
+
 void socket_connecting(int fd) {
   KevHold h;
   set_sock_connecting(fd, true);
+  release_fresh(stream_cookie(fd));
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (k.used && !k.dying && k.kev.ident == uint64_t(fd) && k.kev.filter == EVFILT_SOCK) epoll_arm(i);
@@ -1366,6 +1445,9 @@ void reset_after_fork() {
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
   memset(g_sock_connecting, 0, sizeof g_sock_connecting);
+  memset(g_fresh_streams, 0, sizeof g_fresh_streams);
+  g_fresh_next = 0;
+  g_fresh_enabled = true;
   // Only what the parent used is written: the tables are megabytes, and a page that is
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {

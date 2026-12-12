@@ -12,6 +12,10 @@ namespace idroid::kevent {
 
 trap::Sys kqueue_create();
 void socket_connecting(int fd);
+// Experimental: track only newly opened Internet stream sockets.
+void socket_opened_stream(int fd);
+void socket_stream_transition(int fd);
+void socket_before_fork();
 void fd_closed(int fd);
 // The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
 void fd_replaced(int fd);

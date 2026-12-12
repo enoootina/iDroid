@@ -158,15 +158,21 @@ static int datagram(struct sockaddr* addr);
 static int sockopts_and_close_reuse(void);
 static int netfix_options(void);
 static int netfix_batch(int family);
+static int netfix_preconnect(int family, int high_fd);
 static int listener(void);
 static int http(int port);
 
 int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-  int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
-            listener() | interfaces() | routing_socket() | refused() | netfix_options() |
-            netfix_batch(AF_INET) | netfix_batch(AF_INET6);
+  // Fresh-stream tracking intentionally releases watches before the process forks.
+  // Run the pre-connect checks before routing_socket() exercises fork.
+  int bad = netfix_preconnect(AF_INET, 0);
+  bad |= netfix_preconnect(AF_INET6, 0);
+  bad |= netfix_preconnect(AF_INET, 1);
+  bad |= datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
+         listener() | interfaces() | routing_socket() | refused() | netfix_options() |
+         netfix_batch(AF_INET) | netfix_batch(AF_INET6);
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
@@ -216,6 +222,73 @@ static int netfix_batch(int family) {
 out:
   close(fd);
   printf("NETFIX UDP batch family %d: %s\n", family, bad ? "failed" : "ok");
+  return bad;
+}
+
+// Register before connect/listen, then transition through a duplicate of
+// each descriptor. A fresh TCP socket must not produce Linux's early HUP.
+static int netfix_preconnect(int family, int high_fd) {
+  int server = -1, client = -1, sd = -1, cd = -1, kq = -1, accepted = -1;
+  int bad = 1, skipped = 0, seen_read = 0, seen_write = 0;
+  struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET,
+                           .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6,
+                            .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+  struct sockaddr* addr = family == AF_INET ? (struct sockaddr*)&v4 : (struct sockaddr*)&v6;
+  socklen_t len = addr->sa_len;
+  struct timespec quiet = {0, 100000000}, wait = {3, 0};
+  struct kevent64_s ev[2] = {}, got[2] = {};
+  server = socket(family, SOCK_STREAM, IPPROTO_TCP);
+  client = socket(family, SOCK_STREAM, IPPROTO_TCP);
+  if (server < 0 || client < 0) goto out;
+  if (high_fd) {
+    int high = fcntl(client, F_DUPFD, 1024);
+    if (high < 0) {
+      printf("NETFIX high-fd readiness: skipped (descriptor limit, errno %d)\n", errno);
+      skipped = 1;
+      bad = 0;
+      goto out;
+    }
+    close(client);
+    client = high;
+  }
+  sd = dup(server);
+  cd = dup(client);
+  kq = kqueue();
+  if (sd < 0 || cd < 0 || kq < 0 || fcntl(server, F_SETFL, O_NONBLOCK) ||
+      fcntl(client, F_SETFL, O_NONBLOCK)) goto out;
+  if (bind(server, addr, len) || getsockname(server, addr, &len)) goto out;
+  ev[0] = (struct kevent64_s){.ident = (uint64_t)server, .filter = EVFILT_READ, .flags = EV_ADD | EV_ONESHOT};
+  ev[1] = (struct kevent64_s){.ident = (uint64_t)client, .filter = EVFILT_WRITE, .flags = EV_ADD | EV_ONESHOT};
+  if (kevent64(kq, ev, 2, NULL, 0, 0, NULL)) goto out;
+  if (kevent64(kq, NULL, 0, got, 2, 0, &quiet) != 0) goto out;
+  if (listen(sd, 1)) goto out;
+  if (connect(cd, addr, len) && errno != EINPROGRESS) goto out;
+  for (int attempt = 0; attempt < 2 && !(seen_read && seen_write); ++attempt) {
+    int n = kevent64(kq, NULL, 0, got, 2, 0, &wait);
+    if (n <= 0) goto out;
+    for (int i = 0; i < n; ++i) {
+      if (got[i].flags & (EV_EOF | EV_ERROR)) goto out;
+      if (got[i].ident == (uint64_t)server && got[i].filter == EVFILT_READ) seen_read = 1;
+      else if (got[i].ident == (uint64_t)client && got[i].filter == EVFILT_WRITE) seen_write = 1;
+      else goto out;
+    }
+  }
+  if (!seen_read || !seen_write) goto out;
+  int err = -1;
+  len = sizeof err;
+  if (getsockopt(client, SOL_SOCKET, SO_ERROR, &err, &len) || err) goto out;
+  accepted = accept(server, NULL, NULL);
+  if (accepted < 0) goto out;
+  bad = 0;
+out:
+  if (accepted >= 0) close(accepted);
+  if (kq >= 0) close(kq);
+  if (sd >= 0) close(sd);
+  if (cd >= 0) close(cd);
+  if (server >= 0) close(server);
+  if (client >= 0) close(client);
+  printf("NETFIX preconnect family %d high-fd %d: %s\n", family, high_fd, bad ? "failed" : skipped ? "skipped" : "ok");
   return bad;
 }
 
