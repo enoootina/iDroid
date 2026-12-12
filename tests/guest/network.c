@@ -157,6 +157,7 @@ static int refused(void) {
 static int datagram(struct sockaddr* addr);
 static int sockopts_and_close_reuse(void);
 static int netfix_options(void);
+static int netfix_packetinfo(int family, int private_port);
 static int netfix_batch(int family);
 static int netfix_preconnect(int family, int high_fd);
 static int listener(void);
@@ -172,7 +173,9 @@ int main(int argc, char** argv) {
   bad |= netfix_preconnect(AF_INET, 1);
   bad |= datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
          listener() | interfaces() | routing_socket() | refused() | netfix_options() |
-         netfix_batch(AF_INET) | netfix_batch(AF_INET6);
+         netfix_batch(AF_INET) | netfix_batch(AF_INET6) |
+         netfix_packetinfo(AF_INET, 0) | netfix_packetinfo(AF_INET, 105) |
+         netfix_packetinfo(AF_INET6, 0);
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
@@ -289,6 +292,77 @@ out:
   if (server >= 0) close(server);
   if (client >= 0) close(client);
   printf("NETFIX preconnect family %d high-fd %d: %s\n", family, high_fd, bad ? "failed" : skipped ? "skipped" : "ok");
+  return bad;
+}
+
+// Verify actual received ancillary bytes, not just setsockopt success.
+// Also exercise the IPv4 -> private AF_UNIX conversion with options enabled
+// before bind, and independent disabling of the destination record.
+static int netfix_packetinfo(int family, int private_port) {
+  int rx = -1, tx = -1, bad = 1, on = 1, off = 0, actual = 0;
+  struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET,
+                           .sin_port = htons(private_port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6,
+                            .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+  struct sockaddr* addr = family == AF_INET ? (struct sockaddr*)&v4 : (struct sockaddr*)&v6;
+  socklen_t len = addr->sa_len;
+  rx = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+  tx = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+  if (rx < 0 || tx < 0) goto out;
+  if (family == AF_INET) {
+    if (setsockopt(rx, IPPROTO_IP, 7, &on, sizeof on) ||
+        setsockopt(rx, IPPROTO_IP, 20, &on, sizeof on)) goto out;
+  } else {
+    if (setsockopt(rx, IPPROTO_IPV6, 61, &on, sizeof on) ||
+        setsockopt(rx, IPPROTO_IPV6, 37, &on, sizeof on)) goto out;
+  }
+  if (bind(rx, addr, len) || getsockname(rx, addr, &len)) goto out;
+  for (int round = 0; round < (family == AF_INET ? 2 : 1); ++round) {
+    if (round && setsockopt(rx, IPPROTO_IP, 7, &off, sizeof off)) goto out;
+    if (family == AF_INET) {
+      socklen_t size = sizeof actual;
+      if (getsockopt(rx, IPPROTO_IP, 7, &actual, &size) || actual != !round) goto out;
+      size = sizeof actual;
+      if (getsockopt(rx, IPPROTO_IP, 20, &actual, &size) || !actual) goto out;
+    }
+    if (sendto(tx, "x", 1, 0, addr, len) != 1) goto out;
+    struct pollfd ready = {rx, POLLIN, 0};
+    if (poll(&ready, 1, 3000) != 1) goto out;
+    char data = 0;
+    union { struct cmsghdr align; unsigned char bytes[128]; } control = {0};
+    struct iovec iov = {&data, 1};
+    struct msghdr msg = {.msg_iov=&iov, .msg_iovlen=1, .msg_control=control.bytes,
+                         .msg_controllen=sizeof control.bytes};
+    if (recvmsg(rx, &msg, 0) != 1 || data != 'x' || (msg.msg_flags & MSG_CTRUNC)) goto out;
+    int dst = 0, iface = 0, hop = 0;
+    for (struct cmsghdr* h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
+      unsigned char* p = CMSG_DATA(h);
+      if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == 7 &&
+          h->cmsg_len == CMSG_LEN(4)) {
+        uint32_t ip; memcpy(&ip, p, 4);
+        dst = ip == htonl(INADDR_LOOPBACK);
+      } else if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == 20 &&
+                 h->cmsg_len >= CMSG_LEN(11)) {
+        uint16_t index; memcpy(&index, p + 2, 2);
+        iface = p[1] == AF_LINK && index == if_nametoindex("lo0");
+      } else if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == 46 &&
+                 h->cmsg_len == CMSG_LEN(20)) {
+        uint32_t index; memcpy(&index, p + 16, 4);
+        dst = !memcmp(p, &v6.sin6_addr, 16);
+        iface = index == if_nametoindex("lo0");
+      } else if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == 47 &&
+                 h->cmsg_len == CMSG_LEN(4)) {
+        int value; memcpy(&value, p, 4);
+        hop = value > 0 && value <= 255;
+      }
+    }
+    if (dst != !round || !iface || (family == AF_INET6 && !hop)) goto out;
+  }
+  bad = 0;
+out:
+  if (rx >= 0) close(rx);
+  if (tx >= 0) close(tx);
+  printf("NETFIX packetinfo family %d private %d: %s\n", family, !!private_port, bad ? "failed" : "ok");
   return bad;
 }
 
