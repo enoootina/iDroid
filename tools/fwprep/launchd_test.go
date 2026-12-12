@@ -586,3 +586,81 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 		}
 	}
 }
+
+// A previously prepared root must restore the real store jobs and remove the
+// persistent disables. Store jobs retain MachServices but start on demand.
+func TestNetFixStoreJobsMigration(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	for _, dir := range []string{xpc, db} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	labels := []string{"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored", "com.apple.jetpackassetd"}
+	jobs, expected := map[string]any{}, map[string]any{}
+	disabled := map[string]any{"com.apple.bookassetd": true, "com.example.userDisabled": true}
+	for _, label := range labels {
+		key := "/System/Library/LaunchDaemons/" + label + ".plist"
+		services := map[string]any{label + ".test": true}
+		jobs[key] = map[string]any{
+			"Label": label, "RunAtLoad": true, "KeepAlive": true,
+			"MachServices": services, "ProgramArguments": []any{"/usr/libexec/" + label},
+		}
+		expected[key] = map[string]any{
+			"Label": label, "MachServices": services, "ProgramArguments": []any{"/usr/libexec/" + label},
+		}
+		disabled[label] = true
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache+".orig", map[string]any{"LaunchDaemons": jobs}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("p1-2-v11-netfix-auth1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(db, "disabled.plist"), disabled); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := jobCmd([]string{"-root", root}); err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		got := doc["LaunchDaemons"].(map[string]any)
+		for key, want := range expected {
+			if !reflect.DeepEqual(got[key], want) {
+				t.Errorf("store job not restored on demand: %s: %#v", key, got[key])
+			}
+		}
+		raw, err = os.ReadFile(filepath.Join(db, "disabled.plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var overrides map[string]any
+		if _, err := plist.Unmarshal(raw, &overrides); err != nil {
+			t.Fatal(err)
+		}
+		for _, label := range labels {
+			if _, ok := overrides[label]; ok {
+				t.Errorf("%s remains disabled", label)
+			}
+		}
+		for _, label := range []string{"com.apple.bookassetd", "com.example.userDisabled"} {
+			if overrides[label] != true {
+				t.Errorf("unrelated override changed: %s", label)
+			}
+		}
+	}
+}
