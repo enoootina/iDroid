@@ -215,6 +215,22 @@ struct BrokerRequest {
   uint8_t token[16];
 };
 std::atomic<int> g_fileport_broker{-1};
+// Process-local ownership records. Never expose the retained transport
+// descriptors to a forked guest child. A private mutex serializes publication
+// of these copies with host fork; the shared export table stays in launchd.
+struct OwnedExport { int fd; uint64_t dev, ino; };
+OwnedExport g_owned_exports[kSocketExports]{};
+unsigned g_owned_count = 0;
+pthread_mutex_t g_export_fork_lock = PTHREAD_MUTEX_INITIALIZER;
+bool g_export_hooks = false;
+struct ExportForkHold {
+  ExportForkHold() { pthread_mutex_lock(&g_export_fork_lock); }
+  ~ExportForkHold() { pthread_mutex_unlock(&g_export_fork_lock); }
+  ExportForkHold(const ExportForkHold&) = delete;
+  ExportForkHold& operator=(const ExportForkHold&) = delete;
+};
+void fileport_fork_prepare() { pthread_mutex_lock(&g_export_fork_lock); }
+void fileport_fork_parent() { pthread_mutex_unlock(&g_export_fork_lock); }
 
 bool broker_address(sockaddr_un* addr) {
   memset(addr, 0, sizeof *addr);
@@ -288,16 +304,14 @@ void* fileport_broker_main(void* opaque) {
       continue;
     // The request is generated only after the receiver's Mach send right
     // has been checked. The random per-export capability authenticates it.
-    int sendfd = -1;
-    {
-      shm::Hold hold(table->lock);
-      if (req.index < table->exported) {
-        const auto& entry = table->sockets[req.index];
-        if (!memcmp(req.token, entry.token, sizeof req.token) && same_export(entry.fd, entry))
-          sendfd = fcntl(entry.fd, F_DUPFD_CLOEXEC, 0);
-      }
-    }
-    if (sendfd < 0) continue;
+    // Send the retained descriptor directly under the table lock. SCM_RIGHTS
+    // takes its own reference; no transient duplicate can leak through fork.
+    shm::Hold hold(table->lock);
+    if (req.index >= table->exported) continue;
+    const auto& entry = table->sockets[req.index];
+    if (memcmp(req.token, entry.token, sizeof req.token) || !same_export(entry.fd, entry))
+      continue;
+    int sendfd = entry.fd;
     char ack = 'F';
     iovec riov{&ack, 1};
     alignas(cmsghdr) char rights[CMSG_SPACE(sizeof(int))]{};
@@ -310,19 +324,36 @@ void* fileport_broker_main(void* opaque) {
     h->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(h), &sendfd, sizeof sendfd);
     sendmsg(server, &reply, MSG_DONTWAIT | MSG_NOSIGNAL);
-    close(sendfd);
   }
 }
 
-// Called with the table lock. Only launchd starts the broker. A child
-// must not keep the inherited receiving endpoint alive.
+// In the child of host fork, the local ownership records are stable
+// because fileport_fork_prepare serialized publication. Close only our
+// recorded identities, not arbitrary descriptor numbers or the guest's
+// original listener. Do not acquire or mutate the shared table in the child.
 void close_inherited_fileport_broker() {
   int fd = g_fileport_broker.exchange(-1);
   if (fd >= 0) close(fd);
+  for (unsigned i = 0; i < g_owned_count; ++i) {
+    const auto& owned = g_owned_exports[i];
+    struct stat st{};
+    if (!fstat(owned.fd, &st) && static_cast<uint64_t>(st.st_dev) == owned.dev &&
+        static_cast<uint64_t>(st.st_ino) == owned.ino)
+      close(owned.fd);
+  }
+  g_owned_count = 0;
+  pthread_mutex_unlock(&g_export_fork_lock);
 }
 
 bool start_fileport_broker(FileportTable* table) {
   if (table->broker_pid == getpid() && g_fileport_broker.load() >= 0) return true;
+  // Install hooks once, including if thread creation fails and is retried.
+  if (!g_export_hooks) {
+    int rc = pthread_atfork(fileport_fork_prepare, fileport_fork_parent, close_inherited_fileport_broker);
+    if (rc) { errno = rc; return false; }
+    g_export_hooks = true;
+  }
+  ExportForkHold fork_hold;
   sockaddr_un addr{};
   if (!broker_address(&addr)) return false;
   int sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -336,11 +367,9 @@ bool start_fileport_broker(FileportTable* table) {
       bind(server, reinterpret_cast<sockaddr*>(&addr), kBrokerAddrLen)) {
     e = errno; close(server); errno = e; return false;
   }
-  int rc = pthread_atfork(nullptr, nullptr, close_inherited_fileport_broker);
-  if (rc) { close(server); errno = rc; return false; }
   g_fileport_broker.store(server);
   pthread_t thread{};
-  rc = create_host_thread(&thread, nullptr, fileport_broker_main, table);
+  int rc = create_host_thread(&thread, nullptr, fileport_broker_main, table);
   if (rc) {
     g_fileport_broker.store(-1);
     close(server); errno = rc; return false;
@@ -368,10 +397,13 @@ Sys export_launchd_listener(FileportTable* table, int fd, uint64_t name_out) {
       auto& entry = table->sockets[index];
       ssize_t n = getrandom(entry.token, sizeof entry.token, 0);
       if (n != sizeof entry.token) return Sys::fail(d::err(n < 0 ? errno : EIO));
+      ExportForkHold fork_hold;
+      if (g_owned_count >= kSocketExports) return Sys::fail(d::ENOMEM_);
       entry.fd = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
       if (entry.fd < 0) return Sys::fail(d::err(errno));
       entry.dev = static_cast<uint64_t>(st.st_dev);
       entry.ino = static_cast<uint64_t>(st.st_ino);
+      g_owned_exports[g_owned_count++] = {entry.fd, entry.dev, entry.ino};
       ++table->exported;
     }
   }

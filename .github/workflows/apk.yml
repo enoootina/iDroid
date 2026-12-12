@@ -29,6 +29,8 @@ permissions:
 
 jobs:
   build:
+    # Validate the hardening experiment in Test before consuming another APK runner.
+    if: ${{ github.head_ref != 'netfix-fileport-hardening' && github.ref_name != 'netfix-fileport-hardening' }}
     runs-on: xcode-27
     timeout-minutes: 120
     env:
