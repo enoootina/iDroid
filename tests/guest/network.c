@@ -165,11 +165,14 @@ static int http(int port);
 int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-  int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
-            listener() | interfaces() | routing_socket() | refused() | netfix_options() |
-            netfix_batch(AF_INET) | netfix_batch(AF_INET6) |
-            netfix_preconnect(AF_INET, 0) | netfix_preconnect(AF_INET6, 0) |
-            netfix_preconnect(AF_INET, 1);
+  // Fresh-stream tracking intentionally releases watches before the process forks.
+  // Run the pre-connect checks before routing_socket() exercises fork.
+  int bad = netfix_preconnect(AF_INET, 0);
+  bad |= netfix_preconnect(AF_INET6, 0);
+  bad |= netfix_preconnect(AF_INET, 1);
+  bad |= datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
+         listener() | interfaces() | routing_socket() | refused() | netfix_options() |
+         netfix_batch(AF_INET) | netfix_batch(AF_INET6);
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
@@ -226,7 +229,7 @@ out:
 // each descriptor. A fresh TCP socket must not produce Linux's early HUP.
 static int netfix_preconnect(int family, int high_fd) {
   int server = -1, client = -1, sd = -1, cd = -1, kq = -1, accepted = -1;
-  int bad = 1, seen_read = 0, seen_write = 0;
+  int bad = 1, skipped = 0, seen_read = 0, seen_write = 0;
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET,
                            .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6,
@@ -242,6 +245,7 @@ static int netfix_preconnect(int family, int high_fd) {
     int high = fcntl(client, F_DUPFD, 1024);
     if (high < 0) {
       printf("NETFIX high-fd readiness: skipped (descriptor limit, errno %d)\n", errno);
+      skipped = 1;
       bad = 0;
       goto out;
     }
@@ -284,7 +288,7 @@ out:
   if (cd >= 0) close(cd);
   if (server >= 0) close(server);
   if (client >= 0) close(client);
-  printf("NETFIX preconnect family %d high-fd %d: %s\n", family, high_fd, bad ? "failed" : "ok or skipped");
+  printf("NETFIX preconnect family %d high-fd %d: %s\n", family, high_fd, bad ? "failed" : skipped ? "skipped" : "ok");
   return bad;
 }
 
