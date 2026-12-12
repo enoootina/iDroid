@@ -13,9 +13,11 @@
 #include <sys/un.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/event.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -410,11 +412,84 @@ static int account_service(const char *name) {
     return found;
 }
 
-int main(void) {
+// CI-only synthetic socket activation. This does not touch the real DNS job.
+static int activation_server(void) {
+    typedef int (*activate_fn)(const char*,int**,size_t*);
+    activate_fn activate=(activate_fn)dlsym(RTLD_DEFAULT,"launch_activate_socket");
+    if(!activate) {
+        void *lib=dlopen("/usr/lib/system/libxpc.dylib",RTLD_LAZY);
+        if(lib) activate=(activate_fn)dlsym(lib,"launch_activate_socket");
+    }
+    if(!activate) { puts("NETFIX activation server symbol=unavailable"); return 1; }
+    int *fds=NULL; size_t count=0;
+    puts("NETFIX activation server phase=activate");
+    int rc=activate("Listener",&fds,&count);
+    printf("NETFIX activation server rc=%d count=%zu\n",rc,count);
+    int ok=0;
+    if(!rc && count==1 && fds) {
+        int fd=fds[0], type=0, listening=0;
+        socklen_t len=sizeof type;
+        int t=getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&len);
+        len=sizeof listening;
+        int l=getsockopt(fd,SOL_SOCKET,SO_ACCEPTCONN,&listening,&len);
+        printf("NETFIX activation server type_rc=%d type=%d listen_rc=%d listening=%d\n",t,type,l,listening);
+        int kq=kqueue();
+        if(kq>=0) {
+            struct kevent64_s ev={.ident=(uint64_t)fd,.filter=EVFILT_READ,.flags=EV_ADD|EV_ONESHOT};
+            struct timespec wait={8,0};
+            int n=kevent64(kq,&ev,1,&ev,1,0,&wait);
+            printf("NETFIX activation server event=%d flags=%u data=%lld\n",n,n==1?ev.flags:0,n==1?(long long)ev.data:0);
+            if(n==1 && !(ev.flags&(EV_ERROR|EV_EOF)) && ev.data>0) {
+                int peer=accept(fd,NULL,NULL);
+                printf("NETFIX activation server accept=%d errno=%d\n",peer>=0,peer<0?errno:0);
+                if(peer>=0) {
+                    struct pollfd p={peer,POLLIN,0};
+                    char b=0;
+                    ok=!t && type==SOCK_STREAM && !l && listening &&
+                        poll(&p,1,3000)==1 && read(peer,&b,1)==1 && b=='Q' &&
+                        write(peer,"R",1)==1;
+                    close(peer);
+                }
+            }
+            close(kq);
+        }
+    }
+    if(!rc && fds) for(size_t i=0;i<count;i++) close(fds[i]);
+    free(fds);
+    printf("NETFIX activation server result=%d\n",ok);
+    return !ok;
+}
+
+static int activation_client(void) {
+    int fd=socket(AF_UNIX,SOCK_STREAM,0), ok=0, e=0;
+    struct sockaddr_un a={.sun_len=sizeof a,.sun_family=AF_UNIX};
+    strlcpy(a.sun_path,"/private/var/tmp/netfix-activation.sock",sizeof a.sun_path);
+    if(fd>=0 && fcntl(fd,F_SETFL,O_NONBLOCK)==0) {
+        int rc=connect(fd,(struct sockaddr*)&a,sizeof a);
+        if(rc<0 && errno==EINPROGRESS) {
+            struct pollfd p={fd,POLLOUT,0}; socklen_t len=sizeof e;
+            if(poll(&p,1,3000)==1 && !getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&len) && !e) rc=0;
+            else e=e?e:ETIMEDOUT;
+        } else if(rc<0) e=errno;
+        printf("NETFIX activation client connect=%d errno=%d\n",rc==0,e);
+        if(!rc && send(fd,"Q",1,0)==1) {
+            struct pollfd p={fd,POLLIN,0}; char b=0;
+            ok=poll(&p,1,20000)==1 && (p.revents&POLLIN) && read(fd,&b,1)==1 && b=='R';
+        }
+    }
+    if(fd>=0) close(fd);
+    printf("NETFIX activation client result=%d\n",ok);
+    return ok;
+}
+
+int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
+    if(argc==2 && !strcmp(argv[1],"activation-server")) return activation_server();
     @autoreleasepool {
         // configd and mDNSResponder start asynchronously during a cold boot.
         sleep(20);
+        puts("NETFIX phase=activation");
+        int activation=activation_client();
         puts("NETFIX phase=network");
         inspect_configuration();
         int direct=direct_resolver("example.com");
@@ -440,7 +515,7 @@ int main(void) {
         libc_and_tcp("example.com.");
         puts("NETFIX_CONTROL stock-upstream 494c6fb");
         puts("NETFIX_SIGNIN NOT_RUN (stock control; auth jobs not enabled)");
-        printf("NETFIX_RESULT %s\n",network?"PASS":"FAIL");
-        return network?0:1;
+        printf("NETFIX_RESULT %s\n",network&&activation?"PASS":"FAIL");
+        return network&&activation?0:1;
     }
 }
