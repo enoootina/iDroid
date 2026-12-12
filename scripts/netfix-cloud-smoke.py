@@ -11,6 +11,29 @@ import subprocess
 import sys
 import time
 
+def host_network():
+    # The same public destinations, same HEAD method, ordinary TLS validation.
+    # No proxy overrides on the guest; host explicitly tests direct egress.
+    # Report only numeric exit codes and HTTP status, never headers or addresses.
+    results = []
+    for host in ("example.com", "www.apple.com", "apps.apple.com"):
+        url = "https://" + host + ("/us/" if host == "apps.apple.com" else "/")
+        try:
+            r = subprocess.run(["curl", "--disable", "--noproxy", "*", "--head",
+                                "--location", "--max-redirs", "5", "--connect-timeout", "5",
+                                "--max-time", "12", "--proto", "=https", "--proto-redir", "=https",
+                                "--silent", "--output", "/dev/null", "--write-out", "%{http_code}",
+                                url], capture_output=True, text=True, timeout=15)
+            status = r.stdout.strip()
+            if not re.fullmatch(r"[0-9]{3}", status):
+                status = "000"
+            line = f"NETFIX control host_https={host} curl_exit={r.returncode} status={status}"
+        except (OSError, subprocess.TimeoutExpired):
+            line = f"NETFIX control host_https={host} unavailable=1"
+        results.append(line)
+        print(line, flush=True)
+    return results
+
 def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("IDROID_TARGET") != "local":
         raise SystemExit("NETFIX: disposable GitHub ARM64 guest runner required")
@@ -26,6 +49,7 @@ def main():
     cache = root / "System/Library/xpc/launchd.plist"
     report = ws / "netfix-smoke-report.txt"
     print("NETFIX CONTROL pinned upstream 494c6fb; not a release gate for NetFix", flush=True)
+    host_results = host_network()
     output = root / "private/var/tmp/netfix-smoke.log"
     if not output.resolve().is_relative_to(root):
         raise SystemExit("NETFIX: guest output path leaves CI root")
@@ -142,7 +166,7 @@ def main():
                         events.append(match.group(0))
         results.append("NETFIX MDNS captured_events=" + str(len(events)))
         results.extend(events)
-        report.write_text("\n".join(results) + "\n")
+        report.write_text("\n".join(host_results + results) + "\n")
         print(report.read_text(), end="")
     return status
 
