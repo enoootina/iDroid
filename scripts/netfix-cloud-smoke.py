@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""CI-only booted iOS smoke test. Never touches a phone or uploads firmware."""
+import os
+import pathlib
+import plistlib
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+def main():
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("IDROID_TARGET") != "local":
+        raise SystemExit("NETFIX: disposable GitHub ARM64 guest runner required")
+    ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+    work = (ws / "work/local").resolve()
+    if pathlib.Path(os.environ["IDROID_LOCAL_DIR"]).resolve() != work:
+        raise SystemExit("NETFIX: unexpected CI root")
+    root = work / "root"
+    if root.resolve() != root or not (root / "sbin/launchd").is_file():
+        raise SystemExit("NETFIX: prepared CI firmware missing")
+    build = ws / "build"
+    kernel = build / "android/ikernel"
+    cache = root / "System/Library/xpc/launchd.plist"
+    report = ws / "netfix-smoke-report.txt"
+    output = root / "private/var/tmp/netfix-smoke.log"
+    if not output.resolve().is_relative_to(root):
+        raise SystemExit("NETFIX: guest output path leaves CI root")
+    for source, target in [
+        ("netfix-dns-bridge", "usr/libexec/idroid-dns"),
+        ("netfix-installer", "usr/libexec/idroid-installd"),
+        ("netfix_smoke", "usr/local/bin/netfix_smoke"),
+    ]:
+        dest = root / target
+        if not dest.resolve().is_relative_to(root):
+            raise SystemExit("NETFIX: unexpected install path")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(build / "guest" / source, dest)
+        dest.chmod(0o755)
+    subprocess.run([str(build / "host/fwprep"), "job", "-root", str(root)], check=True)
+    original = cache.read_bytes()
+    doc = plistlib.loads(original)
+    jobs = doc["LaunchDaemons"]
+    labels = {job.get("Label") for job in jobs.values() if isinstance(job, dict)}
+    required = {"dev.idroid.dns", "com.apple.configd", "com.apple.akd",
+                "com.apple.appleaccountd", "com.apple.appleidsetupd",
+                "com.apple.amsaccountsd", "com.apple.appstored",
+                "com.apple.itunesstored", "com.apple.jetpackassetd"}
+    if required - labels:
+        raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
+    disabled_file = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+    disabled = plistlib.loads(disabled_file.read_bytes())
+    blocked = sorted(label for label in required if disabled.get(label) is True)
+    if blocked:
+        raise SystemExit("NETFIX required job overrides disabled: " + ",".join(blocked))
+    key = "/System/Library/LaunchDaemons/dev.netfix.smoke.plist"
+    if key in jobs:
+        raise SystemExit("NETFIX smoke job already present")
+    jobs[key] = {"Label": "dev.netfix.smoke", "UserName": "mobile",
+                 "RunAtLoad": True, "POSIXSpawnType": "Interactive",
+                 "ProgramArguments": ["/usr/local/bin/netfix_smoke"],
+                 "StandardOutPath": "/private/var/tmp/netfix-smoke.log",
+                 "StandardErrorPath": "/private/var/tmp/netfix-smoke.log"}
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.unlink(missing_ok=True)
+    proc = None
+    status = 1
+    try:
+        cache.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+        with (work / "netfix-boot.log").open("wb") as boot:
+            proc = subprocess.Popen([str(kernel), "--root", str(root),
+                                     "--panel-port", "0",
+                                     "--guest-env", "CA_DISABLE_ASYNCHRONOUS=1",
+                                     "/sbin/launchd"],
+                                    cwd=work, stdout=boot, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            deadline = time.monotonic() + 240
+            while time.monotonic() < deadline:
+                if output.is_file():
+                    lines = output.read_text(errors="replace").splitlines()
+                    if any(line.startswith("NETFIX_RESULT ") for line in lines):
+                        status = 0 if "NETFIX_RESULT PASS" in lines else 1
+                        break
+                if proc.poll() is not None:
+                    print("NETFIX boot process exited", proc.returncode)
+                    break
+                time.sleep(2)
+    finally:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=10)
+        cache.write_bytes(original)
+        # Only the probe's public-host status lines are kept; no raw guest logs or firmware.
+        lines = output.read_text(errors="replace").splitlines() if output.is_file() else []
+        results = [line for line in lines if line.startswith("NETFIX")]
+        if not any(line.startswith("NETFIX_RESULT ") for line in results):
+            results.append("NETFIX_RESULT INCOMPLETE (boot or probe timeout)")
+        report.write_text("\n".join(results) + "\n")
+        print(report.read_text(), end="")
+    return status
+
+if __name__ == "__main__":
+    sys.exit(main())
