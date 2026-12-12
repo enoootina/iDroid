@@ -95,6 +95,24 @@ def main():
                  "StandardOutPath": "/private/var/tmp/netfix-smoke.log",
                  "StandardErrorPath": "/private/var/tmp/netfix-smoke.log"}
     output.parent.mkdir(parents=True, exist_ok=True)
+    activation_output = output.with_name("netfix-activation.log")
+    activation_socket = output.with_name("netfix-activation.sock")
+    for item in (activation_output, activation_socket):
+        if not item.resolve().is_relative_to(root):
+            raise SystemExit("NETFIX: activation path leaves CI root")
+        item.unlink(missing_ok=True)
+    activation_key = "/System/Library/LaunchDaemons/dev.netfix.activation.plist"
+    if activation_key in jobs:
+        raise SystemExit("NETFIX activation job already present")
+    jobs[activation_key] = {
+        "Label": "dev.netfix.activation",
+        "UserName": "mobile",
+        "ProgramArguments": ["/usr/local/bin/netfix_smoke", "activation-server"],
+        "Sockets": {"Listener": {"SockPathName": "/private/var/tmp/netfix-activation.sock",
+                                  "SockType": "stream", "SockPathMode": 0o600}},
+        "StandardOutPath": "/private/var/tmp/netfix-activation.log",
+        "StandardErrorPath": "/private/var/tmp/netfix-activation.log",
+    }
     output.unlink(missing_ok=True)
     proc = None
     status = 1
@@ -166,6 +184,12 @@ def main():
                         events.append(match.group(0))
         results.append("NETFIX IPC captured_events=" + str(len(events)))
         results.extend(events)
+        if activation_output.is_file():
+            activation_lines = [line for line in activation_output.read_text(errors="replace").splitlines()
+                                if line.startswith("NETFIX activation server ")]
+            results.extend(activation_lines[-30:])
+        else:
+            results.append("NETFIX activation server log unavailable")
         report.write_text("\n".join(host_results + results) + "\n")
         print(report.read_text(), end="")
     return status
