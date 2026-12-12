@@ -56,6 +56,9 @@ def change(path, old, new):
     if text.count(old) != 1:
         raise SystemExit("NETFIX staging anchor missing or ambiguous: " + path)
     p.write_text(text.replace(old, new), encoding="utf-8")
+# The JNI source now lives under build/apk/netfix-app, not app/jni.
+# Resolve its shared protocol header from the original kernel include directory.
+change("jni/display.c", '#include "../../kernel/display_link.h"', '#include "display_link.h"')
 change("AndroidManifest.xml", 'android:label="iDroid"', 'android:label="NetFix Lab"')
 java = "src/dev/idroid/panel/"
 # The panel may otherwise mistake the original app's loopback listener for its
@@ -111,7 +114,7 @@ cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
-"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" "$APP/jni/display.c" \
+"$CC" -O2 -Wall -Wextra -shared -fPIC -I "$PWD/kernel" -o "$O/lib/arm64-v8a/libidroidpanel.so" "$APP/jni/display.c" \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
