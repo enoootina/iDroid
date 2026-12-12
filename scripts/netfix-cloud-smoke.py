@@ -67,6 +67,15 @@ def main():
     key = "/System/Library/LaunchDaemons/dev.netfix.smoke.plist"
     if key in jobs:
         raise SystemExit("NETFIX smoke job already present")
+    # Capture the DNS bridge's own state changes on this disposable root only.
+    dns_output = output.with_name("netfix-dns-service.log")
+    if not dns_output.resolve().is_relative_to(root):
+        raise SystemExit("NETFIX: DNS output path leaves CI root")
+    dns_output.unlink(missing_ok=True)
+    for job in jobs.values():
+        if isinstance(job, dict) and job.get("Label") == "dev.idroid.dns":
+            job["StandardOutPath"] = "/private/var/tmp/netfix-dns-service.log"
+            job["StandardErrorPath"] = "/private/var/tmp/netfix-dns-service.log"
     jobs[key] = {"Label": "dev.netfix.smoke", "UserName": "mobile",
                  "RunAtLoad": True, "POSIXSpawnType": "Interactive",
                  "ProgramArguments": ["/usr/local/bin/netfix_smoke"],
@@ -86,9 +95,20 @@ def main():
                                     cwd=work, stdout=boot, stderr=subprocess.STDOUT,
                                     start_new_session=True)
             deadline = time.monotonic() + 600
+            seen = 0
+            next_heartbeat = time.monotonic()
             while time.monotonic() < deadline:
+                if time.monotonic() >= next_heartbeat:
+                    print("NETFIX heartbeat probe_output=" + str(output.is_file()), flush=True)
+                    next_heartbeat = time.monotonic() + 30
                 if output.is_file():
                     lines = output.read_text(errors="replace").splitlines()
+                    # The last line can be partial while the guest is writing.
+                    complete = [line for line in output.read_text(errors="replace").splitlines(keepends=True)
+                                if line.endswith("\n") and line.startswith("NETFIX")]
+                    for line in complete[seen:]:
+                        print(line.rstrip(), flush=True)
+                    seen = len(complete)
                     if any(line.startswith("NETFIX_RESULT ") for line in lines):
                         status = 0 if "NETFIX_RESULT PASS" in lines else 1
                         break
@@ -111,6 +131,15 @@ def main():
             results.append("NETFIX_RESULT INCOMPLETE (boot or probe timeout)")
         if not any(line.startswith("NETFIX_SIGNIN ") for line in results):
             results.append("NETFIX_SIGNIN NOT_RUN (no credentials or interactive 2FA)")
+        if dns_output.is_file():
+            # Only known, non-personal diagnostic prefixes; do not publish raw boot logs.
+            allowed = ("NETFIX DNS ", "idroid-dns: no server", "idroid-dns: no configd store",
+                       "idroid-dns: cannot publish", "idroid-dns: cannot make UDP")
+            dns_lines = [line for line in dns_output.read_text(errors="replace").splitlines()
+                         if line.startswith(allowed)]
+            results.extend(dns_lines[-100:])
+        else:
+            results.append("NETFIX DNS service log unavailable")
         report.write_text("\n".join(results) + "\n")
         print(report.read_text(), end="")
     return status
