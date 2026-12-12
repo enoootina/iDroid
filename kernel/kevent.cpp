@@ -774,6 +774,17 @@ bool wl_stale(const Kev& c) {
   return (cur & mask) != (c.ext[3] & mask);
 }
 
+// Use the measured host send-buffer estimate, as in the NetFix network
+// regression and upstream PR #650. Unknown capacity is not success.
+int send_space(int fd) {
+  int capacity = 0, queued = 0;
+  socklen_t len = sizeof capacity;
+  if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &capacity, &len) != 0 ||
+      ioctl(fd, TIOCOUTQ, &queued) != 0) return 0;
+  int room = capacity / 2 - queued;
+  return room > 0 ? room : 0;
+}
+
 // Called with g_lock held; may drop it to receive a message.
 bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool stack_data) {
   Knote& k = g_knotes[i];
@@ -804,6 +815,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         socklen_t len = sizeof listening;
         avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
       }
+      if (k.kev.filter == EVFILT_WRITE && !(out->flags & EV_EOF))
+        avail = send_space(fd);
       out->data = avail;
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
       break;
