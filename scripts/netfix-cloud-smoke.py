@@ -34,6 +34,116 @@ def host_network():
         print(line, flush=True)
     return results
 
+def cache_code_locations(root, offsets):
+    """Resolve firmware code locations, using only the disposable local cache."""
+    import bisect
+    import struct
+    directories = (
+        "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+        "System/Cryptexes/OS/System/Library/dyld",
+        "System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+        "System/Library/Caches/com.apple.dyld",
+    )
+    for d in directories:
+        main = root / d / "dyld_shared_cache_arm64e"
+        if main.resolve().is_relative_to(root) and main.is_file():
+            break
+    else:
+        return ["NETFIX CACHEMAP unavailable=main-file"]
+    def read_at(f, at, n):
+        if at < 0 or n < 0 or n > 2**20:
+            raise ValueError("invalid bounded cache read")
+        f.seek(at)
+        data = f.read(n)
+        if len(data) != n:
+            raise ValueError("short cache read")
+        return data
+    try:
+        mappings = []
+        for p in sorted(main.parent.glob(main.name+"*")):
+            if not p.resolve().is_relative_to(root) or not p.is_file():
+                continue
+            with p.open("rb") as f:
+                h = f.read(0x200)
+                if len(h) != 0x200 or not h.startswith(b"dyld_v1"):
+                    continue
+                moff, count = struct.unpack_from("<II",h,0x10)
+                if not 0 < count <= 1024:
+                    continue
+                raw = read_at(f,moff,count*32)
+                for addr,size,off,maxprot,initprot in struct.iter_unpack("<QQQII",raw):
+                    if size and initprot & 4:
+                        mappings.append((addr,addr+size,p,off))
+        with main.open("rb") as f:
+            h=read_at(f,0,0x200)
+            moff,count=struct.unpack_from("<II",h,0x10)
+            if not 0 < count <= 1024:
+                raise ValueError("invalid main mappings")
+            base=min(m[0] for m in struct.iter_unpack("<QQQII",read_at(f,moff,count*32)))
+            ioff,icount=struct.unpack_from("<II",h,0x1c0)
+            if not 0 < icount <= 20000:
+                raise ValueError("invalid image table")
+            images=[]
+            for addr,_,_,poff,_ in struct.iter_unpack("<QQQII",read_at(f,ioff,icount*32)):
+                if not addr:
+                    continue
+                f.seek(poff)
+                name=pathlib.PurePosixPath(f.read(1024).split(b"\0",1)[0].decode("utf-8","replace")).name
+                if re.fullmatch(r"[A-Za-z0-9_.+-]{1,128}",name):
+                    images.append((addr,name))
+        images.sort()
+        starts=[a for a,_ in images]
+        def vmread(addr,n):
+            for lo,hi,p,off in mappings:
+                if lo <= addr and addr+n <= hi:
+                    with p.open("rb") as f:
+                        return read_at(f,off+addr-lo,n)
+            return None
+        result=[]
+        for off in sorted(offsets)[:48]:
+            addr=base+off
+            idx=bisect.bisect_right(starts,addr)-1
+            if idx<0:
+                continue
+            start,name=images[idx]
+            hdr=vmread(start,32)
+            if not hdr or struct.unpack_from("<I",hdr)[0]!=0xfeedfacf:
+                continue
+            ncmds,sz=struct.unpack_from("<II",hdr,16)
+            if ncmds>4096 or sz>2**20:
+                continue
+            cmds=vmread(start+32,sz)
+            if not cmds:
+                continue
+            pos=0
+            segment=None
+            for _ in range(ncmds):
+                if pos+8>len(cmds):
+                    break
+                cmd,size=struct.unpack_from("<II",cmds,pos)
+                if size<8 or pos+size>len(cmds):
+                    break
+                if cmd==0x19 and size>=72:
+                    seg,vmaddr,vmsize,_,_,_,prot=struct.unpack_from("<16sQQQQII",cmds,pos+8)
+                    if prot & 4 and vmaddr<=addr<vmaddr+vmsize:
+                        segment=seg.split(b"\0",1)[0].decode("ascii","replace")
+                        break
+                pos+=size
+            if not segment or not re.fullmatch(r"[A-Za-z0-9_]{1,16}",segment):
+                result.append(f"NETFIX CACHEMAP offset={off:#x} image=unverified")
+                continue
+            insn=vmread(addr,4)
+            word=struct.unpack("<I",insn)[0] if insn else None
+            kind="other"
+            if word is None:
+                kind="unavailable"
+            elif word & 0xffe0001f == 0xd4200000:
+                kind=f"brk-{(word>>5)&0xffff:#x}"
+            result.append(f"NETFIX CACHEMAP offset={off:#x} image={name} segment={segment} image_offset={addr-start:#x} instruction={kind}")
+        return result or ["NETFIX CACHEMAP unavailable=no-resolved-offsets"]
+    except (OSError,ValueError,struct.error):
+        return ["NETFIX CACHEMAP unavailable=invalid-layout"]
+
 def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("IDROID_TARGET") != "local":
         raise SystemExit("NETFIX: disposable GitHub ARM64 guest runner required")
@@ -133,7 +243,7 @@ def main():
         with (work / "netfix-boot.log").open("wb") as boot:
             proc = subprocess.Popen([str(kernel), "--root", str(root),
                                      "--panel-port", "0",
-                                     "--log", "missing",
+                                     "--log", "missing,load",
                                      "--guest-env", "CA_DISABLE_ASYNCHRONOUS=1",
                                      "/sbin/launchd"],
                                     cwd=work, stdout=boot, stderr=subprocess.STDOUT,
@@ -154,7 +264,8 @@ def main():
                         print(line.rstrip(), flush=True)
                     seen = len(complete)
                     if any(line.startswith("NETFIX_RESULT ") for line in lines):
-                        status = 0 if "NETFIX_RESULT PASS" in lines else 1
+                        status = 0 if ("NETFIX_RESULT PASS" in lines and
+                                       "NETFIX_WEBKIT_PROBE PASS" in lines) else 1
                         break
                 if proc.poll() is not None:
                     print("NETFIX boot process exited", proc.returncode)
@@ -199,6 +310,128 @@ def main():
                     fp_match = fp_pattern.search(line)
                     if fp_match and len(fp_events) < 480:
                         fp_events.append(fp_match.group(0))
+        # Extract only allowlisted process classes and numeric outcomes, never raw logs,
+        # addresses, command arguments, process paths or account data.
+        roles = {"com.apple.WebKit.WebContent": "webcontent",
+                 "com.apple.WebKit.Networking": "networking",
+                 "com.apple.WebKit.GPU": "gpu",
+                 "WebContent": "webcontent", "Networking": "networking",
+                 "GPU": "gpu", "netfix_smoke": "probe",
+                 "akd": "akd", "securityd": "securityd"}
+        role_path = r"([^()\s,]+)"
+        rules = [
+            ("exec", re.compile(r"^exec " + role_path + r": fd0 (open|closed)$")),
+            ("load-error", re.compile(r"^ikernel: cannot load " + role_path + r": errno (\d+)$")),
+            ("exit", re.compile(r"^ikernel: pid (\d+) \(" + role_path + r"\) exits, status (0x[0-9a-fA-F]+|0)$")),
+            ("reap", re.compile(r"^ikernel: pid (\d+) \(" + role_path + r", host \d+\) ended without notice: (exit status|host signal) (\d+)$")),
+            ("signal", re.compile(r"^ikernel: guest (breakpoint \(brk\)|illegal instruction|fault) \(" + role_path + r" pid (\d+)\): signal (\d+) code (-?\d+)\b")),
+        ]
+        proc_events = []
+        if trace.is_file():
+            with trace.open(errors="replace") as stream:
+                for line in stream:
+                    for kind, rx in rules:
+                        match = rx.match(line)
+                        if not match:
+                            continue
+                        fields = match.groups()
+                        path_index = 1 if kind in ("exit", "reap", "signal") else 0
+                        role = roles.get(pathlib.PurePosixPath(fields[path_index]).name)
+                        if role and len(proc_events) < 400:
+                            detail = ",".join(v for i,v in enumerate(fields) if i != path_index)
+                            proc_events.append(f"NETFIX WEBPROC role={role} event={kind} detail={detail}")
+                        break
+        # Independently summarize known crash-info categories without exporting
+        # assertion text, addresses, environment or other raw diagnostic data.
+        categories = {
+            "sandbox": r"\bsandbox\b",
+            "entitlement": r"\bentitlement",
+            "bootstrap": r"\bbootstrap\b",
+            "mach-ipc": r"\bmach_(?:msg|port)|\bxpc\b",
+            "assertion": r"\bassert(?:ion)?\b",
+            "jit": r"\bJIT\b",
+            "memory": r"\b(?:mmap|mprotect|vm_map|vm_allocate)\b",
+            "connection": r"\bconnection\b",
+            "dyld": r"\bdyld\b",
+        }
+        crash_info = re.compile(r"^\s+([A-Za-z0-9_.+-]+)'s (?:message(?: 2)?|signature|backtrace): (.*)$")
+        libraries = {"WebKit", "JavaScriptCore", "libxpc.dylib", "libsystem_kernel.dylib",
+                     "libsystem_c.dylib", "libsystem_platform.dylib", "Foundation", "UIKitCore",
+                     "Security", "dyld", "libsystem_malloc.dylib", "libsystem_secinit.dylib"}
+        counts = {}
+        if trace.is_file():
+            with trace.open(errors="replace") as stream:
+                for line in stream:
+                    m = crash_info.match(line)
+                    if m and m[1] in libraries:
+                        tags = [key for key, pattern in categories.items()
+                                if re.search(pattern, m[2], re.IGNORECASE)] or ["other"]
+                        for tag in tags:
+                            key = (m[1], tag)
+                            counts[key] = counts.get(key, 0) + 1
+        for (library, tag), count in sorted(counts.items()):
+            results.append(f"NETFIX CRASHINFO library={library} category={tag} count={count}")
+        # The guest cache is rebased to its fixed firmware layout. Report only
+        # offsets within that code mapping, not raw register values or addresses.
+        cache_rx = re.compile(r"^cache base (0x[0-9a-fA-F]+) size (0x[0-9a-fA-F]+)\b|^shared cache base (0x[0-9a-fA-F]+) size (0x[0-9a-fA-F]+)\b")
+        crash_rx = re.compile(r"^ikernel: guest (?:breakpoint \(brk\)|illegal instruction|fault) \(" + role_path + r" pid (\d+)\): signal (\d+) code (-?\d+) pc (0x[0-9a-fA-F]+|0) lr (0x[0-9a-fA-F]+|0)\b")
+        abort_rx = re.compile(r"^ikernel: abort_with_payload \(pid (\d+) " + role_path + r"\) namespace (\d+) code (0x[0-9a-fA-F]+|0): (.*)$")
+        frame_rx = re.compile(r"^\s+frame\s+(\d+) (0x[0-9a-fA-F]+|0)$")
+        signatures = {
+            "metal-pipeline": r"Metal failed to build render pipeline",
+            "xpc-invalid": r"(?:XPC_ERROR_CONNECTION_INVALID|connection (?:is )?invalid)",
+            "xpc-interrupted": r"(?:XPC_ERROR_CONNECTION_INTERRUPTED|connection (?:was )?interrupted)",
+            "connection-failed": r"(?:failed to (?:establish|create|open|make) (?:a |the )?connection|connection (?:has )?failed)",
+            "connection-refused": r"connection refused",
+            "connection-closed": r"connection (?:closed|lost|cancelled|canceled)",
+            "connection-timeout": r"(?:connection timed out|connection timeout)",
+            "bootstrap-lookup": r"bootstrap[_ ]look[_ ]up",
+            "mach-port": r"\bmach_port",
+            "assertion": r"\bassert(?:ion)?\b",
+        }
+        cache_base = cache_size = 0
+        active_role = None
+        active_pid = None
+        details = []
+        def code_offset(raw):
+            addr = int(raw, 16) & 0x0000007fffffffff
+            if cache_size and cache_base <= addr < cache_base + cache_size:
+                return hex(addr-cache_base)
+            return "outside-cache"
+        if trace.is_file():
+            with trace.open(errors="replace") as stream:
+                for line in stream:
+                    m = cache_rx.match(line)
+                    if m:
+                        base, size = (m[1], m[2]) if m[1] else (m[3], m[4])
+                        cache_base, cache_size = int(base,16), int(size,16)
+                    m = crash_rx.match(line)
+                    if m:
+                        active_role = roles.get(pathlib.PurePosixPath(m[1]).name)
+                        active_pid = m[2]
+                        if active_role:
+                            details.append(f"NETFIX CRASHLOC role={active_role} pid={active_pid} sig={m[3]} code={m[4]} pc_offset={code_offset(m[5])} lr_offset={code_offset(m[6])}")
+                    m = abort_rx.match(line)
+                    if m:
+                        role = roles.get(pathlib.PurePosixPath(m[2]).name)
+                        if role:
+                            tags = [key for key,rx in signatures.items() if re.search(rx,m[5],re.I)] or ["other"]
+                            details.append(f"NETFIX ABORT role={role} pid={m[1]} namespace={m[3]} code={m[4]} category={','.join(tags)}")
+                    m = frame_rx.match(line)
+                    if m and active_role and int(m[1]) < 12:
+                        details.append(f"NETFIX CRASHFRAME role={active_role} pid={active_pid} index={m[1]} offset={code_offset(m[2])} attribution=best-effort")
+                    m = crash_info.match(line)
+                    if m and active_role and m[1] in libraries:
+                        tags = [key for key,rx in signatures.items() if re.search(rx,m[2],re.I)] or ["other"]
+                        details.append(f"NETFIX CRASHSIGNATURE role={active_role} pid={active_pid} library={m[1]} category={','.join(tags)} attribution=best-effort")
+                    if line.startswith("ikernel: guest process ends on signal "):
+                        active_role = active_pid = None
+        results.extend(details[:160])
+        crash_offsets = {int(m, 16) for line in details for m in re.findall(r"(?:pc_offset|lr_offset|offset)=(0x[0-9a-fA-F]+)", line)}
+        if crash_offsets:
+            results.extend(cache_code_locations(root, crash_offsets))
+        results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
+        results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))
         results.extend(events)
         results.append("NETFIX FILEPORT captured_events=" + str(len(fp_events)))
@@ -209,6 +442,7 @@ def main():
             results.extend(activation_lines[-30:])
         else:
             results.append("NETFIX activation server log unavailable")
+        results.append("NETFIX_WEBKIT_GATE " + ("PASS" if "NETFIX_WEBKIT_PROBE PASS" in results else "FAIL"))
         report.write_text("\n".join(host_results + results) + "\n")
         print(report.read_text(), end="")
     return status
