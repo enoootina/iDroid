@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <sys/syscall.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <string_view>
 
 #include <atomic>
 #include <cstring>
@@ -22,6 +24,8 @@
 #include "shm.h"
 #include "trap.h"
 #include "gen/trap_names.inc"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -161,11 +165,34 @@ FileportTable* fileports() {
   return t;
 }
 
+// Observe only the actual fileport path of the launchd/activation experiment.
+void fileport_trace(const char* stage, int value, int error, int kind) {
+  if (!log_on(Log::kMissing)) return;
+  std::string_view path(g_exe_path);
+  const char* role = path.ends_with("/launchd") ? "launchd" :
+                     path.ends_with("/mDNSResponder") ? "mdns" :
+                     path.ends_with("/netfix_smoke") ? "probe" : nullptr;
+  if (!role) return;
+  static std::atomic<unsigned> count{0};
+  if (count.fetch_add(1, std::memory_order_relaxed) >= 160) return;
+  logf("NETFIX FILEPORT role=%s stage=%s value=%d errno=%d kind=%d", role, stage, value, error, kind);
+}
+
+int fileport_kind(int fd) {
+  struct stat st{};
+  return fstat(fd, &st) == 0 ? (S_ISSOCK(st.st_mode) ? 1 : S_ISREG(st.st_mode) ? 2 : 3) : 0;
+}
+
 Sys fileport_makeport(int fd, uint64_t name_out) {
   FileportTable* t = fileports();
   if (!t) return Sys::fail(d::ENOMEM_);
   int keep = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
-  if (keep < 0) return Sys::fail(d::err(errno));
+  if (keep < 0) {
+    int e = errno;
+    fileport_trace("duplicate", -1, e, 0);
+    return Sys::fail(d::err(e));
+  }
+  fileport_trace("duplicate", keep, 0, fileport_kind(keep));
   uint32_t idx;
   {
     shm::Hold h(t->lock);
@@ -179,7 +206,10 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
 
 Sys fileport_makefd(uint32_t name) {
   uint64_t idx = 0;
-  if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
+  if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) {
+    fileport_trace("lookup", -1, EINVAL, 0);
+    return Sys::fail(d::EINVAL_);
+  }
   FileportTable* t = fileports();
   Fileport fp;
   {
@@ -189,17 +219,27 @@ Sys fileport_makefd(uint32_t name) {
   int fd = -1;
   if (fp.host_pid == getpid()) {
     fd = fcntl(fp.fd, F_DUPFD, 0);
+    int e = fd < 0 ? errno : 0;
+    fileport_trace("sameprocess", fd, e, fd >= 0 ? fileport_kind(fd) : 0);
+    if (fd < 0) errno = e;
   } else {
     int pfd = static_cast<int>(syscall(SYS_pidfd_open, fp.host_pid, 0));
+    int pe = pfd < 0 ? errno : 0;
+    fileport_trace("pidfdopen", pfd, pe, 0);
     if (pfd >= 0) {
       fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
+      int e = fd < 0 ? errno : 0;
       close(pfd);
+      fileport_trace("pidfdgetfd", fd, e, fd >= 0 ? fileport_kind(fd) : 0);
     }
     if (fd < 0) {
       char p[64];
       snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);
       fd = open(p, O_RDWR);
       if (fd < 0) fd = open(p, O_RDONLY);
+      int e = fd < 0 ? errno : 0;
+      fileport_trace("procreopen", fd, e, fd >= 0 ? fileport_kind(fd) : 0);
+      if (fd < 0) errno = e;
     }
   }
   if (fd < 0) {
