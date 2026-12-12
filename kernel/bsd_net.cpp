@@ -47,6 +47,20 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
 
+// Control-run instrumentation only. Log syscall outcomes and byte counts
+// for the resolver and the synthetic probe; never log addresses or payloads.
+void control_ipc_result(const char* op, int fd, Sys result) {
+  if (!log_on(Log::kMissing)) return;
+  std::string_view name(g_exe_path);
+  const char* role = name.ends_with("/mDNSResponder") ? "daemon" :
+                     name.ends_with("/netfix_smoke") ? "probe" : nullptr;
+  if (!role || result.err == d::EAGAIN_) return;
+  static std::atomic<unsigned> count{0};
+  if (count.fetch_add(1, std::memory_order_relaxed) >= 160) return;
+  logf("NETFIX IPC role=%s op=%s fd=%d errno=%d result=%llu",
+       role, op, fd, result.err, static_cast<unsigned long long>(result.err ? 0 : result.v0));
+}
+
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
 // Linux allocates its unique local address (autobind). Its queue and address therefore
 // follow the socket through dup and fork without another descriptor to close or inherit.
@@ -1253,6 +1267,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         else if (done) *out = Sys::ok();
         else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(fd, addr, connect_socket(fd, addr));
       }
+      control_ipc_result(n == B_bind ? "bind" : "connect", fd, *out);
       return true;
     }
     case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
@@ -1306,10 +1321,17 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         return true;
       }
       *out = socket_message(fd, a[1], message_flags(a[2]), recv);
+      control_ipc_result(recv ? "recvmsg" : "sendmsg", fd, *out);
       return true;
     }
-    case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
-    case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;
+    case B_listen:
+      *out = listen_socket(fd, static_cast<int>(a[1]));
+      control_ipc_result("listen", fd, *out);
+      return true;
+    case B_accept: case B_accept_nocancel:
+      *out = accept_socket(fd, a[1], a[2]);
+      control_ipc_result("accept", fd, *out);
+      return true;
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
