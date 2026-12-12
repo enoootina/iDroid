@@ -156,7 +156,7 @@ def main():
             results.append("NETFIX DNS service log unavailable")
         # Extract only our fixed-format resolver events, never the full boot log.
         trace = work / "netfix-boot.log"
-        pattern = re.compile(r"NETFIX MDNS op=[a-z]+ fd=-?\d+ level=-?\d+ option=-?\d+ errno=-?\d+")
+        pattern = re.compile(r"NETFIX IPC role=(?:daemon|probe) op=[a-z]+ fd=-?\d+ errno=-?\d+ result=\d+")
         events = []
         if trace.is_file():
             with trace.open(errors="replace") as stream:
@@ -164,7 +164,7 @@ def main():
                     match = pattern.search(line)
                     if match and len(events) < 480:
                         events.append(match.group(0))
-        results.append("NETFIX MDNS captured_events=" + str(len(events)))
+        results.append("NETFIX IPC captured_events=" + str(len(events)))
         results.extend(events)
         report.write_text("\n".join(host_results + results) + "\n")
         print(report.read_text(), end="")
