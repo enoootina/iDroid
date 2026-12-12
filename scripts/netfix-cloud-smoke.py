@@ -214,7 +214,7 @@ def main():
             ("load-error", re.compile(r"^ikernel: cannot load " + role_path + r": errno (\d+)$")),
             ("exit", re.compile(r"^ikernel: pid (\d+) \(" + role_path + r"\) exits, status (0x[0-9a-fA-F]+|0)$")),
             ("reap", re.compile(r"^ikernel: pid (\d+) \(" + role_path + r", host \d+\) ended without notice: (exit status|host signal) (\d+)$")),
-            ("signal", re.compile(r"^ikernel: guest [^()]+ \(" + role_path + r" pid (\d+)\): signal (\d+) code (-?\d+)\b")),
+            ("signal", re.compile(r"^ikernel: guest (breakpoint \(brk\)|illegal instruction|fault) \(" + role_path + r" pid (\d+)\): signal (\d+) code (-?\d+)\b")),
         ]
         proc_events = []
         if trace.is_file():
@@ -225,12 +225,42 @@ def main():
                         if not match:
                             continue
                         fields = match.groups()
-                        path_index = 1 if kind in ("exit", "reap") else 0
+                        path_index = 1 if kind in ("exit", "reap", "signal") else 0
                         role = roles.get(pathlib.PurePosixPath(fields[path_index]).name)
                         if role and len(proc_events) < 400:
                             detail = ",".join(v for i,v in enumerate(fields) if i != path_index)
                             proc_events.append(f"NETFIX WEBPROC role={role} event={kind} detail={detail}")
                         break
+        # Independently summarize known crash-info categories without exporting
+        # assertion text, addresses, environment or other raw diagnostic data.
+        categories = {
+            "sandbox": r"\bsandbox\b",
+            "entitlement": r"\bentitlement",
+            "bootstrap": r"\bbootstrap\b",
+            "mach-ipc": r"\bmach_(?:msg|port)|\bxpc\b",
+            "assertion": r"\bassert(?:ion)?\b",
+            "jit": r"\bJIT\b",
+            "memory": r"\b(?:mmap|mprotect|vm_map|vm_allocate)\b",
+            "connection": r"\bconnection\b",
+            "dyld": r"\bdyld\b",
+        }
+        crash_info = re.compile(r"^\s+([A-Za-z0-9_.+-]+)'s (?:message(?: 2)?|signature|backtrace): (.*)$")
+        libraries = {"WebKit", "JavaScriptCore", "libxpc.dylib", "libsystem_kernel.dylib",
+                     "libsystem_c.dylib", "libsystem_platform.dylib", "Foundation", "UIKitCore",
+                     "Security", "dyld", "libsystem_malloc.dylib", "libsystem_secinit.dylib"}
+        counts = {}
+        if trace.is_file():
+            with trace.open(errors="replace") as stream:
+                for line in stream:
+                    m = crash_info.match(line)
+                    if m and m[1] in libraries:
+                        tags = [key for key, pattern in categories.items()
+                                if re.search(pattern, m[2], re.IGNORECASE)] or ["other"]
+                        for tag in tags:
+                            key = (m[1], tag)
+                            counts[key] = counts.get(key, 0) + 1
+        for (library, tag), count in sorted(counts.items()):
+            results.append(f"NETFIX CRASHINFO library={library} category={tag} count={count}")
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))
