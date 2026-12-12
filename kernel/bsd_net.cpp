@@ -529,6 +529,9 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     at += darwin_cmsg_align(clen);
   }
   if (fds.empty()) return 0;
+  // A descriptor passed to another process must not retain a deferred local
+  // watch that would depend on a transition callback in this process.
+  for (int fd : fds) kevent::socket_stream_transition(fd);
   out.assign(CMSG_SPACE(fds.size() * sizeof(int)), 0);
   auto* c = reinterpret_cast<cmsghdr*>(out.data());
   c->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
@@ -698,7 +701,10 @@ Sys open_socket(int domain, int type, int protocol) {
         (protocol && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP))
       return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(domain == 2 ? AF_INET : AF_INET6, type, protocol);
-    if (fd >= 0) set_inert_ctl(fd, false);
+    if (fd >= 0) {
+      set_inert_ctl(fd, false);
+      if (type == SOCK_STREAM) kevent::socket_opened_stream(fd);
+    }
     return host(fd);
   }
   // Local sockets: their addresses are paths under the root (Address).
@@ -754,7 +760,9 @@ Sys listen_socket(int fd, int backlog) {
   if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
       setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
     ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
-  return host(listen(fd, backlog));
+  Sys result = host(listen(fd, backlog));
+  if (!result.err) kevent::socket_stream_transition(fd);
+  return result;
 }
 
 // (fd, sockaddr* peer, socklen_t* len)
@@ -783,6 +791,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
 Sys connect_socket(int fd, Address& dst) {
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
+  else kevent::socket_stream_transition(fd);
   return result;
 }
 
