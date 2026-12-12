@@ -738,6 +738,11 @@ int apply(int kq, const Kev& c) {
       timer_set(k);
     }
   }
+  // NETFIX: a re-added enabled descriptor knote needs a live epoll watch.
+  if ((c.flags & EV_ADD) && !(c.flags & EV_DISABLE) && k.enabled && !k.active &&
+      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE)) {
+    epoll_arm(i);
+  }
   if (c.filter == EVFILT_USER) {
     uint32_t ctrl = c.fflags & 0xc0000000u, ff = c.fflags & 0x00ffffffu;
     if (ctrl == 0x40000000u) k.kev.fflags &= ff;        // NOTE_FFAND
@@ -774,6 +779,18 @@ bool wl_stale(const Kev& c) {
   return (cur & mask) != (c.ext[3] & mask);
 }
 
+// Linux's send buffer includes bookkeeping overhead. Its remaining capacity is
+// an estimate of Darwin's EVFILT_WRITE data, not a guarantee of the next write size.
+// A failed queue query is not evidence that the buffer is empty.
+int send_space(int fd) {
+  int capacity = 0, queued = 0;
+  socklen_t len = sizeof capacity;
+  if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &capacity, &len) != 0 ||
+      ioctl(fd, TIOCOUTQ, &queued) != 0) return 0;
+  int room = capacity / 2 - queued;
+  return room > 0 ? room : 0;
+}
+
 // Called with g_lock held; may drop it to receive a message.
 bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool stack_data) {
   Knote& k = g_knotes[i];
@@ -804,6 +821,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         socklen_t len = sizeof listening;
         avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
       }
+      if (k.kev.filter == EVFILT_WRITE && !(out->flags & EV_EOF))
+        avail = send_space(fd);
       out->data = avail;
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
       break;
