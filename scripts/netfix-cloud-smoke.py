@@ -133,7 +133,7 @@ def main():
         with (work / "netfix-boot.log").open("wb") as boot:
             proc = subprocess.Popen([str(kernel), "--root", str(root),
                                      "--panel-port", "0",
-                                     "--log", "missing",
+                                     "--log", "missing,load",
                                      "--guest-env", "CA_DISABLE_ASYNCHRONOUS=1",
                                      "/sbin/launchd"],
                                     cwd=work, stdout=boot, stderr=subprocess.STDOUT,
@@ -154,7 +154,8 @@ def main():
                         print(line.rstrip(), flush=True)
                     seen = len(complete)
                     if any(line.startswith("NETFIX_RESULT ") for line in lines):
-                        status = 0 if "NETFIX_RESULT PASS" in lines else 1
+                        status = 0 if ("NETFIX_RESULT PASS" in lines and
+                                       "NETFIX_WEBKIT_PROBE PASS" in lines) else 1
                         break
                 if proc.poll() is not None:
                     print("NETFIX boot process exited", proc.returncode)
@@ -199,6 +200,39 @@ def main():
                     fp_match = fp_pattern.search(line)
                     if fp_match and len(fp_events) < 480:
                         fp_events.append(fp_match.group(0))
+        # Extract only allowlisted process classes and numeric outcomes, never raw logs,
+        # addresses, command arguments, process paths or account data.
+        roles = {"com.apple.WebKit.WebContent": "webcontent",
+                 "com.apple.WebKit.Networking": "networking",
+                 "com.apple.WebKit.GPU": "gpu",
+                 "WebContent": "webcontent", "Networking": "networking",
+                 "GPU": "gpu", "netfix_smoke": "probe",
+                 "akd": "akd", "securityd": "securityd"}
+        role_path = r"([^()\s,]+)"
+        rules = [
+            ("exec", re.compile(r"^exec " + role_path + r": fd0 (open|closed)$")),
+            ("load-error", re.compile(r"^ikernel: cannot load " + role_path + r": errno (\d+)$")),
+            ("exit", re.compile(r"^ikernel: pid (\d+) \(" + role_path + r"\) exits, status (0x[0-9a-fA-F]+|0)$")),
+            ("reap", re.compile(r"^ikernel: pid (\d+) \(" + role_path + r", host \d+\) ended without notice: (exit status|host signal) (\d+)$")),
+            ("signal", re.compile(r"^ikernel: guest [^()]+ \(" + role_path + r" pid (\d+)\): signal (\d+) code (-?\d+)\b")),
+        ]
+        proc_events = []
+        if trace.is_file():
+            with trace.open(errors="replace") as stream:
+                for line in stream:
+                    for kind, rx in rules:
+                        match = rx.match(line)
+                        if not match:
+                            continue
+                        fields = match.groups()
+                        path_index = 1 if kind in ("exit", "reap") else 0
+                        role = roles.get(pathlib.PurePosixPath(fields[path_index]).name)
+                        if role and len(proc_events) < 400:
+                            detail = ",".join(v for i,v in enumerate(fields) if i != path_index)
+                            proc_events.append(f"NETFIX WEBPROC role={role} event={kind} detail={detail}")
+                        break
+        results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
+        results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))
         results.extend(events)
         results.append("NETFIX FILEPORT captured_events=" + str(len(fp_events)))
@@ -209,6 +243,7 @@ def main():
             results.extend(activation_lines[-30:])
         else:
             results.append("NETFIX activation server log unavailable")
+        results.append("NETFIX_WEBKIT_GATE " + ("PASS" if "NETFIX_WEBKIT_PROBE PASS" in results else "FAIL"))
         report.write_text("\n".join(host_results + results) + "\n")
         print(report.read_text(), end="")
     return status
