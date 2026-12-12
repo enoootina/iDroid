@@ -187,6 +187,11 @@ jobs:
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh
+          scripts/build-dns.sh
+          scripts/build-installer.sh
+          cp build/guest-dns/idroid-dns build/guest/netfix-dns-bridge
+          cp build/guest-installer/idroid-installd build/guest/netfix-installer
+          codesign -f -s - build/guest/netfix_smoke
           rm -rf build/guest/*.dSYM
       # The same ABI tests on this Mac's own XNU: the kept records have to be what it answers.
       - name: ABI tests on XNU
@@ -256,3 +261,12 @@ jobs:
           [ -e build/android/ikernel-base ] || { echo "no ikernel of the base: nothing to compare"; exit 0; }
           scripts/bench-compare.py --summary "$GITHUB_STEP_SUMMARY" "$IDROID_LOCAL_DIR/root" \
             build/android/ikernel-base build/android/ikernel
+      - name: Booted iOS network smoke (Linux ARM64)
+        run: python3 scripts/netfix-cloud-smoke.py
+      - name: Publish smoke report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: netfix-smoke-report
+          path: netfix-smoke-report.txt
+          if-no-files-found: warn

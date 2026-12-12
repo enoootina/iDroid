@@ -157,6 +157,8 @@ static int refused(void) {
 static int datagram(struct sockaddr* addr);
 static int sockopts_and_close_reuse(void);
 static int netfix_options(void);
+static int netfix_packetinfo(int family, int private_port);
+static int netfix_min_mtu(void);
 static int netfix_batch(int family);
 static int netfix_preconnect(int family, int high_fd);
 static int listener(void);
@@ -172,7 +174,9 @@ int main(int argc, char** argv) {
   bad |= netfix_preconnect(AF_INET, 1);
   bad |= datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
          listener() | interfaces() | routing_socket() | refused() | netfix_options() |
-         netfix_batch(AF_INET) | netfix_batch(AF_INET6);
+         netfix_batch(AF_INET) | netfix_batch(AF_INET6) |
+         netfix_packetinfo(AF_INET, 0) | netfix_packetinfo(AF_INET, 105) |
+         netfix_packetinfo(AF_INET6, 0) | netfix_min_mtu();
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
@@ -292,6 +296,112 @@ out:
   return bad;
 }
 
+// Verify actual received ancillary bytes, not just setsockopt success.
+// Also exercise the IPv4 -> private AF_UNIX conversion with options enabled
+// before bind, and independent disabling of the destination record.
+static int netfix_packetinfo(int family, int private_port) {
+  int rx = -1, tx = -1, bad = 1, on = 1, off = 0, actual = 0;
+  struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET,
+                           .sin_port = htons(private_port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6,
+                            .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+  struct sockaddr* addr = family == AF_INET ? (struct sockaddr*)&v4 : (struct sockaddr*)&v6;
+  socklen_t len = addr->sa_len;
+  rx = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+  tx = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+  if (rx < 0 || tx < 0) goto out;
+  if (family == AF_INET) {
+    if (setsockopt(rx, IPPROTO_IP, 7, &on, sizeof on) ||
+        setsockopt(rx, IPPROTO_IP, 20, &on, sizeof on)) goto out;
+    int ttl = 37;
+    if (!private_port && (setsockopt(rx, IPPROTO_IP, 24, &on, sizeof on) ||
+                          setsockopt(tx, IPPROTO_IP, 4, &ttl, sizeof ttl))) goto out;
+  } else {
+    if (setsockopt(rx, IPPROTO_IPV6, 61, &on, sizeof on) ||
+        setsockopt(rx, IPPROTO_IPV6, 37, &on, sizeof on)) goto out;
+  }
+  if (bind(rx, addr, len) || getsockname(rx, addr, &len)) goto out;
+  for (int round = 0; round < (family == AF_INET ? 2 : 1); ++round) {
+    if (round && setsockopt(rx, IPPROTO_IP, 7, &off, sizeof off)) goto out;
+    if (family == AF_INET) {
+      socklen_t size = sizeof actual;
+      if (getsockopt(rx, IPPROTO_IP, 7, &actual, &size) || actual != !round) goto out;
+      size = sizeof actual;
+      if (getsockopt(rx, IPPROTO_IP, 20, &actual, &size) || !actual) goto out;
+    }
+    if (sendto(tx, "x", 1, 0, addr, len) != 1) goto out;
+    struct pollfd ready = {rx, POLLIN, 0};
+    if (poll(&ready, 1, 3000) != 1) goto out;
+    char data = 0;
+    union { struct cmsghdr align; unsigned char bytes[128]; } control = {0};
+    struct iovec iov = {&data, 1};
+    struct msghdr msg = {.msg_iov=&iov, .msg_iovlen=1, .msg_control=control.bytes,
+                         .msg_controllen=sizeof control.bytes};
+    if (recvmsg(rx, &msg, 0) != 1 || data != 'x' || (msg.msg_flags & MSG_CTRUNC)) goto out;
+    int dst = 0, iface = 0, hop = 0, ttl = 0;
+    for (struct cmsghdr* h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
+      unsigned char* p = CMSG_DATA(h);
+      if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == 7 &&
+          h->cmsg_len == CMSG_LEN(4)) {
+        uint32_t ip; memcpy(&ip, p, 4);
+        dst = ip == htonl(INADDR_LOOPBACK);
+      } else if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == 20 &&
+                 h->cmsg_len >= CMSG_LEN(11)) {
+        uint16_t index; memcpy(&index, p + 2, 2);
+        iface = p[1] == AF_LINK && index == if_nametoindex("lo0");
+      } else if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == 24 &&
+                 h->cmsg_len == CMSG_LEN(1)) {
+        ttl = p[0] == 37;
+      } else if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == 46 &&
+                 h->cmsg_len == CMSG_LEN(20)) {
+        uint32_t index; memcpy(&index, p + 16, 4);
+        dst = !memcmp(p, &v6.sin6_addr, 16);
+        iface = index == if_nametoindex("lo0");
+      } else if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == 47 &&
+                 h->cmsg_len == CMSG_LEN(4)) {
+        int value; memcpy(&value, p, 4);
+        hop = value > 0 && value <= 255;
+      }
+    }
+    if (dst != !round || !iface || (family == AF_INET6 && !hop) ||
+        (family == AF_INET && !private_port && !ttl)) goto out;
+  }
+  bad = 0;
+out:
+  if (rx >= 0) close(rx);
+  if (tx >= 0) close(tx);
+  printf("NETFIX packetinfo family %d private %d: %s\n", family, !!private_port, bad ? "failed" : "ok");
+  return bad;
+}
+
+// Test the actual IPv6 send limit, with fragmentation disabled, then
+// explicitly restore the uncapped host behavior. Loopback needs no external net.
+static int netfix_min_mtu(void) {
+  int rx = -1, tx = -1, bad = 1, on = 1, off = 0;
+  struct sockaddr_in6 addr = {.sin6_len = sizeof addr, .sin6_family = AF_INET6,
+                              .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+  socklen_t len = sizeof addr;
+  char data[1233] = {0};
+  rx = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  tx = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  if (rx < 0 || tx < 0) goto out;
+  if (bind(rx, (struct sockaddr*)&addr, len) ||
+      getsockname(rx, (struct sockaddr*)&addr, &len) ||
+      setsockopt(tx, IPPROTO_IPV6, 42, &on, sizeof on) ||
+      setsockopt(tx, IPPROTO_IPV6, 62, &on, sizeof on)) goto out;
+  if (sendto(tx, data, 1232, 0, (struct sockaddr*)&addr, len) != 1232) goto out;
+  if (sendto(tx, data, sizeof data, 0, (struct sockaddr*)&addr, len) != -1 ||
+      errno != EMSGSIZE) goto out;
+  if (setsockopt(tx, IPPROTO_IPV6, 42, &off, sizeof off) ||
+      sendto(tx, data, sizeof data, 0, (struct sockaddr*)&addr, len) != sizeof data) goto out;
+  bad = 0;
+out:
+  if (rx >= 0) close(rx);
+  if (tx >= 0) close(tx);
+  printf("NETFIX IPv6 explicit MTU cap: %s\n", bad ? "failed" : "ok");
+  return bad;
+}
+
 // Local-only regression: no public DNS or external server needed.
 static int netfix_options(void) {
   int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -302,6 +412,22 @@ static int netfix_options(void) {
       getsockopt(fd, IPPROTO_IP, IP_TTL, &actual, &len) || actual != ttl) goto out;
   if (setsockopt(fd, IPPROTO_IP, 0x7fff, &ttl, sizeof ttl) != -1 ||
       errno != ENOPROTOOPT) goto out;
+  // SO_RECV_ANYIF: the supported enable on an unbound UDP socket.
+  // This is a guest-kernel compatibility test, not a claim about multicast
+  // on Android or arbitrary interface binding.
+  int anyif = 1;
+  if (setsockopt(fd, SOL_SOCKET, 0x1104, &anyif, sizeof anyif)) goto out;
+  if (setsockopt(fd, SOL_SOCKET, 0x1104, &anyif, 1) != -1 ||
+      errno != EINVAL) goto out;
+  anyif = 2;
+  if (setsockopt(fd, SOL_SOCKET, 0x1104, &anyif, sizeof anyif) != -1 ||
+      errno != ENOPROTOOPT) goto out;
+  int fd6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd6 < 0) goto out;
+  anyif = 1;
+  int rc6 = setsockopt(fd6, SOL_SOCKET, 0x1104, &anyif, sizeof anyif);
+  close(fd6);
+  if (rc6) goto out;
   struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET,
                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   len = sizeof addr;
