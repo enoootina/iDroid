@@ -31,9 +31,21 @@ static void answer(xpc_connection_t peer, xpc_object_t request);
 static int serve_queries(void);
 static void publish_service(void);
 
+// A failed bind at boot is not permanent: XPC remains available while we retry.
+// Only publish the resolver after the private port is actually listening.
+static void start_udp_service(void) {
+  if (serve_queries()) {
+    fprintf(stderr, "NETFIX DNS UDP listener ready\n");
+    publish_service();
+  } else {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      start_udp_service();
+    });
+  }
+}
+
 int main(void) {
-  // en0's service names this daemon's server, so only once the server is there.
-  if (serve_queries()) publish_service();
+  start_udp_service();
   xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
     if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
@@ -169,7 +181,11 @@ static void reply(struct Query* q) {
     uint32_t addresses[16];
     size_t size = sizeof addresses;
     name[name_len] = 0;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;
+    if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) {
+      // A resolver error is not proof of an empty DNS record set.
+      out[3] = 0x82;  // RA | SERVFAIL
+      size = 0;
+    }
     for (size_t i = 0; i < size / 4 && len + 16 <= sizeof out; ++i, ++count) {
       // The name is the question's (a pointer to offset 12), class IN, a minute.
       const uint8_t rr[12] = {0xc0, kDnsHeader, 0, 1, 0, 1, 0, 0, 0, kDnsTtl, 0, 4};
@@ -401,6 +417,7 @@ static void publish_service(void) {
       have = -1;
       return;
     }
+    fprintf(stderr, "NETFIX DNS service %s\n", up ? "published" : "withdrawn");
     last = now;
     have = up;
   });
