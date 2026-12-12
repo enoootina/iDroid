@@ -55,6 +55,10 @@ bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace memobj
 namespace kevent {
 void socket_connecting(int) {}
+// This harness links bsd_net without the kevent engine. Guest network tests
+// exercise the real readiness transitions; these are only linker substitutes.
+void socket_opened_stream(int) {}
+void socket_stream_transition(int) {}
 void fd_replaced(int) {}
 }  // namespace kevent
 // bsd_net.cpp asks torch whether a socket fd is a writable /dev/idroid-torch descriptor, to
