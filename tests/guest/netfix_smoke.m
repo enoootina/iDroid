@@ -2,6 +2,8 @@
 // Booted-system smoke probe. No credentials, account access, or custom TLS trust.
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#import <WebKit/WebKit.h>
+#import <UIKit/UIKit.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -278,6 +280,69 @@ static void keychain_probe(void) {
     });
     if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC)))
         puts("NETFIX_KEYCHAIN UNVERIFIED (timeout)");
+}
+
+// Credential-free browser diagnostics. No account data, no authentication
+// submission, and no changes to TLS trust or browser security policy.
+@interface NetFixWebProbe : NSObject <WKNavigationDelegate>
+@property(nonatomic) BOOL finished;
+@property(nonatomic) BOOL failed;
+@property(nonatomic) NSInteger errorCode;
+@end
+@implementation NetFixWebProbe
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation; self.finished=YES;
+}
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation; self.errorCode=error.code; self.failed=YES;
+}
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation; self.errorCode=error.code; self.failed=YES;
+}
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    (void)webView; self.failed=YES; self.errorCode=-1;
+}
+@end
+
+static void webkit_spin(void) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+}
+
+static int webkit_page(BOOL local) {
+    const char *label=local?"synthetic-form":"icloud-public";
+    printf("NETFIX webkit case=%s stage=create\n",label);
+    WKWebViewConfiguration *config=[WKWebViewConfiguration new];
+    config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
+    WKWebView *view=[[WKWebView alloc] initWithFrame:CGRectMake(0,0,390,844) configuration:config];
+    NetFixWebProbe *probe=[NetFixWebProbe new];
+    view.navigationDelegate=probe;
+    if(local) {
+        [view loadHTMLString:@"<!doctype html><html><body><form><input id='synthetic'><button type='button' id='check'>Check</button></form><script>document.getElementById('check').onclick=()=>document.body.dataset.result=document.getElementById('synthetic').value;</script></body></html>" baseURL:nil];
+    } else {
+        [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.icloud.com/"]]];
+    }
+    NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+30;
+    while(!probe.finished && !probe.failed && NSProcessInfo.processInfo.systemUptime<deadline) webkit_spin();
+    printf("NETFIX webkit case=%s stage=navigation finished=%d failed=%d error=%ld\n",
+           label,probe.finished,probe.failed,(long)probe.errorCode);
+    if(!probe.finished || probe.failed) { [view stopLoading]; view.navigationDelegate=nil; return 0; }
+    NSString *js=local ?
+        @"(function(){let i=document.getElementById('synthetic');i.value='netfix-ci';document.getElementById('check').click();return document.body.dataset.result==='netfix-ci';})()" :
+        @"(function(){return document.readyState==='complete' && !!document.body && document.scripts.length>0;})()";
+    __block BOOL done=NO, ok=NO;
+    __block NSInteger errorCode=0;
+    [view evaluateJavaScript:js completionHandler:^(id value,NSError *error) {
+        errorCode=error?error.code:0;
+        ok=!error && [value isKindOfClass:NSNumber.class] && [value boolValue];
+        done=YES;
+    }];
+    deadline=NSProcessInfo.processInfo.systemUptime+15;
+    while(!done && !probe.failed && NSProcessInfo.processInfo.systemUptime<deadline) webkit_spin();
+    int success=done && ok && !probe.failed;
+    printf("NETFIX webkit case=%s stage=javascript completed=%d ok=%d error=%ld\n",
+           label,done,success,(long)errorCode);
+    [view stopLoading]; view.navigationDelegate=nil;
+    return success;
 }
 
 // Credential-free lookup in the normal mobile bootstrap namespace. This tests
@@ -686,7 +751,11 @@ int main(int argc,char **argv) {
         int accountBody=public_get(@"https://account.apple.com/");
         printf("NETFIX_PUBLIC_GET %s\n",icloudBody && accountBody?"PASS":"FAIL");
         keychain_probe();
-        puts("NETFIX_WEBKIT_INTERACTIVE NOT_RUN (no interactive browser)");
+        puts("NETFIX phase=webkit-credential-free");
+        int localForm=webkit_page(YES);
+        int publicPage=webkit_page(NO);
+        printf("NETFIX_WEBKIT_PROBE %s\n",localForm && publicPage?"PASS":"FAIL");
+        puts("NETFIX_WEBKIT_INTERACTIVE NOT_RUN (no real account submitted)");
         printf("NETFIX_AUTH_TRANSPORT %s\n",transport?"PASS":"FAIL");
         printf("NETFIX_AUTH_SERVICE_LOOKUP %s\n",services?"PASS":"UNVERIFIED");
         printf("NETFIX_ICLOUD_WEB_HTTP %s\n",web?"PASS":"FAIL");
