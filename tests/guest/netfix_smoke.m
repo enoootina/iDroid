@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -467,6 +468,22 @@ static int activation_server(void) {
         len=sizeof listening;
         int l=getsockopt(fd,SOL_SOCKET,SO_ACCEPTCONN,&listening,&len);
         printf("NETFIX activation server type_rc=%d type=%d listen_rc=%d listening=%d\n",t,type,l,listening);
+        // The private retained copy is allocated from fd 2000 upward.
+        // A service must receive the listener only through its Mach right,
+        // not inherit another copy of that same socket from launchd.
+        struct stat own={0};
+        int no_leak=fstat(fd,&own)==0;
+        unsigned inherited=0;
+        if(no_leak) {
+            for(int candidate=2000;candidate<2512;candidate++) {
+                if(candidate==fd) continue;
+                struct stat st={0};
+                if(!fstat(candidate,&st) && st.st_dev==own.st_dev &&
+                   st.st_ino==own.st_ino && S_ISSOCK(st.st_mode)) ++inherited;
+            }
+            no_leak=inherited==0;
+        }
+        printf("NETFIX activation server retained_inherited=%u isolated=%d\n",inherited,no_leak);
         int kq=kqueue();
         if(kq>=0) {
             struct kevent64_s ev={.ident=(uint64_t)fd,.filter=EVFILT_READ,.flags=EV_ADD|EV_ONESHOT};
@@ -490,7 +507,7 @@ static int activation_server(void) {
                     ssize_t nw=(nr==1 && b=='Q')?send(peer,"R",1,0):-1;
                     int write_error=nw<0?errno:0;
                     printf("NETFIX activation server reply n=%zd errno=%d\n",nw,write_error);
-                    ok=!t && type==SOCK_STREAM && !l && listening && nr==1 && b=='Q' && nw==1;
+                    ok=no_leak && !t && type==SOCK_STREAM && !l && listening && nr==1 && b=='Q' && nw==1;
                     close(peer);
                 }
             }
