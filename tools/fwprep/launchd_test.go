@@ -515,3 +515,74 @@ func TestSharingdServesTheShareSheet(t *testing.T) {
 		t.Error("sharingd still disabled on a root that had it so")
 	}
 }
+
+// Check migration from the preceding Lab build without changing the firmware's job attributes.
+func TestNetFixAccountJobsMigration(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	for _, dir := range []string{xpc, db} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	labels := []string{"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd"}
+	jobs := map[string]any{}
+	disabled := map[string]any{"com.apple.cloudd": true, "com.example.userDisabled": true}
+	for _, label := range labels {
+		key := "/System/Library/LaunchDaemons/" + label + ".plist"
+		jobs[key] = map[string]any{
+			"Label": label, "RunAtLoad": true, "KeepAlive": true,
+			"MachServices": map[string]any{label + ".test": true},
+		}
+		disabled[label] = true
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache+".orig", map[string]any{"LaunchDaemons": jobs}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("p1-2-v11\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(db, "disabled.plist"), disabled); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	got := doc["LaunchDaemons"].(map[string]any)
+	for key, want := range jobs {
+		if !reflect.DeepEqual(got[key], want) {
+			t.Errorf("account job not restored unchanged: %s: %#v", key, got[key])
+		}
+	}
+	raw, err = os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var overrides map[string]any
+	if _, err := plist.Unmarshal(raw, &overrides); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range labels {
+		if _, ok := overrides[label]; ok {
+			t.Errorf("%s remains disabled", label)
+		}
+	}
+	for _, label := range []string{"com.apple.cloudd", "com.example.userDisabled"} {
+		if overrides[label] != true {
+			t.Errorf("unrelated override changed: %s", label)
+		}
+	}
+}
