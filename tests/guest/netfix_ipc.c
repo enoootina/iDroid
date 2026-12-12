@@ -13,6 +13,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static int option_value(int fd, int option, int expected) {
+  int value = -1;
+  socklen_t len = sizeof value;
+  int rc = getsockopt(fd, SOL_SOCKET, option, &value, &len);
+  if (rc || len != sizeof value || value != expected) {
+    printf("NETFIX IPC option=%d rc=%d value=%d expected=%d\n",option,rc,value,expected);
+    return 0;
+  }
+  return 1;
+}
 static int readable(int fd) {
   struct pollfd p = {fd, POLLIN, 0};
   return poll(&p, 1, 4000) == 1 && (p.revents & POLLIN);
@@ -54,7 +64,15 @@ int main(void) {
   snprintf(a.sun_path,sizeof a.sun_path,"/private/var/tmp/netfix-ipc-%d",getpid());
   srv=socket(AF_UNIX,SOCK_STREAM,0);
   kq=kqueue();
-  if(srv<0 || kq<0 || bind(srv,(struct sockaddr*)&a,sizeof a) || listen(srv,4)) goto out;
+  if(srv<0 || kq<0 || !option_value(srv,SO_TYPE,SOCK_STREAM) ||
+     !option_value(srv,SO_ACCEPTCONN,0) || bind(srv,(struct sockaddr*)&a,sizeof a) ||
+     listen(srv,4) || !option_value(srv,SO_ACCEPTCONN,1) || !option_value(srv,SO_ERROR,0)) goto out;
+  int alias=dup(srv);
+  if(alias<0) goto out;
+  int alias_ok=option_value(alias,SO_TYPE,SOCK_STREAM) && option_value(alias,SO_ACCEPTCONN,1);
+  close(alias);
+  if(!alias_ok) goto out;
+  puts("NETFIX IPC listener option state ok");
   struct kevent64_s ev={.ident=(uint64_t)srv,.filter=EVFILT_READ,.flags=EV_ADD|EV_ONESHOT};
   if(kevent64(kq,&ev,1,NULL,0,0,NULL)) goto out;
   child=fork();
@@ -63,6 +81,8 @@ int main(void) {
   if(!event_read(kq,srv,0)) { puts("NETFIX IPC listener readiness failed"); goto out; }
   conn=accept(srv,NULL,NULL);
   if(conn<0) goto out;
+  if(!option_value(conn,SO_TYPE,SOCK_STREAM) || !option_value(conn,SO_ACCEPTCONN,0) ||
+     !option_value(conn,SO_ERROR,0)) goto out;
   puts("NETFIX IPC accept ok");
   if(!event_read(kq,conn,1)) { puts("NETFIX IPC stream readiness failed"); goto out; }
   char header=0,payload=0;
