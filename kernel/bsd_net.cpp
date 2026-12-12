@@ -833,6 +833,32 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // Darwin SO_RECV_ANYIF (0x1104) is requested by mDNSResponder for
+  // multicast UDP sockets. Linux unbound UDP sockets already receive on
+  // any permitted interface. Verify that property rather than clearing
+  // SO_BINDTODEVICE or overriding Android routing/security policy.
+  // Only the enabled setting on an unbound Internet datagram socket
+  // has an equivalent here; other requests remain explicitly unsupported.
+  if (level == 0xffff && opt == 0x1104) {
+    if (get) return Sys::fail(d::ENOPROTOOPT_);
+    if (a[4] != sizeof(int)) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
+    int enabled;
+    memcpy(&enabled, gp<void>(a[3]), sizeof enabled);
+    if (enabled != 1 || (domain != AF_INET && domain != AF_INET6))
+      return Sys::fail(d::ENOPROTOOPT_);
+    int type = 0;
+    socklen_t size = sizeof type;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) < 0)
+      return Sys::fail(d::err(errno));
+    if (type != SOCK_DGRAM) return Sys::fail(d::ENOPROTOOPT_);
+    char device[IFNAMSIZ] = {};
+    size = sizeof device;
+    if (getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device, &size) < 0)
+      return Sys::fail(d::err(errno));
+    if (size && device[0]) return Sys::fail(d::ENOPROTOOPT_);
+    return Sys::ok();  // verified equivalent host socket state, no policy change
+  }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
   bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
