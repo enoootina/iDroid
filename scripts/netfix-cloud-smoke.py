@@ -49,6 +49,16 @@ def main():
                 "com.apple.itunesstored", "com.apple.jetpackassetd"}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
+    # Confirm that the selected service names actually occur in the firmware's jobs.
+    account_services = {
+        "com.apple.akd": "com.apple.ak.auth.xpc",
+        "com.apple.appleaccountd": "com.apple.aa.daemon.xpc",
+        "com.apple.appleidsetupd": "com.apple.appleidsetup.xpc",
+    }
+    by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
+    for label, name in account_services.items():
+        if name not in by_label[label].get("MachServices", {}):
+            raise SystemExit("NETFIX missing firmware service: " + name)
     disabled_file = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
     disabled = plistlib.loads(disabled_file.read_bytes())
     blocked = sorted(label for label in required if disabled.get(label) is True)
@@ -75,7 +85,7 @@ def main():
                                      "/sbin/launchd"],
                                     cwd=work, stdout=boot, stderr=subprocess.STDOUT,
                                     start_new_session=True)
-            deadline = time.monotonic() + 240
+            deadline = time.monotonic() + 600
             while time.monotonic() < deadline:
                 if output.is_file():
                     lines = output.read_text(errors="replace").splitlines()
@@ -99,6 +109,8 @@ def main():
         results = [line for line in lines if line.startswith("NETFIX")]
         if not any(line.startswith("NETFIX_RESULT ") for line in results):
             results.append("NETFIX_RESULT INCOMPLETE (boot or probe timeout)")
+        if not any(line.startswith("NETFIX_SIGNIN ") for line in results):
+            results.append("NETFIX_SIGNIN NOT_RUN (no credentials or interactive 2FA)")
         report.write_text("\n".join(results) + "\n")
         print(report.read_text(), end="")
     return status
