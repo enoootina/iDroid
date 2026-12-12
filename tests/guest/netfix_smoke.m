@@ -448,9 +448,18 @@ static int activation_server(void) {
                 if(peer>=0) {
                     struct pollfd p={peer,POLLIN,0};
                     char b=0;
-                    ok=!t && type==SOCK_STREAM && !l && listening &&
-                        poll(&p,1,3000)==1 && read(peer,&b,1)==1 && b=='Q' &&
-                        write(peer,"R",1)==1;
+                    int ready=poll(&p,1,8000);
+                    int poll_error=ready<0?errno:0;
+                    ssize_t nr=(ready==1 && (p.revents&POLLIN))?recv(peer,&b,1,MSG_DONTWAIT):-1;
+                    int read_error=nr<0?errno:0;
+                    printf("NETFIX activation server read poll=%d revents=%d poll_errno=%d n=%zd errno=%d\n",
+                           ready,p.revents,poll_error,nr,read_error);
+                    // Use send, whose kernel translation suppresses host SIGPIPE.
+                    // A client that timed out must not kill the diagnostic before its report.
+                    ssize_t nw=(nr==1 && b=='Q')?send(peer,"R",1,0):-1;
+                    int write_error=nw<0?errno:0;
+                    printf("NETFIX activation server reply n=%zd errno=%d\n",nw,write_error);
+                    ok=!t && type==SOCK_STREAM && !l && listening && nr==1 && b=='Q' && nw==1;
                     close(peer);
                 }
             }
@@ -477,7 +486,14 @@ static int activation_client(void) {
         printf("NETFIX activation client connect=%d errno=%d\n",rc==0,e);
         if(!rc && send(fd,"Q",1,0)==1) {
             struct pollfd p={fd,POLLIN,0}; char b=0;
-            ok=poll(&p,1,20000)==1 && (p.revents&POLLIN) && read(fd,&b,1)==1 && b=='R';
+            // The previous run accepted the connection, but the client gave
+            // up at 20s before the server could report its reply. Allow cold
+            // launchd activation time, recording the actual poll result.
+            int ready=poll(&p,1,90000);
+            int pe=ready<0?errno:0;
+            ssize_t n=(ready==1 && (p.revents&POLLIN))?recv(fd,&b,1,MSG_DONTWAIT):-1;
+            printf("NETFIX activation client read poll=%d revents=%d poll_errno=%d n=%zd\n",ready,p.revents,pe,n);
+            ok=n==1 && b=='R';
         }
     }
     if(fd>=0) close(fd);
@@ -506,7 +522,13 @@ int main(int argc,char **argv) {
         int h1=https(@"https://example.com/",NO);
         int h2=https(@"https://www.apple.com/",NO);
         int h3=https(@"https://apps.apple.com/us/",NO);
-        int network=direct && udp && dns && apple && store && h1 && h2 && h3;
+        // Repeat the same endpoints; a later success never erases an earlier
+        // failure. Distinguish flapping from a persistent transport failure.
+        puts("NETFIX phase=https-repeat");
+        int h4=https(@"https://example.com/",NO);
+        int h5=https(@"https://www.apple.com/",NO);
+        int h6=https(@"https://apps.apple.com/us/",NO);
+        int network=direct && udp && dns && apple && store && h1 && h2 && h3 && h4 && h5 && h6;
         printf("NETFIX_NETWORK %s\n",network?"PASS":"FAIL");
 
         puts("NETFIX phase=resolver-control");
