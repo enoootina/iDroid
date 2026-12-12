@@ -50,6 +50,7 @@ namespace d = idroid::darwin;
 constexpr int kMaxProcs = 512;
 
 pid_t fork_guest() {
+  kevent::socket_before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
