@@ -156,6 +156,7 @@ static int refused(void) {
 
 static int datagram(struct sockaddr* addr);
 static int sockopts_and_close_reuse(void);
+static int netfix_options(void);
 static int listener(void);
 static int http(int port);
 
@@ -163,9 +164,44 @@ int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
-            listener() | interfaces() | routing_socket() | refused();
+            listener() | interfaces() | routing_socket() | refused() | netfix_options();
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
+  return bad;
+}
+
+// Local-only regression: no public DNS or external server needed.
+static int netfix_options(void) {
+  int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) return 1;
+  int kq = -1, bad = 1, ttl = 42, actual = 0;
+  socklen_t len = sizeof actual;
+  if (setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) ||
+      getsockopt(fd, IPPROTO_IP, IP_TTL, &actual, &len) || actual != ttl) goto out;
+  if (setsockopt(fd, IPPROTO_IP, 0x7fff, &ttl, sizeof ttl) != -1 ||
+      errno != ENOPROTOOPT) goto out;
+  struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  len = sizeof addr;
+  if (bind(fd, (struct sockaddr*)&addr, len) ||
+      getsockname(fd, (struct sockaddr*)&addr, &len) ||
+      connect(fd, (struct sockaddr*)&addr, len)) goto out;
+  if (send(fd, "ping", 4, 0) != 4) goto out;
+  struct pollfd ready = {fd, POLLIN, 0};
+  if (poll(&ready, 1, 2000) != 1) goto out;
+  len = sizeof actual;
+  if (getsockopt(fd, SOL_SOCKET, 0x1020, &actual, &len) || actual != 4) goto out;
+  kq = kqueue();
+  if (kq < 0) goto out;
+  struct kevent64_s ev = {.ident = (uint64_t)fd, .filter = EVFILT_WRITE, .flags = EV_ADD};
+  struct timespec timeout = {3, 0};
+  if (kevent64(kq, &ev, 1, &ev, 1, 0, &timeout) != 1 ||
+      ev.filter != EVFILT_WRITE || (ev.flags & (EV_ERROR | EV_EOF)) || ev.data <= 0) goto out;
+  bad = 0;
+out:
+  if (kq >= 0) close(kq);
+  close(fd);
+  printf("NETFIX options and writable event: %s\n", bad ? "failed" : "ok");
   return bad;
 }
 
