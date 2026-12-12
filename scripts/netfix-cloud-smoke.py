@@ -261,6 +261,62 @@ def main():
                             counts[key] = counts.get(key, 0) + 1
         for (library, tag), count in sorted(counts.items()):
             results.append(f"NETFIX CRASHINFO library={library} category={tag} count={count}")
+        # The guest cache is rebased to its fixed firmware layout. Report only
+        # offsets within that code mapping, not raw register values or addresses.
+        cache_rx = re.compile(r"^cache base (0x[0-9a-fA-F]+) size (0x[0-9a-fA-F]+)\b|^shared cache base (0x[0-9a-fA-F]+) size (0x[0-9a-fA-F]+)\b")
+        crash_rx = re.compile(r"^ikernel: guest (?:breakpoint \(brk\)|illegal instruction|fault) \(" + role_path + r" pid (\d+)\): signal (\d+) code (-?\d+) pc (0x[0-9a-fA-F]+|0) lr (0x[0-9a-fA-F]+|0)\b")
+        abort_rx = re.compile(r"^ikernel: abort_with_payload \(pid (\d+) " + role_path + r"\) namespace (\d+) code (0x[0-9a-fA-F]+|0): (.*)$")
+        frame_rx = re.compile(r"^\s+frame\s+(\d+) (0x[0-9a-fA-F]+|0)$")
+        signatures = {
+            "metal-pipeline": r"Metal failed to build render pipeline",
+            "xpc-invalid": r"(?:XPC_ERROR_CONNECTION_INVALID|connection (?:is )?invalid)",
+            "xpc-interrupted": r"(?:XPC_ERROR_CONNECTION_INTERRUPTED|connection (?:was )?interrupted)",
+            "connection-failed": r"(?:failed to (?:establish|create|open|make) (?:a |the )?connection|connection (?:has )?failed)",
+            "connection-refused": r"connection refused",
+            "connection-closed": r"connection (?:closed|lost|cancelled|canceled)",
+            "connection-timeout": r"(?:connection timed out|connection timeout)",
+            "bootstrap-lookup": r"bootstrap[_ ]look[_ ]up",
+            "mach-port": r"\bmach_port",
+            "assertion": r"\bassert(?:ion)?\b",
+        }
+        cache_base = cache_size = 0
+        active_role = None
+        active_pid = None
+        details = []
+        def code_offset(raw):
+            addr = int(raw, 16) & 0x0000007fffffffff
+            if cache_size and cache_base <= addr < cache_base + cache_size:
+                return hex(addr-cache_base)
+            return "outside-cache"
+        if trace.is_file():
+            with trace.open(errors="replace") as stream:
+                for line in stream:
+                    m = cache_rx.match(line)
+                    if m:
+                        base, size = (m[1], m[2]) if m[1] else (m[3], m[4])
+                        cache_base, cache_size = int(base,16), int(size,16)
+                    m = crash_rx.match(line)
+                    if m:
+                        active_role = roles.get(pathlib.PurePosixPath(m[1]).name)
+                        active_pid = m[2]
+                        if active_role:
+                            details.append(f"NETFIX CRASHLOC role={active_role} pid={active_pid} sig={m[3]} code={m[4]} pc_offset={code_offset(m[5])} lr_offset={code_offset(m[6])}")
+                    m = abort_rx.match(line)
+                    if m:
+                        role = roles.get(pathlib.PurePosixPath(m[2]).name)
+                        if role:
+                            tags = [key for key,rx in signatures.items() if re.search(rx,m[5],re.I)] or ["other"]
+                            details.append(f"NETFIX ABORT role={role} pid={m[1]} namespace={m[3]} code={m[4]} category={','.join(tags)}")
+                    m = frame_rx.match(line)
+                    if m and active_role and int(m[1]) < 12:
+                        details.append(f"NETFIX CRASHFRAME role={active_role} pid={active_pid} index={m[1]} offset={code_offset(m[2])} attribution=best-effort")
+                    m = crash_info.match(line)
+                    if m and active_role and m[1] in libraries:
+                        tags = [key for key,rx in signatures.items() if re.search(rx,m[2],re.I)] or ["other"]
+                        details.append(f"NETFIX CRASHSIGNATURE role={active_role} pid={active_pid} library={m[1]} category={','.join(tags)} attribution=best-effort")
+                    if line.startswith("ikernel: guest process ends on signal "):
+                        active_role = active_pid = None
+        results.extend(details[:160])
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))
