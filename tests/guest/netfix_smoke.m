@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Booted-system smoke probe. No credentials, account access, or custom TLS trust.
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -208,6 +209,75 @@ static int https(NSString *url, BOOL endpointOnly) {
     printf("NETFIX %s host=%s ok=%d status=%ld error=%ld\n",endpointOnly?"auth-transport":"https",request.URL.host.UTF8String,ok,(long)status,(long)code);
     [session finishTasksAndInvalidate];
     return ok;
+}
+
+// Real public page download, not just HEAD. No identifiers, credentials,
+// private API calls, body contents, cookies or headers are logged.
+static int public_get(NSString *url) {
+    NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.URLCredentialStorage=nil;
+    cfg.URLCache=nil;
+    cfg.timeoutIntervalForRequest=15;
+    cfg.timeoutIntervalForResource=20;
+    NSURLSession *session=[NSURLSession sessionWithConfiguration:cfg];
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block NSInteger status=0, code=0;
+    __block NSUInteger bytes=0;
+    __block BOOL ok=NO, html=NO;
+    NSURLRequest *request=[NSURLRequest requestWithURL:[NSURL URLWithString:url]];
+    NSURLSessionDataTask *task=[session dataTaskWithRequest:request completionHandler:
+      ^(NSData *data, NSURLResponse *response, NSError *error) {
+        if([response isKindOfClass:NSHTTPURLResponse.class]) status=((NSHTTPURLResponse *)response).statusCode;
+        bytes=data.length;
+        code=error ? error.code : 0;
+        html=[response.MIMEType.lowercaseString isEqualToString:@"text/html"];
+        ok=!error && status>=200 && status<300 && bytes>0 && html &&
+            [response.URL.scheme.lowercaseString isEqualToString:@"https"];
+        dispatch_semaphore_signal(done);
+      }];
+    [task resume];
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC))) {
+        [session invalidateAndCancel];
+        printf("NETFIX public-get host=%s timeout\n",request.URL.host.UTF8String);
+        return 0;
+    }
+    printf("NETFIX public-get host=%s ok=%d status=%ld bytes=%lu html=%d error=%ld\n",
+           request.URL.host.UTF8String,ok,(long)status,(unsigned long)bytes,html,(long)code);
+    [session finishTasksAndInvalidate];
+    return ok;
+}
+
+// A unique synthetic item in this disposable CI guest. Never read or modify
+// Apple Account items, change entitlements, or bypass keychain access controls.
+static void keychain_probe(void) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        NSDictionary *query=@{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService:@"dev.netfix.ci.synthetic",
+            (__bridge id)kSecAttrAccount:NSUUID.UUID.UUIDString};
+        NSData *value=[@"netfix-ci-test" dataUsingEncoding:NSUTF8StringEncoding];
+        NSMutableDictionary *add=[query mutableCopy];
+        add[(__bridge id)kSecValueData]=value;
+        OSStatus a=SecItemAdd((__bridge CFDictionaryRef)add,NULL);
+        printf("NETFIX keychain stage=add status=%d\n",(int)a);
+        if(a==errSecSuccess) {
+            NSMutableDictionary *read=[query mutableCopy];
+            read[(__bridge id)kSecReturnData]=@YES;
+            CFTypeRef result=NULL;
+            OSStatus b=SecItemCopyMatching((__bridge CFDictionaryRef)read,&result);
+            BOOL equal=b==errSecSuccess && result && [value isEqual:(__bridge id)result];
+            if(result) CFRelease(result);
+            OSStatus c=SecItemDelete((__bridge CFDictionaryRef)query);
+            printf("NETFIX keychain stage=read status=%d matched=%d\n",(int)b,equal);
+            printf("NETFIX keychain stage=delete status=%d\n",(int)c);
+            printf("NETFIX_KEYCHAIN %s\n",equal && c==errSecSuccess?"PASS":"FAIL");
+        } else if(a==errSecMissingEntitlement) {
+            puts("NETFIX_KEYCHAIN UNVERIFIED (probe entitlement missing)");
+        } else puts("NETFIX_KEYCHAIN FAIL");
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC)))
+        puts("NETFIX_KEYCHAIN UNVERIFIED (timeout)");
 }
 
 // Credential-free lookup in the normal mobile bootstrap namespace. This tests
@@ -611,11 +681,17 @@ int main(int argc,char **argv) {
         int setup=account_service("com.apple.appleidsetup.xpc");
         int services=ak && aa && setup;
         int web=https(@"https://www.icloud.com/",NO);
+        puts("NETFIX phase=auth-deep-diagnostics");
+        int icloudBody=public_get(@"https://www.icloud.com/");
+        int accountBody=public_get(@"https://account.apple.com/");
+        printf("NETFIX_PUBLIC_GET %s\n",icloudBody && accountBody?"PASS":"FAIL");
+        keychain_probe();
+        puts("NETFIX_WEBKIT_INTERACTIVE NOT_RUN (no interactive browser)");
         printf("NETFIX_AUTH_TRANSPORT %s\n",transport?"PASS":"FAIL");
         printf("NETFIX_AUTH_SERVICE_LOOKUP %s\n",services?"PASS":"UNVERIFIED");
         printf("NETFIX_ICLOUD_WEB_HTTP %s\n",web?"PASS":"FAIL");
         printf("NETFIX_SIGNIN NOT_RUN (no credentials or interactive 2FA)\n");
-        int ok=activation && network && transport && services && web;
+        int ok=activation && network && transport && services && web && icloudBody && accountBody;
         printf("NETFIX_RESULT %s\n",ok?"PASS":"FAIL");
         return ok?0:1;
     }
