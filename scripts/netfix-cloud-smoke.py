@@ -34,6 +34,116 @@ def host_network():
         print(line, flush=True)
     return results
 
+def cache_code_locations(root, offsets):
+    """Resolve firmware code locations, using only the disposable local cache."""
+    import bisect
+    import struct
+    directories = (
+        "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+        "System/Cryptexes/OS/System/Library/dyld",
+        "System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+        "System/Library/Caches/com.apple.dyld",
+    )
+    for d in directories:
+        main = root / d / "dyld_shared_cache_arm64e"
+        if main.resolve().is_relative_to(root) and main.is_file():
+            break
+    else:
+        return ["NETFIX CACHEMAP unavailable=main-file"]
+    def read_at(f, at, n):
+        if at < 0 or n < 0 or n > 2**20:
+            raise ValueError("invalid bounded cache read")
+        f.seek(at)
+        data = f.read(n)
+        if len(data) != n:
+            raise ValueError("short cache read")
+        return data
+    try:
+        mappings = []
+        for p in sorted(main.parent.glob(main.name+"*")):
+            if not p.resolve().is_relative_to(root) or not p.is_file():
+                continue
+            with p.open("rb") as f:
+                h = f.read(0x200)
+                if len(h) != 0x200 or not h.startswith(b"dyld_v1"):
+                    continue
+                moff, count = struct.unpack_from("<II",h,0x10)
+                if not 0 < count <= 1024:
+                    continue
+                raw = read_at(f,moff,count*32)
+                for addr,size,off,maxprot,initprot in struct.iter_unpack("<QQQII",raw):
+                    if size and initprot & 4:
+                        mappings.append((addr,addr+size,p,off))
+        with main.open("rb") as f:
+            h=read_at(f,0,0x200)
+            moff,count=struct.unpack_from("<II",h,0x10)
+            if not 0 < count <= 1024:
+                raise ValueError("invalid main mappings")
+            base=min(m[0] for m in struct.iter_unpack("<QQQII",read_at(f,moff,count*32)))
+            ioff,icount=struct.unpack_from("<II",h,0x1c0)
+            if not 0 < icount <= 20000:
+                raise ValueError("invalid image table")
+            images=[]
+            for addr,_,_,poff,_ in struct.iter_unpack("<QQQII",read_at(f,ioff,icount*32)):
+                if not addr:
+                    continue
+                f.seek(poff)
+                name=pathlib.PurePosixPath(f.read(1024).split(b"\0",1)[0].decode("utf-8","replace")).name
+                if re.fullmatch(r"[A-Za-z0-9_.+-]{1,128}",name):
+                    images.append((addr,name))
+        images.sort()
+        starts=[a for a,_ in images]
+        def vmread(addr,n):
+            for lo,hi,p,off in mappings:
+                if lo <= addr and addr+n <= hi:
+                    with p.open("rb") as f:
+                        return read_at(f,off+addr-lo,n)
+            return None
+        result=[]
+        for off in sorted(offsets)[:48]:
+            addr=base+off
+            idx=bisect.bisect_right(starts,addr)-1
+            if idx<0:
+                continue
+            start,name=images[idx]
+            hdr=vmread(start,32)
+            if not hdr or struct.unpack_from("<I",hdr)[0]!=0xfeedfacf:
+                continue
+            ncmds,sz=struct.unpack_from("<II",hdr,16)
+            if ncmds>4096 or sz>2**20:
+                continue
+            cmds=vmread(start+32,sz)
+            if not cmds:
+                continue
+            pos=0
+            segment=None
+            for _ in range(ncmds):
+                if pos+8>len(cmds):
+                    break
+                cmd,size=struct.unpack_from("<II",cmds,pos)
+                if size<8 or pos+size>len(cmds):
+                    break
+                if cmd==0x19 and size>=72:
+                    seg,vmaddr,vmsize,_,_,_,prot=struct.unpack_from("<16sQQQQII",cmds,pos+8)
+                    if prot & 4 and vmaddr<=addr<vmaddr+vmsize:
+                        segment=seg.split(b"\0",1)[0].decode("ascii","replace")
+                        break
+                pos+=size
+            if not segment or not re.fullmatch(r"[A-Za-z0-9_]{1,16}",segment):
+                result.append(f"NETFIX CACHEMAP offset={off:#x} image=unverified")
+                continue
+            insn=vmread(addr,4)
+            word=struct.unpack("<I",insn)[0] if insn else None
+            kind="other"
+            if word is None:
+                kind="unavailable"
+            elif word & 0xffe0001f == 0xd4200000:
+                kind=f"brk-{(word>>5)&0xffff:#x}"
+            result.append(f"NETFIX CACHEMAP offset={off:#x} image={name} segment={segment} image_offset={addr-start:#x} instruction={kind}")
+        return result or ["NETFIX CACHEMAP unavailable=no-resolved-offsets"]
+    except (OSError,ValueError,struct.error):
+        return ["NETFIX CACHEMAP unavailable=invalid-layout"]
+
 def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("IDROID_TARGET") != "local":
         raise SystemExit("NETFIX: disposable GitHub ARM64 guest runner required")
@@ -317,6 +427,9 @@ def main():
                     if line.startswith("ikernel: guest process ends on signal "):
                         active_role = active_pid = None
         results.extend(details[:160])
+        crash_offsets = {int(m, 16) for line in details for m in re.findall(r"(?:pc_offset|lr_offset|offset)=(0x[0-9a-fA-F]+)", line)}
+        if crash_offsets:
+            results.extend(cache_code_locations(root, crash_offsets))
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))
