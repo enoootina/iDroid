@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <ifaddrs.h>
+#include <dispatch/dispatch.h>
 #include <netdb.h>
 #include <poll.h>
 #include <stdio.h>
@@ -66,7 +68,66 @@ static int tcp_one(const struct addrinfo *a) {
     return ok;
 }
 
-static int libc_and_tcp(const char *host) {
+// Separate DNS configuration from actual connectivity. Log no addresses.
+static void inspect_configuration(void) {
+    struct ifaddrs *list=NULL;
+    int e=getifaddrs(&list), en=0, lo=0;
+    if(!e) for(struct ifaddrs *i=list;i;i=i->ifa_next) {
+        if(!i->ifa_addr || i->ifa_addr->sa_family!=AF_INET) continue;
+        if(!strcmp(i->ifa_name,"en0")) en=1;
+        if(!strcmp(i->ifa_name,"lo0")) lo=1;
+    }
+    if(list) freeifaddrs(list);
+    printf("NETFIX config interfaces_rc=%d en0_ipv4=%d lo0_ipv4=%d\n",e,en,lo);
+    void *lib=dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration",RTLD_LAZY);
+    if(!lib) { puts("NETFIX config store_library=unavailable"); return; }
+    typedef CFTypeRef (*create_fn)(CFAllocatorRef,CFStringRef,void*,void*);
+    typedef CFPropertyListRef (*copy_fn)(CFTypeRef,CFStringRef);
+    create_fn create=(create_fn)dlsym(lib,"SCDynamicStoreCreate");
+    copy_fn copy=(copy_fn)dlsym(lib,"SCDynamicStoreCopyValue");
+    CFTypeRef store=create&&copy?create(NULL,CFSTR("netfix.smoke"),NULL,NULL):NULL;
+    if(!store) { puts("NETFIX config store_session=unavailable"); return; }
+    CFStringRef keys[]={CFSTR("State:/Network/Service/dev.idroid.en0/IPv4"),
+                       CFSTR("State:/Network/Service/dev.idroid.en0/DNS"),
+                       CFSTR("State:/Network/Global/IPv4"),
+                       CFSTR("State:/Network/Global/DNS")};
+    const char *names[]={"service_ipv4","service_dns","global_ipv4","global_dns"};
+    for(int i=0;i<4;i++) {
+        CFPropertyListRef value=copy(store,keys[i]);
+        int loop=0, count=0;
+        if(value && CFGetTypeID(value)==CFDictionaryGetTypeID()) {
+            CFTypeRef servers=CFDictionaryGetValue((CFDictionaryRef)value,CFSTR("ServerAddresses"));
+            if(servers && CFGetTypeID(servers)==CFArrayGetTypeID()) {
+                count=(int)CFArrayGetCount((CFArrayRef)servers);
+                loop=CFArrayContainsValue((CFArrayRef)servers,CFRangeMake(0,count),CFSTR("127.0.0.1"));
+            }
+        }
+        printf("NETFIX config key=%s present=%d servers=%d loopback=%d\n",names[i],value!=NULL,count,loop);
+        if(value) CFRelease(value);
+    }
+    CFRelease(store);
+}
+
+static int numeric_tcp(const char *host) {
+    uint32_t addresses[16];
+    size_t size=sizeof addresses;
+    int ok=0;
+    if(!sysctlbyname("net.idroid.resolve4",addresses,&size,(void*)host,strlen(host)) &&
+       size<=sizeof addresses && size%4==0) {
+        for(size_t i=0;i<size/4 && i<2 && !ok;i++) {
+            struct sockaddr_in dst={.sin_len=sizeof dst,.sin_family=AF_INET,.sin_port=htons(443)};
+            dst.sin_addr.s_addr=addresses[i];
+            struct addrinfo a={.ai_family=AF_INET,.ai_socktype=SOCK_STREAM,
+                               .ai_protocol=IPPROTO_TCP,.ai_addrlen=sizeof dst,
+                               .ai_addr=(struct sockaddr*)&dst};
+            ok=tcp_one(&a);
+        }
+    }
+    printf("NETFIX numeric-tcp host=%s ok=%d\n",host,ok);
+    return ok;
+}
+
+static int libc_and_tcp_inner(const char *host) {
     struct addrinfo hints={.ai_family=AF_INET,.ai_socktype=SOCK_STREAM};
     struct addrinfo *list=NULL;
     int e=getaddrinfo(host,"443",&hints,&list);
@@ -75,6 +136,22 @@ static int libc_and_tcp(const char *host) {
     if(list) freeaddrinfo(list);
     printf("NETFIX libc host=%s ok=%d gai=%d tcp443=%d\n",host,dns,e,tcp);
     return dns && tcp;
+}
+
+// Bound each lookup independently; a stalled libc call must not suppress all
+// later endpoint/service observations. The worker owns its result variables.
+static int libc_and_tcp(const char *host) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block int ok=0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        ok=libc_and_tcp_inner(host);
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC))) {
+        printf("NETFIX libc host=%s timeout\n",host);
+        return 0;
+    }
+    return ok;
 }
 
 // Do not follow redirects when measuring a particular authentication host.
@@ -161,7 +238,11 @@ int main(void) {
     @autoreleasepool {
         // configd and mDNSResponder start asynchronously during a cold boot.
         sleep(20);
-        int host=direct_resolver("example.com");
+        puts("NETFIX phase=network");
+        inspect_configuration();
+        int direct=direct_resolver("example.com");
+        numeric_tcp("example.com");
+        numeric_tcp("www.apple.com");
         int udp=0;
         for(int i=0;i<4 && !udp;i++) { udp=private_dns(); if(!udp) sleep(5); }
         int dns=libc_and_tcp("example.com");
@@ -170,9 +251,10 @@ int main(void) {
         int h1=https(@"https://example.com/",NO);
         int h2=https(@"https://www.apple.com/",NO);
         int h3=https(@"https://apps.apple.com/us/",NO);
-        int network=host && udp && dns && apple && store && h1 && h2 && h3;
+        int network=direct && udp && dns && apple && store && h1 && h2 && h3;
         printf("NETFIX_NETWORK %s\n",network?"PASS":"FAIL");
 
+        puts("NETFIX phase=auth-transport");
         // Apple's published enterprise network requirements (support.apple.com/101555).
         const char *hosts[]={"account.apple.com","appleid.cdn-apple.com","idmsa.apple.com","gsa.apple.com"};
         int transport=1;
@@ -182,6 +264,7 @@ int main(void) {
             transport &= d && h;
         }
         // These names come from the original firmware jobs, not fabricated endpoints.
+        puts("NETFIX phase=auth-services");
         int ak=account_service("com.apple.ak.auth.xpc");
         int aa=account_service("com.apple.aa.daemon.xpc");
         int setup=account_service("com.apple.appleidsetup.xpc");
