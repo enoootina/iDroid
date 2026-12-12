@@ -772,6 +772,28 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // A launchd-provided pathname socket is a real Unix stream listener.
+  // Its identity and listener state must not be reported as zero: callers
+  // (including service activation consumers) may reject that descriptor.
+  // Keep the existing behavior for other local options and inert controls.
+  if (domain == AF_UNIX && !is_inert_ctl(fd) && level == 0xffff &&
+      (opt == 2 || opt == 0x1007 || opt == 0x1008)) {
+    if (!get) return Sys::fail(d::ENOPROTOOPT_);
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
+    int value = 0;
+    socklen_t size = sizeof value;
+    int native = opt == 2 ? SO_ACCEPTCONN : opt == 0x1007 ? SO_ERROR : SO_TYPE;
+    if (getsockopt(fd, SOL_SOCKET, native, &value, &size) < 0)
+      return Sys::fail(d::err(errno));
+    if (native == SO_ERROR && value) value = d::err(value);
+    if (native == SO_TYPE && value == SOCK_SEQPACKET) value = 5; // Darwin SOCK_SEQPACKET
+    memcpy(gp<void>(a[3]), &value, sizeof value);
+    *len = sizeof value;
+    return Sys::ok();
+  }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
     // Local socket pairs and inert control sockets have advisory options.
