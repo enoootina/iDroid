@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v11\n"
+const launchdPruneVersion = "p1-2-v11-netfix-auth1\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -163,9 +163,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.apsd",
 	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
-	"com.apple.appleaccountd",
-	"com.apple.appleidsetupd",
-	"com.apple.akd",
 	"com.apple.cdpd",
 	"com.apple.ind",
 	"com.apple.followupd",
@@ -283,6 +280,10 @@ var launchdDisabledLabels = []string{
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 var launchdReenabledLabels = []string{
+	// Restore the account services pruned by older builds. No authentication result is fabricated.
+	"com.apple.akd",
+	"com.apple.appleaccountd",
+	"com.apple.appleidsetupd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -324,6 +325,10 @@ var launchdEagerLabels = map[string]bool{
 // RunAtLoad/KeepAlive/LaunchEvents preserved). Includes hardware-adjacent daemons whose
 // clients spin-loop or stall backboardd if disabled or deferred.
 var launchdCoreKeepLabels = map[string]bool{
+	// NetFix Lab: preserve the firmware job attributes for account sign-in.
+	"com.apple.akd": true,
+	"com.apple.appleaccountd": true,
+	"com.apple.appleidsetupd": true,
 	"com.apple.SpringBoard":                    true,
 	"com.apple.backboardd":                     true,
 	"com.apple.runningboardd":                  true,
