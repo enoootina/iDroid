@@ -595,8 +595,14 @@ void epoll_arm(int i) {
 // dup aliases and descriptors above the legacy EVFILT_SOCK bitmap.
 void release_fresh(uint64_t cookie) {
   if (!cookie) return;
-  for (auto& known : g_fresh_streams)
-    if (known == cookie) known = 0;
+  bool tracked = false;
+  for (auto& known : g_fresh_streams) {
+    if (known == cookie) {
+      known = 0;
+      tracked = true;
+    }
+  }
+  if (!tracked) return;
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.dying || k.deferred_stream != cookie) continue;
