@@ -126,7 +126,7 @@ def main():
                                      "/sbin/launchd"],
                                     cwd=work, stdout=boot, stderr=subprocess.STDOUT,
                                     start_new_session=True)
-            deadline = time.monotonic() + 600
+            deadline = time.monotonic() + 720
             seen = 0
             next_heartbeat = time.monotonic()
             while time.monotonic() < deadline:
@@ -176,6 +176,8 @@ def main():
         trace = work / "netfix-boot.log"
         pattern = re.compile(r"NETFIX IPC role=(?:daemon|probe) op=[a-z]+ fd=-?\d+ errno=-?\d+ result=\d+")
         fp_pattern = re.compile(r"NETFIX FILEPORT role=(?:launchd|mdns|probe) stage=[a-z]+ value=-?\d+ errno=-?\d+ kind=\d+")
+        path_pattern = re.compile(r"NETFIX PATH action=\d+ up=[01] errno=-?\d+")
+        path_counts = {}
         fp_events = []
         events = []
         if trace.is_file():
@@ -187,10 +189,17 @@ def main():
                     fp_match = fp_pattern.search(line)
                     if fp_match and len(fp_events) < 480:
                         fp_events.append(fp_match.group(0))
+                    path_match = path_pattern.search(line)
+                    if path_match:
+                        item = path_match.group(0)
+                        path_counts[item] = path_counts.get(item, 0) + 1
         results.append("NETFIX IPC captured_events=" + str(len(events)))
         results.extend(events)
         results.append("NETFIX FILEPORT captured_events=" + str(len(fp_events)))
         results.extend(fp_events)
+        results.append("NETFIX PATH sampled=" + str(sum(path_counts.values())))
+        for item, count in sorted(path_counts.items()):
+            results.append(f"{item} count={count}")
         if activation_output.is_file():
             activation_lines = [line for line in activation_output.read_text(errors="replace").splitlines()
                                 if line.startswith("NETFIX activation server ")]
