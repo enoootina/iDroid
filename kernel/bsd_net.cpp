@@ -49,6 +49,18 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
 
+// Targeted diagnostic for the firmware resolver. No names, addresses, payloads,
+// or guest pointers. Keep it bounded and opt-in through the existing log mask.
+void mdns_result(const char* op, int fd, int level, int option, Sys result) {
+  if (!log_on(Log::kMissing) ||
+      !std::string_view(g_exe_path).ends_with("/mDNSResponder")) return;
+  if (result.err == d::EAGAIN_) return;
+  static std::atomic<unsigned> count{0};
+  if (count.fetch_add(1, std::memory_order_relaxed) >= 240) return;
+  logf("NETFIX MDNS op=%s fd=%d level=%d option=%d errno=%d",
+       op, fd, level, option, result.err);
+}
+
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
 // Linux allocates its unique local address (autobind). Its queue and address therefore
 // follow the socket through dup and fork without another descriptor to close or inherit.
@@ -1307,7 +1319,10 @@ Sys resolve4(const uint64_t* a) {
 bool net_call(int n, const uint64_t* a, Sys* out) {
   int fd = a[0];
   switch (n) {
-    case B_socket: *out = open_socket(a[0], a[1], a[2]); return true;
+    case B_socket:
+      *out = open_socket(a[0], a[1], a[2]);
+      mdns_result("socket", out->err ? -1 : static_cast<int>(out->v0), a[0], a[1], *out);
+      return true;
     case B_socketpair: {
       if (!vm::range_in_guest(a[3], sizeof(int[2]))) { *out = Sys::fail(d::EFAULT_); return true; }
       int pair[2];
@@ -1373,6 +1388,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         else if (done) *out = Sys::ok();
         else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(fd, addr, connect_socket(fd, addr));
       }
+      mdns_result(n == B_bind ? "bind" : "connect", fd, 0, 0, *out);
       return true;
     }
     case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
@@ -1417,6 +1433,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       long r = e ? -1 : send();
       if (!e && r < 0 && !a[4] && net_lo_reconnect(fd)) r = send();
       *out = e ? Sys::fail(e) : lo_sent(addr, dgram, r, a[2]);
+      mdns_result("sendto", fd, 0, 0, *out);
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel: {
@@ -1426,6 +1443,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         return true;
       }
       *out = socket_message(fd, a[1], message_flags(a[2]), recv);
+      mdns_result(recv ? "recvmsg" : "sendmsg", fd, 0, 0, *out);
       return true;
     }
     case B_sendmsg_x: case B_recvmsg_x:
@@ -1436,6 +1454,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
+      mdns_result(n == B_getsockopt ? "getsockopt" : "setsockopt", fd, a[1], a[2], *out);
       return true;
     case B_necp_open: *out = host(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)); return true;
     case B_necp_client_action: *out = necp_action(a); return true;
