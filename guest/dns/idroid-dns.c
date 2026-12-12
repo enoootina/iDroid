@@ -17,6 +17,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -131,6 +132,8 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
 // Android's resolver, any other with no records (IPv4 only, as Network.framework's answers).
 // The kernel keeps the port to iDroid (a local socket in the app's own directory).
 enum { kDnsHeader = 12, kDnsMax = 512, kDnsTtl = 60 };
+// Counters only: no DNS names, addresses, payloads, or account information.
+static atomic_uint dns_a_queries, dns_other_queries, dns_answers, dns_send_errors;
 
 struct Query {
   int fd;
@@ -179,6 +182,7 @@ static void reply(struct Query* q) {
   size_t len = rcode ? kDnsHeader : (size_t)qend;
   uint16_t type = rcode ? 0 : (uint16_t)(p[at + 1] << 8 | p[at + 2]);
   uint16_t qclass = rcode ? 0 : (uint16_t)(p[at + 3] << 8 | p[at + 4]);
+  atomic_fetch_add_explicit(type == 1 ? &dns_a_queries : &dns_other_queries, 1, memory_order_relaxed);
   if (!rcode && type == 1 && qclass == 1 && name_len) {
     uint32_t addresses[16];
     size_t size = sizeof addresses;
@@ -197,7 +201,10 @@ static void reply(struct Query* q) {
     }
   }
   out[7] = (uint8_t)count;
-  sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
+  if (sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len) == (ssize_t)len)
+    atomic_fetch_add_explicit(&dns_answers, 1, memory_order_relaxed);
+  else
+    atomic_fetch_add_explicit(&dns_send_errors, 1, memory_order_relaxed);
 }
 
 // 1 where the server is listening.
@@ -403,6 +410,8 @@ static void publish_service(void) {
   __block SCDynamicStoreRef store = NULL;
   __block struct Lease last;
   __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
+  __block int previous_lease = -2;
+  __block unsigned previous_a = 0, previous_other = 0, previous_answers = 0, previous_errors = 0;
   dispatch_source_set_event_handler(timer, ^{
     if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
       fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
@@ -410,6 +419,18 @@ static void publish_service(void) {
     }
     struct Lease now;
     int up = read_lease(&now);
+    if (up != previous_lease) {
+      fprintf(stderr, "NETFIX DNS lease status=%d\n", up);
+      previous_lease = up;
+    }
+    unsigned a = atomic_load_explicit(&dns_a_queries, memory_order_relaxed);
+    unsigned other = atomic_load_explicit(&dns_other_queries, memory_order_relaxed);
+    unsigned answers = atomic_load_explicit(&dns_answers, memory_order_relaxed);
+    unsigned errors = atomic_load_explicit(&dns_send_errors, memory_order_relaxed);
+    if (a != previous_a || other != previous_other || answers != previous_answers || errors != previous_errors) {
+      fprintf(stderr, "NETFIX DNS counters a=%u other=%u replies=%u send_errors=%u\n", a, other, answers, errors);
+      previous_a = a; previous_other = other; previous_answers = answers; previous_errors = errors;
+    }
     if (up < 0) return;
     if (up == have && (!up || (!memcmp(&now, &last, sizeof now) && still_published(store)))) return;
     // Remembered only once the store has it, so a refused change is made again next time.
