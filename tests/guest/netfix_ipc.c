@@ -84,6 +84,15 @@ int main(void) {
   if(!option_value(conn,SO_TYPE,SOCK_STREAM) || !option_value(conn,SO_ACCEPTCONN,0) ||
      !option_value(conn,SO_ERROR,0)) goto out;
   puts("NETFIX IPC accept ok");
+  struct kevent64_s writable={.ident=(uint64_t)conn,.filter=EVFILT_WRITE,.flags=EV_ADD|EV_ONESHOT};
+  struct timespec wwait={4,0};
+  int wn=kevent64(kq,&writable,1,&writable,1,0,&wwait);
+  if(wn!=1 || writable.ident!=(uint64_t)conn || writable.filter!=EVFILT_WRITE ||
+     (writable.flags&(EV_ERROR|EV_EOF)) || writable.data<=0) {
+    printf("NETFIX IPC writable capacity failed n=%d data=%lld\n",wn,(long long)writable.data);
+    goto out;
+  }
+  puts("NETFIX IPC writable capacity ok");
   if(!event_read(kq,conn,1)) { puts("NETFIX IPC stream readiness failed"); goto out; }
   char header=0,payload=0;
   if(read(conn,&header,1)!=1 || header!='H' || !readable(conn)) goto out;
