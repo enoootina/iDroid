@@ -9,6 +9,8 @@
 #include <ifaddrs.h>
 #include <dispatch/dispatch.h>
 #include <netdb.h>
+#include <dns_sd.h>
+#include <sys/un.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
@@ -154,6 +156,97 @@ static int libc_and_tcp(const char *host) {
     return ok;
 }
 
+// Check the local daemon endpoint separately from DNS-SD client processing.
+static void local_dns_socket(void) {
+    int fd=socket(AF_UNIX,SOCK_STREAM,0);
+    int ok=0,e=0;
+    struct sockaddr_un a={.sun_len=sizeof a,.sun_family=AF_UNIX};
+    strlcpy(a.sun_path,"/var/run/mDNSResponder",sizeof a.sun_path);
+    if(fd<0) e=errno;
+    else if(fcntl(fd,F_SETFL,O_NONBLOCK)<0) e=errno;
+    else if(connect(fd,(struct sockaddr*)&a,sizeof a)==0) ok=1;
+    else if(errno==EINPROGRESS) {
+        struct pollfd p={fd,POLLOUT,0};
+        socklen_t len=sizeof e;
+        if(poll(&p,1,3000)>0 && getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&len)==0) ok=!e;
+        else e=ETIMEDOUT;
+    } else e=errno;
+    if(fd>=0) close(fd);
+    printf("NETFIX control mdns_socket_connect=%d errno=%d\n",ok,e);
+}
+
+struct DNSProbe {
+    int callbacks, addresses;
+    DNSServiceErrorType last;
+};
+
+static void dns_address(DNSServiceRef ref,DNSServiceFlags flags,uint32_t iface,
+    DNSServiceErrorType error,const char *host,const struct sockaddr *addr,
+    uint32_t ttl,void *context) {
+    (void)ref; (void)iface; (void)host; (void)ttl;
+    struct DNSProbe *p=context;
+    ++p->callbacks; p->last=error;
+    if(!error && (flags & kDNSServiceFlagsAdd) && addr && addr->sa_family==AF_INET)
+        ++p->addresses;
+}
+
+static void dns_record(DNSServiceRef ref,DNSServiceFlags flags,uint32_t iface,
+    DNSServiceErrorType error,const char *host,uint16_t type,uint16_t cls,
+    uint16_t len,const void *data,uint32_t ttl,void *context) {
+    (void)ref; (void)iface; (void)host; (void)ttl; (void)cls;
+    struct DNSProbe *p=context;
+    ++p->callbacks; p->last=error;
+    if(!error && (flags & kDNSServiceFlagsAdd) && type==1 && len==4 && data)
+        ++p->addresses;
+}
+
+static void dnssd_inner(int query) {
+    void *lib=dlopen("/usr/lib/libdns_sd.dylib",RTLD_LAZY);
+    if(!lib) { printf("NETFIX control dnssd mode=%d library=unavailable\n",query); return; }
+    __typeof__(&DNSServiceQueryRecord) qr=(__typeof__(qr))dlsym(lib,"DNSServiceQueryRecord");
+    __typeof__(&DNSServiceGetAddrInfo) ai=(__typeof__(ai))dlsym(lib,"DNSServiceGetAddrInfo");
+    __typeof__(&DNSServiceRefSockFD) sock=(__typeof__(sock))dlsym(lib,"DNSServiceRefSockFD");
+    __typeof__(&DNSServiceProcessResult) process=(__typeof__(process))dlsym(lib,"DNSServiceProcessResult");
+    __typeof__(&DNSServiceRefDeallocate) release=(__typeof__(release))dlsym(lib,"DNSServiceRefDeallocate");
+    if(!qr || !ai || !sock || !process || !release) {
+        printf("NETFIX control dnssd mode=%d symbols=unavailable\n",query); return;
+    }
+    DNSServiceRef ref=NULL;
+    struct DNSProbe result={0};
+    DNSServiceErrorType start=query ? qr(&ref,0,0,"example.com.",kDNSServiceType_A,kDNSServiceClass_IN,dns_record,&result)
+        : ai(&ref,0,0,kDNSServiceProtocol_IPv4,"example.com.",dns_address,&result);
+    printf("NETFIX control dnssd mode=%d start=%d\n",query,start);
+    if(start || !ref) return;
+    int fd=sock(ref), ready=0, processed=0;
+    for(int i=0;i<3 && !result.callbacks;i++) {
+        struct pollfd p={fd,POLLIN,0};
+        ready=poll(&p,1,3000);
+        if(ready<=0 || !(p.revents&POLLIN)) break;
+        processed=process(ref);
+        if(processed) break;
+    }
+    printf("NETFIX control dnssd mode=%d fd_valid=%d poll=%d process=%d callbacks=%d addresses=%d error=%d\n",
+           query,fd>=0,ready,processed,result.callbacks,result.addresses,result.last);
+    release(ref);
+}
+
+static void dnssd_bounded(int query) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        dnssd_inner(query);
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC)))
+        printf("NETFIX control dnssd mode=%d timeout\n",query);
+}
+
+static void numeric_name(void) {
+    struct addrinfo hints={.ai_family=AF_INET,.ai_socktype=SOCK_STREAM,.ai_flags=AI_NUMERICHOST},*list=NULL;
+    int e=getaddrinfo("127.0.0.1","443",&hints,&list);
+    printf("NETFIX control numeric_getaddrinfo=%d gai=%d\n",!e&&list!=NULL,e);
+    if(list) freeaddrinfo(list);
+}
+
 // Do not follow redirects when measuring a particular authentication host.
 // No custom authentication-challenge handler: Foundation uses normal trust.
 @interface NetFixNoRedirect : NSObject <NSURLSessionTaskDelegate>
@@ -254,6 +347,12 @@ int main(void) {
         int network=direct && udp && dns && apple && store && h1 && h2 && h3;
         printf("NETFIX_NETWORK %s\n",network?"PASS":"FAIL");
 
+        puts("NETFIX phase=resolver-control");
+        numeric_name();
+        local_dns_socket();
+        dnssd_bounded(1);
+        dnssd_bounded(0);
+        libc_and_tcp("example.com.");
         puts("NETFIX_CONTROL stock-upstream 494c6fb");
         puts("NETFIX_SIGNIN NOT_RUN (stock control; auth jobs not enabled)");
         printf("NETFIX_RESULT %s\n",network?"PASS":"FAIL");
