@@ -302,6 +302,22 @@ static int netfix_options(void) {
       getsockopt(fd, IPPROTO_IP, IP_TTL, &actual, &len) || actual != ttl) goto out;
   if (setsockopt(fd, IPPROTO_IP, 0x7fff, &ttl, sizeof ttl) != -1 ||
       errno != ENOPROTOOPT) goto out;
+  // SO_RECV_ANYIF: the supported enable on an unbound UDP socket.
+  // This is a guest-kernel compatibility test, not a claim about multicast
+  // on Android or arbitrary interface binding.
+  int anyif = 1;
+  if (setsockopt(fd, SOL_SOCKET, 0x1104, &anyif, sizeof anyif)) goto out;
+  if (setsockopt(fd, SOL_SOCKET, 0x1104, &anyif, 1) != -1 ||
+      errno != EINVAL) goto out;
+  anyif = 2;
+  if (setsockopt(fd, SOL_SOCKET, 0x1104, &anyif, sizeof anyif) != -1 ||
+      errno != ENOPROTOOPT) goto out;
+  int fd6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd6 < 0) goto out;
+  anyif = 1;
+  int rc6 = setsockopt(fd6, SOL_SOCKET, 0x1104, &anyif, sizeof anyif);
+  close(fd6);
+  if (rc6) goto out;
   struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET,
                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   len = sizeof addr;
