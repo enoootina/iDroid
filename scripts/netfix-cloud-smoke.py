@@ -175,6 +175,8 @@ def main():
         # Extract only our fixed-format resolver events, never the full boot log.
         trace = work / "netfix-boot.log"
         pattern = re.compile(r"NETFIX IPC role=(?:daemon|probe) op=[a-z]+ fd=-?\d+ errno=-?\d+ result=\d+")
+        fp_pattern = re.compile(r"NETFIX FILEPORT role=(?:launchd|mdns|probe) stage=[a-z]+ value=-?\d+ errno=-?\d+ kind=\d+")
+        fp_events = []
         events = []
         if trace.is_file():
             with trace.open(errors="replace") as stream:
@@ -182,8 +184,13 @@ def main():
                     match = pattern.search(line)
                     if match and len(events) < 480:
                         events.append(match.group(0))
+                    fp_match = fp_pattern.search(line)
+                    if fp_match and len(fp_events) < 480:
+                        fp_events.append(fp_match.group(0))
         results.append("NETFIX IPC captured_events=" + str(len(events)))
         results.extend(events)
+        results.append("NETFIX FILEPORT captured_events=" + str(len(fp_events)))
+        results.extend(fp_events)
         if activation_output.is_file():
             activation_lines = [line for line in activation_output.read_text(errors="replace").splitlines()
                                 if line.startswith("NETFIX activation server ")]
