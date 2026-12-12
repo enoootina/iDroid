@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v11-netfix-auth1\n"
+const launchdPruneVersion = "p1-2-v11-netfix-store1\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -170,11 +170,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.devicecheckd",
 	"com.apple.adid",
 	"com.apple.amsengagementd",
-	"com.apple.amsaccountsd",
-	"com.apple.appstored",
-	"com.apple.itunesstored",
 	"com.apple.bookassetd",
-	"com.apple.jetpackassetd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
@@ -280,6 +276,12 @@ var launchdDisabledLabels = []string{
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 var launchdReenabledLabels = []string{
+	// Retain the App Store jobs on demand, based on tiann/iDroid#805 by jm350234shenzuo.
+	// Remove earlier persistent disables as well as restoring the cache entries.
+	"com.apple.amsaccountsd",
+	"com.apple.appstored",
+	"com.apple.itunesstored",
+	"com.apple.jetpackassetd",
 	// Restore the account services pruned by older builds. No authentication result is fabricated.
 	"com.apple.akd",
 	"com.apple.appleaccountd",
