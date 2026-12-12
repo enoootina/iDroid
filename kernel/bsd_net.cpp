@@ -231,6 +231,23 @@ bool lo_stale(const sockaddr_un& un, socklen_t len) {
 // Unix datagram peer when it closes. Keep the destination by local port for the
 // next send (inherited on fork, with no lock to inherit from another thread).
 std::atomic<uint16_t> g_lo_peers[65536]{};
+// Preserve requested IPv4 packet metadata across the existing private-UDP
+// conversion, using the same per-process port lifetime as g_lo_peers.
+enum : unsigned { kLoDst = 1, kLoIf = 2 };
+std::atomic<unsigned> g_lo_packet_flags[65536]{};
+// Linux supplies the actual IP header destination (ip_cmsg_recv_dstaddr).
+constexpr int kHostRecvDst = 20;  // IP_RECVORIGDSTADDR
+constexpr int kHostDst = 20;      // IP_ORIGDSTADDR
+
+unsigned host_packet_flags(int fd) {
+  unsigned flags = 0;
+  int enabled = 0;
+  socklen_t len = sizeof enabled;
+  if (!getsockopt(fd, IPPROTO_IP, kHostRecvDst, &enabled, &len) && enabled) flags |= kLoDst;
+  enabled = 0; len = sizeof enabled;
+  if (!getsockopt(fd, IPPROTO_IP, IP_PKTINFO, &enabled, &len) && enabled) flags |= kLoIf;
+  return flags;
+}
 std::atomic<bool> g_has_loopback{false};
 
 // Puts a local datagram socket named for `port` (0: a free one above 49151) in fd's place,
@@ -300,6 +317,7 @@ int lo_convert(int fd, uint32_t port) {
     return d::err(e);
   }
   g_lo_peers[bound] = 0;
+  g_lo_packet_flags[bound] = host_packet_flags(fd);
   g_has_loopback = true;
   aliases.insert(aliases.begin(), fd);
   for (size_t i = 0; i < aliases.size(); ++i) {
@@ -555,9 +573,65 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
 
 // Linux's received control messages into the guest's buffer as Darwin's; descriptors
 // that do not fit are closed and the message marked truncated. Returns the bytes written.
-uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
+uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
   uint32_t at = 0;
+  auto append = [&](int32_t level, int32_t type, const void* data, uint32_t size) {
+    uint32_t clen = kDarwinCmsgHeader + size;
+    if (room - at < clen) { *truncated = true; return; }
+    memcpy(dst + at, &clen, 4);
+    memcpy(dst + at + 4, &level, 4);
+    memcpy(dst + at + 8, &type, 4);
+    memcpy(dst + at + kDarwinCmsgHeader, data, size);
+    uint32_t next = std::min(room, at + darwin_cmsg_align(clen));
+    memset(dst + at + clen, 0, next - at - clen);
+    at = next;
+  };
+  auto guest_index = [](unsigned index, bool loop) -> uint32_t {
+    if (!index) return 0;
+    char name[IFNAMSIZ] = {};
+    return loop || (if_indextoname(index, name) && !strcmp(name, "lo")) ? 1 : kInterfaceIndex;
+  };
+  auto append_if = [&](uint32_t index) {
+    // Darwin sockaddr_dl: fixed header followed by the virtual interface name.
+    // No fabricated link-layer address.
+    uint8_t dl[24] = {24, 18};
+    uint16_t i = static_cast<uint16_t>(index);
+    memcpy(dl + 2, &i, 2);
+    dl[4] = index == 1 ? 0x18 : 6;
+    dl[5] = 3;
+    memcpy(dl + 8, index == 1 ? "lo0" : "en0", 3);
+    append(IPPROTO_IP, 20, dl, sizeof dl);  // Darwin IP_RECVIF
+  };
   for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == kHostDst &&
+        c->cmsg_len >= CMSG_LEN(sizeof(sockaddr_in))) {
+      sockaddr_in info{};
+      memcpy(&info, CMSG_DATA(c), sizeof info);
+      append(IPPROTO_IP, 7, &info.sin_addr, sizeof info.sin_addr);
+      continue;
+    }
+    if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO &&
+        c->cmsg_len >= CMSG_LEN(sizeof(in_pktinfo))) {
+      in_pktinfo info{};
+      memcpy(&info, CMSG_DATA(c), sizeof info);
+      uint32_t index = guest_index(info.ipi_ifindex, (ntohl(info.ipi_addr.s_addr) >> 24) == 127);
+      if (index) append_if(index);
+      continue;
+    }
+    if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO &&
+        c->cmsg_len >= CMSG_LEN(20)) {
+      struct { in6_addr addr; uint32_t index; } info{};
+      static_assert(sizeof info == 20);
+      memcpy(&info, CMSG_DATA(c), sizeof info);
+      info.index = guest_index(info.index, IN6_IS_ADDR_LOOPBACK(&info.addr));
+      append(IPPROTO_IPV6, 46, &info, sizeof info);  // Darwin IPV6_PKTINFO
+      continue;
+    }
+    if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT &&
+        c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+      append(IPPROTO_IPV6, 47, CMSG_DATA(c), sizeof(int));
+      continue;
+    }
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
     size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
     const int* fds = reinterpret_cast<const int*>(CMSG_DATA(c));
@@ -574,6 +648,16 @@ uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* trunca
     memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
     for (size_t i = 0; i < fit; ++i) set_inert_ctl(fds[i], false);
     at = std::min(room, darwin_cmsg_align(clen) + at);
+  }
+  // A converted datagram is addressed to the guest-private loopback by
+  // construction. Recover that virtual destination and interface, not a
+  // made-up physical interface or IP header.
+  int port = g_has_loopback ? lo_bound_port(fd) : -1;
+  if (port >= 0) {
+    unsigned flags = g_lo_packet_flags[port].load(std::memory_order_relaxed);
+    in_addr loop{htonl(kLoopback)};
+    if (flags & kLoDst) append(IPPROTO_IP, 7, &loop, sizeof loop);
+    if (flags & kLoIf) append_if(1);
   }
   if (msg.msg_flags & MSG_CTRUNC) *truncated = true;
   return at;
@@ -638,7 +722,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   if (control_room) {
     if (!vm::range_in_guest(h.control, control_room)) return Sys::fail(d::EFAULT_);
     uint32_t fds = std::min(kMaxPassedFds, control_room / 4);
-    control.assign(CMSG_SPACE(fds * sizeof(int)), 0);
+    control.assign(CMSG_SPACE(fds * sizeof(int)) + 128, 0);
     msg.msg_control = control.data();
     msg.msg_controllen = control.size();
   }
@@ -658,7 +742,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     peer.write(gp<void>(h.name), &h.name_len);
   }
   bool truncated = false;
-  h.control_len = control_room ? control_to_guest(msg, gp<uint8_t>(h.control), control_room, &truncated) : 0;
+  h.control_len = control_room ? control_to_guest(fd, msg, gp<uint8_t>(h.control), control_room, &truncated) : 0;
   h.flags = ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
             ((msg.msg_flags & MSG_EOR) ? 0x8u : 0u) |
             ((msg.msg_flags & MSG_TRUNC) ? 0x10u : 0u) |
@@ -822,6 +906,27 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // A converted UDP socket keeps only the two explicitly implemented IP
+  // receive metadata options. Unknown IP options on it must not claim success.
+  int private_port = domain == AF_UNIX ? lo_bound_port(fd) : -1;
+  if (private_port >= 0 && level == IPPROTO_IP) {
+    unsigned bit = opt == 7 ? kLoDst : opt == 20 ? kLoIf : 0u;
+    if (!bit) return Sys::fail(d::ENOPROTOOPT_);
+    if (get) {
+      if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+      auto* len = gp<socklen_t>(a[4]);
+      if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
+      *gp<int>(a[3]) = !!(g_lo_packet_flags[private_port].load() & bit);
+      *len = sizeof(int);
+    } else {
+      if (a[4] != sizeof(int)) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
+      if (*gp<int>(a[3])) g_lo_packet_flags[private_port].fetch_or(bit);
+      else g_lo_packet_flags[private_port].fetch_and(~bit);
+    }
+    return Sys::ok();
+  }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
     // Local socket pairs and inert control sockets have advisory options.
@@ -901,6 +1006,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     switch (opt) {
       case 3: opt = IP_TOS; break;
       case 4: opt = IP_TTL; break;
+      case 7: opt = kHostRecvDst; break;  // IP_RECVDSTADDR
+      case 20: opt = IP_PKTINFO; break;   // IP_RECVIF
+      case 10: opt = IP_MULTICAST_TTL; break;
+      case 11: opt = IP_MULTICAST_LOOP; break;
       default: return Sys::fail(d::ENOPROTOOPT_);
     }
   } else if (level == IPPROTO_TCP) {
@@ -918,6 +1027,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 4: opt = IPV6_UNICAST_HOPS; break;
       case 27: opt = IPV6_V6ONLY; break;
       case 36: opt = IPV6_TCLASS; break;
+      case 61: opt = IPV6_RECVPKTINFO; break;
+      case 37: opt = IPV6_RECVHOPLIMIT; break;
+      case 10: opt = IPV6_MULTICAST_HOPS; break;
+      case 11: opt = IPV6_MULTICAST_LOOP; break;
       default: return Sys::fail(d::ENOPROTOOPT_);
     }
   } else if (!out_if) {
