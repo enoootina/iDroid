@@ -158,6 +158,7 @@ static int datagram(struct sockaddr* addr);
 static int sockopts_and_close_reuse(void);
 static int netfix_options(void);
 static int netfix_packetinfo(int family, int private_port);
+static int netfix_min_mtu(void);
 static int netfix_batch(int family);
 static int netfix_preconnect(int family, int high_fd);
 static int listener(void);
@@ -175,7 +176,7 @@ int main(int argc, char** argv) {
          listener() | interfaces() | routing_socket() | refused() | netfix_options() |
          netfix_batch(AF_INET) | netfix_batch(AF_INET6) |
          netfix_packetinfo(AF_INET, 0) | netfix_packetinfo(AF_INET, 105) |
-         netfix_packetinfo(AF_INET6, 0);
+         netfix_packetinfo(AF_INET6, 0) | netfix_min_mtu();
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
@@ -312,6 +313,9 @@ static int netfix_packetinfo(int family, int private_port) {
   if (family == AF_INET) {
     if (setsockopt(rx, IPPROTO_IP, 7, &on, sizeof on) ||
         setsockopt(rx, IPPROTO_IP, 20, &on, sizeof on)) goto out;
+    int ttl = 37;
+    if (!private_port && (setsockopt(rx, IPPROTO_IP, 24, &on, sizeof on) ||
+                          setsockopt(tx, IPPROTO_IP, 4, &ttl, sizeof ttl))) goto out;
   } else {
     if (setsockopt(rx, IPPROTO_IPV6, 61, &on, sizeof on) ||
         setsockopt(rx, IPPROTO_IPV6, 37, &on, sizeof on)) goto out;
@@ -334,7 +338,7 @@ static int netfix_packetinfo(int family, int private_port) {
     struct msghdr msg = {.msg_iov=&iov, .msg_iovlen=1, .msg_control=control.bytes,
                          .msg_controllen=sizeof control.bytes};
     if (recvmsg(rx, &msg, 0) != 1 || data != 'x' || (msg.msg_flags & MSG_CTRUNC)) goto out;
-    int dst = 0, iface = 0, hop = 0;
+    int dst = 0, iface = 0, hop = 0, ttl = 0;
     for (struct cmsghdr* h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
       unsigned char* p = CMSG_DATA(h);
       if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == 7 &&
@@ -345,6 +349,9 @@ static int netfix_packetinfo(int family, int private_port) {
                  h->cmsg_len >= CMSG_LEN(11)) {
         uint16_t index; memcpy(&index, p + 2, 2);
         iface = p[1] == AF_LINK && index == if_nametoindex("lo0");
+      } else if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == 24 &&
+                 h->cmsg_len == CMSG_LEN(1)) {
+        ttl = p[0] == 37;
       } else if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == 46 &&
                  h->cmsg_len == CMSG_LEN(20)) {
         uint32_t index; memcpy(&index, p + 16, 4);
@@ -356,13 +363,42 @@ static int netfix_packetinfo(int family, int private_port) {
         hop = value > 0 && value <= 255;
       }
     }
-    if (dst != !round || !iface || (family == AF_INET6 && !hop)) goto out;
+    if (dst != !round || !iface || (family == AF_INET6 && !hop) ||
+        (family == AF_INET && !private_port && !ttl)) goto out;
   }
   bad = 0;
 out:
   if (rx >= 0) close(rx);
   if (tx >= 0) close(tx);
   printf("NETFIX packetinfo family %d private %d: %s\n", family, !!private_port, bad ? "failed" : "ok");
+  return bad;
+}
+
+// Test the actual IPv6 send limit, with fragmentation disabled, then
+// explicitly restore the uncapped host behavior. Loopback needs no external net.
+static int netfix_min_mtu(void) {
+  int rx = -1, tx = -1, bad = 1, on = 1, off = 0;
+  struct sockaddr_in6 addr = {.sin6_len = sizeof addr, .sin6_family = AF_INET6,
+                              .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+  socklen_t len = sizeof addr;
+  char data[1233] = {0};
+  rx = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  tx = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  if (rx < 0 || tx < 0) goto out;
+  if (bind(rx, (struct sockaddr*)&addr, len) ||
+      getsockname(rx, (struct sockaddr*)&addr, &len) ||
+      setsockopt(tx, IPPROTO_IPV6, 42, &on, sizeof on) ||
+      setsockopt(tx, IPPROTO_IPV6, 62, &on, sizeof on)) goto out;
+  if (sendto(tx, data, 1232, 0, (struct sockaddr*)&addr, len) != 1232) goto out;
+  if (sendto(tx, data, sizeof data, 0, (struct sockaddr*)&addr, len) != -1 ||
+      errno != EMSGSIZE) goto out;
+  if (setsockopt(tx, IPPROTO_IPV6, 42, &off, sizeof off) ||
+      sendto(tx, data, sizeof data, 0, (struct sockaddr*)&addr, len) != sizeof data) goto out;
+  bad = 0;
+out:
+  if (rx >= 0) close(rx);
+  if (tx >= 0) close(tx);
+  printf("NETFIX IPv6 explicit MTU cap: %s\n", bad ? "failed" : "ok");
   return bad;
 }
 
