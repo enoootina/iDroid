@@ -32,35 +32,35 @@ int main(void) {
                      RTLD_LAZY|RTLD_LOCAL);
     report("load",!lib,1);
     if(!lib) return 1;
-#define LOAD(fn) __typeof__(&fn) fn##Ptr=(__typeof__(&fn))dlsym(lib,#fn)
+#define LOAD(fn) __typeof__(&fn) p_##fn=(__typeof__(&fn))dlsym(lib,#fn)
     LOAD(JSGlobalContextCreate);
     LOAD(JSGlobalContextRelease);
     LOAD(JSObjectMakeTypedArray);
     LOAD(JSObjectGetTypedArrayBytesPtr);
 #undef LOAD
-    if(!JSGlobalContextCreatePtr || !JSGlobalContextReleasePtr ||
-       !JSObjectMakeTypedArrayPtr || !JSObjectGetTypedArrayBytesPtr) {
+    if(!p_JSGlobalContextCreate || !p_JSGlobalContextRelease ||
+       !p_JSObjectMakeTypedArray || !p_JSObjectGetTypedArrayBytesPtr) {
         report("symbols",1,1);
         return 1;
     }
     if(sample(1)) return 1;
-    JSGlobalContextRef ctx=JSGlobalContextCreatePtr(NULL);
+    JSGlobalContextRef ctx=p_JSGlobalContextCreate(NULL);
     report("context",!ctx,2);
     if(!ctx) return 1;
     int failed=1;
     if(!sample(2)) {
         JSValueRef exception=NULL;
-        JSObjectRef array=JSObjectMakeTypedArrayPtr(ctx,kJSTypedArrayTypeUint8,
+        JSObjectRef array=p_JSObjectMakeTypedArray(ctx,kJSTypedArrayTypeUint8Array,
                                                     1024*1024,&exception);
         report("array",exception || !array,3);
         if(array && !exception) {
-            void *bytes=JSObjectGetTypedArrayBytesPtr(ctx,array,&exception);
+            void *bytes=p_JSObjectGetTypedArrayBytesPtr(ctx,array,&exception);
             // Report only membership in the extra guest range from d45058c.
             int high=bytes && ((uintptr_t)bytes>>30)>=64 && ((uintptr_t)bytes>>30)<96;
             report("array_high",exception || !bytes,high);
             failed=sample(3) || exception || !bytes;
         }
     }
-    JSGlobalContextReleasePtr(ctx);
+    p_JSGlobalContextRelease(ctx);
     return failed;
 }

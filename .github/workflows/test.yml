@@ -29,7 +29,7 @@ name: Test
 
 on:
   push:
-    branches: [main, 'ci/**']
+    branches: [main, 'ci/**', netfix-codex-auto-v2]
     paths-ignore: ['site/**', '**/*.md', '.github/ISSUE_TEMPLATE/**', '.github/prompts/**']
   pull_request:
     paths-ignore: ['site/**', '**/*.md', '.github/ISSUE_TEMPLATE/**', '.github/prompts/**']
@@ -361,12 +361,14 @@ jobs:
           path: netfix-auto-report.txt
           if-no-files-found: warn
 
+  # Manual repair mode: paid repair and auto-publish are explicitly disabled.
+  # Keep the original conditions below for review; do not re-enable without approval.
   # Only this same-repository experimental branch may invoke paid repair.
   # The default and stable branches are never modified by the repair jobs.
   codex-repair:
     needs: [build, guest-build, fwprep, local, guest]
     if: >-
-      ${{ always() && !cancelled() && github.repository == 'enoootina/iDroid' &&
+      ${{ false && always() && !cancelled() && github.repository == 'enoootina/iDroid' &&
           github.run_attempt == 1 &&
           needs.build.result == 'success' && needs.guest-build.result == 'success' &&
           needs.fwprep.result == 'success' && needs.local.result == 'success' &&
@@ -484,7 +486,7 @@ jobs:
   codex-publish:
     needs: codex-repair
     if: >-
-      ${{ always() && !cancelled() && needs.codex-repair.result == 'success' &&
+      ${{ false && always() && !cancelled() && needs.codex-repair.result == 'success' &&
           needs.codex-repair.outputs.eligible == 'true' &&
           needs.codex-repair.outputs.proposal != '' }}
     runs-on: ubuntu-24.04
