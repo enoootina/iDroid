@@ -19,9 +19,20 @@ static int sample(int phase) {
     const size_t size=(size_t)31<<30;
     void *p=mmap(NULL,size,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
     report("room31",p==MAP_FAILED?errno:0,phase);
+    int rc=0;
+    if(p!=MAP_FAILED) {
+        rc=munmap(p,size);
+        report("released31",rc?errno:0,phase);
+        if(rc) return rc;
+    }
+    // Match the failed WebContent request: writable, private, anonymous 32 GiB.
+    // Do not touch the pages or alter host memory accounting.
+    const size_t large=(size_t)32<<30;
+    p=mmap(NULL,large,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    report("room32rw",p==MAP_FAILED?errno:0,phase);
     if(p==MAP_FAILED) return 0;
-    int rc=munmap(p,size);
-    report("released31",rc?errno:0,phase);
+    rc=munmap(p,large);
+    report("released32rw",rc?errno:0,phase);
     return rc;
 }
 

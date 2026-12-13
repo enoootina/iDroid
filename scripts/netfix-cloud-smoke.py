@@ -339,7 +339,7 @@ def main():
         vm_pattern = re.compile(r"NETFIX VM_MAP pid=\d+ size=\d+ mask=\d+ flags=\d+ prot=-?\d+ result=\d+ reason=(?:empty|range_limit|no_space|bad_address|outside|occupied|host_mmap|ok)")
         vm_events = []
         vm_count = 0
-        vm_extra_pattern = re.compile(r"NETFIX (?:VM_BSD pid=(\d+) size=\d+ flags=\d+ prot=-?\d+ result=\d+|VM_PROTECT pid=(\d+) api=(?:bsd|mach) size=\d+ prot=-?\d+ result=\d+)")
+        vm_extra_pattern = re.compile(r"NETFIX (?:VM_BSD pid=(\d+) size=\d+ flags=\d+ prot=-?\d+ result=\d+|VM_PROTECT pid=(\d+) api=(?:bsd|mach) size=\d+ prot=-?\d+ result=\d+|VM_BSD_ALLOC_FAIL pid=(\d+) size=\d+ stage=(?:guest_allocator|host_mmap))")
         vm_extra = {}
         vm_extra_count = 0
         fp_events = []
@@ -359,7 +359,7 @@ def main():
                     extra = vm_extra_pattern.fullmatch(line.strip())
                     if extra:
                         vm_extra_count += 1
-                        pid = int(extra[1] or extra[2])
+                        pid = int(extra[1] or extra[2] or extra[3])
                         if pid in vm_extra or len(vm_extra) < 16:
                             vm_extra.setdefault(pid, deque(maxlen=120)).append(extra.group(0))
                     fp_match = fp_pattern.search(line)

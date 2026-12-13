@@ -320,7 +320,11 @@ Sys do_mmap(const uint64_t* a) {
   } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
     addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint));
-    if (!addr) return Sys::fail(d::ENOMEM_);
+    if (!addr) {
+      ILOG(kVm, "NETFIX VM_BSD_ALLOC_FAIL pid=%d size=%llu stage=guest_allocator",
+           proc::self_pid(), (unsigned long long)len);
+      return Sys::fail(d::ENOMEM_);
+    }
   }
   // JavaScriptCore remaps MAP_JIT pages into a writable alias. A private
   // executable mapping would be copied by remap, leaving the code view empty.
@@ -340,6 +344,8 @@ Sys do_mmap(const uint64_t* a) {
                  anon ? -1 : fd, anon ? 0 : off);
   if (r == MAP_FAILED) {
     int e = errno;
+    ILOG(kVm, "NETFIX VM_BSD_ALLOC_FAIL pid=%d size=%llu stage=host_mmap",
+         proc::self_pid(), (unsigned long long)len);
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
     return Sys::fail(d::err(e));
   }
