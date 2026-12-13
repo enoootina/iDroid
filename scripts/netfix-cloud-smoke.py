@@ -406,9 +406,21 @@ def main():
         vm_extra_count = 0
         fp_events = []
         events = []
+        auth_trace_events = deque(maxlen=400)
+        auth_trace_pattern = re.compile(
+            r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) "
+            r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
+            r"target=(?:none|other|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) capped=[01]")
+        auth_trace_probe_stages = set()
         if trace.is_file():
             with trace.open(errors="replace") as stream:
                 for line in stream:
+                    auth_match = auth_trace_pattern.fullmatch(line.strip())
+                    if auth_match:
+                        entry = auth_match.group(0)
+                        auth_trace_events.append(entry)
+                        if "role=probe " in entry:
+                            auth_trace_probe_stages.add(entry.split("stage=",1)[1].split(" ",1)[0])
                     match = pattern.search(line)
                     if match and len(events) < 480:
                         events.append(match.group(0))
@@ -563,6 +575,10 @@ def main():
         # WebKit verdict. No firmware or device log archive is uploaded.
         results.extend(cache_code_locations(root, set(), media_addresses=(
             0x180549144, 0x1805494b4, 0x1805494e4, 0x19729f748, 0x19729f7ac)))
+        results.append(f"NETFIX_AUTH_TRACE_GATE {'PASS' if {'start','connect'} <= auth_trace_probe_stages else 'FAIL'}")
+        if not {'start','connect'} <= auth_trace_probe_stages:
+            status = 1
+        results.extend(auth_trace_events)
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))

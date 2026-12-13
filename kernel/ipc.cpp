@@ -2,6 +2,7 @@
 
 #include "signals.h"
 #include "ipc.h"
+#include "auth_trace.h"
 
 #include <cstdlib>
 #include <pthread.h>
@@ -2549,6 +2550,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     mig::Kobj kind = mig::Kobj::kNone;
     uint64_t kdata = 0;
     uint64_t send_err = MACH_MSG_SUCCESS;
+    const bool trace_auth = auth_trace::active() != nullptr;
+    bool bootstrap = false;
+    const char* dependency = nullptr;
+    int32_t peer_pid = -1;
     DeallocList deallocs;
     {
       IpcHold h;
@@ -2570,6 +2575,22 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           Msg* m;
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
           if (!send_err) {
+            if (trace_auth) {
+              bootstrap = dest_id == g->tasks[g_task].special[4];
+              int32_t receiver = g->ports[dest_id].recv_task;
+              if (receiver >= 0 && receiver < kMaxTasks && g->tasks[receiver].used)
+                peer_pid = g->tasks[receiver].pid;
+              if (bootstrap) {
+                dependency = auth_trace::dependency(m->body, m->body_len);
+                // XPC may store its serialized launchd dictionary out of line.
+                // Examine at most four copied descriptors, no raw output.
+                for (uint32_t j = 0; !dependency && j < m->ndesc && j < 4; ++j) {
+                  const Desc& d = m->descs[j];
+                  if (d.type == 1 || d.type == 3)
+                    dependency = auth_trace::dependency(d.data, d.size);
+                }
+              }
+            }
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
             enqueue(dest_id, m);
           }
@@ -2577,6 +2598,19 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       }
     }
     deallocs.run();
+    // Never log under the IPC lock; never print a guest-supplied string.
+    if (trace_auth) {
+      using S = auth_trace::Stage;
+      if (send_err) auth_trace::event(S::IpcError, a.id, send_err);
+      else if (bootstrap)
+        auth_trace::event(S::Bootstrap, a.id, 0, peer_pid, dependency ? dependency : "other");
+      else if (peer_pid > 0 && peer_pid != proc::self_pid()) {
+        char path[512]{};
+        if (proc::path_of(peer_pid, path, sizeof path))
+          if (const char* role = auth_trace::role_for_path(path))
+            auth_trace::event(S::Peer, a.id, 0, peer_pid, role);
+      }
+    }
     if (send_err) return send_err;
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
@@ -2600,7 +2634,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 2) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
-    return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    uint64_t result = receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    if (result && result != MACH_RCV_INTERRUPTED &&
+        (result != MACH_RCV_TIMED_OUT || timeout >= 1000))
+      auth_trace::event(auth_trace::Stage::IpcError, a.id, result);
+    return result;
   }
   return MACH_MSG_SUCCESS;
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "proc.h"
+#include "auth_trace.h"
 
 #include "battery.h"
 #include "gpu.h"
@@ -312,6 +313,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
+  auth_trace::start(path_buf, self().pid);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -376,6 +378,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
 void on_exit(int status) {
   if (!g) return;
+  auth_trace::event(auth_trace::Stage::Exit, 0, static_cast<uint32_t>(status));
   // PosterBoard restarts too quickly for a periodic host CPU sample to catch.
   // Read its real lifetime CPU counters on abnormal exit, without changing its
   // exit status, restart policy, resource limits or any guest state.
@@ -981,6 +984,7 @@ trap::Sys fork() {
     th->reply_port = 0;
   }
   trap::necp_reset(trap::NecpReset::Fork);
+  if (auth_trace::active()) auth_trace::start(self().path, self().pid);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
