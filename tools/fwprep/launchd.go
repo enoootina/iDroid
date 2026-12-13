@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-idle1\n"
+const launchdPruneVersion = "p1-2-v12-netfix-push1\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -158,7 +158,6 @@ var launchdDisabledLabels = []string{
 
 	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
 	"com.apple.cloudd",
-	"com.apple.apsd",
 	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
 	"com.apple.cdpd",
@@ -284,6 +283,10 @@ var launchdReenabledLabels = []string{
 	"com.apple.akd",
 	"com.apple.appleaccountd",
 	"com.apple.appleidsetupd",
+	// NetFix device trace a9554ef: akd, appleidsetupd and appleaccountd
+	// repeatedly look up Push and get IPC failures. Restore the original job
+	// on demand, without changing its executable, entitlements or credentials.
+	"com.apple.apsd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -678,7 +681,7 @@ func reportNetFixAccountJobs(root string) {
 		"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd",
 		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
 		"com.apple.jetpackassetd", "com.apple.accountsd", "com.apple.securityd",
-		"com.apple.trustd", "com.apple.nsurlsessiond",
+		"com.apple.trustd", "com.apple.nsurlsessiond", "com.apple.apsd",
 		"com.apple.chronod", "com.apple.dasd", "com.apple.assistantd",
 		"com.apple.siriactionsd", "com.apple.linkd",
 	} {

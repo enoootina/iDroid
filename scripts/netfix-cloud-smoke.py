@@ -267,7 +267,7 @@ def main():
     required = {"dev.idroid.dns", "com.apple.configd", "com.apple.akd",
                 "com.apple.appleaccountd", "com.apple.appleidsetupd",
                 "com.apple.amsaccountsd", "com.apple.appstored",
-                "com.apple.itunesstored", "com.apple.jetpackassetd"}
+                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd"}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -275,11 +275,24 @@ def main():
         "com.apple.akd": "com.apple.ak.auth.xpc",
         "com.apple.appleaccountd": "com.apple.aa.daemon.xpc",
         "com.apple.appleidsetupd": "com.apple.appleidsetup.xpc",
+        "com.apple.apsd": "com.apple.apsd",
     }
     by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
     for label, name in account_services.items():
         if name not in by_label[label].get("MachServices", {}):
             raise SystemExit("NETFIX missing firmware service: " + name)
+    # Check the restored real job against the original firmware. A fabricated
+    # service or an eagerly relaunched job would not validate the hypothesis.
+    original_jobs = plistlib.loads(cache.with_name("launchd.plist.orig").read_bytes())["LaunchDaemons"]
+    original_push = [j for j in original_jobs.values()
+                     if isinstance(j, dict) and j.get("Label") == "com.apple.apsd"]
+    if len(original_push) != 1:
+        raise SystemExit("NETFIX original Push job unavailable")
+    expected_push = {k: v for k, v in original_push[0].items()
+                     if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+    if by_label["com.apple.apsd"] != expected_push:
+        raise SystemExit("NETFIX Push job differs from on-demand original")
+    print("NETFIX_PUSH_CONFIG PASS", flush=True)
     disabled_file = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
     disabled = plistlib.loads(disabled_file.read_bytes())
     blocked = sorted(label for label in required if disabled.get(label) is True)
@@ -412,6 +425,10 @@ def main():
             r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
             r"target=(?:none|other|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) capped=[01]")
         auth_trace_probe_stages = set()
+        push_pids = set()
+        push_peers = set()
+        push_exits = set()
+        push_events = deque(maxlen=80)
         if trace.is_file():
             with trace.open(errors="replace") as stream:
                 for line in stream:
@@ -419,6 +436,19 @@ def main():
                     if auth_match:
                         entry = auth_match.group(0)
                         auth_trace_events.append(entry)
+                        fields = dict(item.split("=", 1) for item in entry.split()[2:])
+                        role, stage, target = fields["role"], fields["stage"], fields["target"]
+                        if role == "apsd" and stage == "start":
+                            push_pids.add(fields["pid"])
+                        if role == "apsd" and stage == "exit":
+                            push_exits.add(fields["pid"])
+                        account_roles = {"akd", "appleaccountd", "appleidsetupd", "amsaccountsd", "accountsd"}
+                        if stage == "peer" and role in account_roles and target == "apsd":
+                            push_peers.add(fields["detail"])
+                        if stage == "peer" and role == "apsd" and target in account_roles:
+                            push_peers.add(fields["pid"])
+                        if role == "apsd" or target in ("apsd", "push"):
+                            push_events.append(entry)
                         if "role=probe " in entry:
                             auth_trace_probe_stages.add(entry.split("stage=",1)[1].split(" ",1)[0])
                     match = pattern.search(line)
@@ -579,6 +609,12 @@ def main():
         if not {'start','connect'} <= auth_trace_probe_stages:
             status = 1
         results.extend(auth_trace_events)
+        # Keep Push-specific evidence independently of the general trace tail.
+        results.extend(push_events)
+        push_active = bool((push_pids & push_peers) - push_exits)
+        results.append(f"NETFIX_PUSH_RUNTIME {'PASS' if push_active else 'FAIL'} starts={len(push_pids)} peers={len(push_peers)} exits={len(push_exits)}")
+        if not push_active:
+            status = 1
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))

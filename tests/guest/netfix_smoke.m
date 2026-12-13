@@ -850,7 +850,9 @@ int main(int argc,char **argv) {
         int ak=account_service("com.apple.ak.auth.xpc");
         int aa=account_service("com.apple.aa.daemon.xpc");
         int setup=account_service("com.apple.appleidsetup.xpc");
-        int services=ak && aa && setup;
+        int push=account_service("com.apple.apsd");
+        printf("NETFIX_PUSH_LOOKUP %s\n",push?"PASS":"FAIL");
+        int services=ak && aa && setup && push;
         int web=https(@"https://www.icloud.com/",NO);
         puts("NETFIX phase=auth-deep-diagnostics");
         int icloudBody=public_get(@"https://www.icloud.com/");
