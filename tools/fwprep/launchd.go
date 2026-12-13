@@ -637,5 +637,71 @@ func jobCmd(args []string) error {
 	if err := refreshWatchCachePatches(*root); err != nil {
 		return err
 	}
-	return ensureOwnJobs(*root)
+	if err := ensureOwnJobs(*root); err != nil {
+		return err
+	}
+	if !isWatch(*root) {
+		reportNetFixAccountJobs(*root)
+	}
+	return nil
+}
+
+// reportNetFixAccountJobs reads only the installed job definitions and disabled
+// overrides. No account data, arguments, endpoints, or secrets are exported.
+// A job in this report is not evidence that launchd has successfully started it.
+func reportNetFixAccountJobs(root string) {
+	var doc map[string]any
+	cache, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+	if err != nil {
+		fmt.Println("NETFIX ACCOUNT_JOBS status=cache-unavailable")
+		return
+	}
+	if _, err := plist.Unmarshal(cache, &doc); err != nil {
+		fmt.Println("NETFIX ACCOUNT_JOBS status=cache-invalid")
+		return
+	}
+	jobs, ok := doc["LaunchDaemons"].(map[string]any)
+	if !ok {
+		fmt.Println("NETFIX ACCOUNT_JOBS status=jobs-unavailable")
+		return
+	}
+	var overrides map[string]any
+	raw, err := os.ReadFile(filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist"))
+	if err == nil {
+		if _, err = plist.Unmarshal(raw, &overrides); err != nil {
+			overrides = nil
+		}
+	}
+	for _, label := range []string{
+		"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd",
+		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
+		"com.apple.jetpackassetd", "com.apple.accountsd", "com.apple.securityd",
+		"com.apple.trustd", "com.apple.nsurlsessiond",
+	} {
+		present, services := false, 0
+		for _, rawJob := range jobs {
+			job, ok := rawJob.(map[string]any)
+			if !ok || job["Label"] != label {
+				continue
+			}
+			present = true
+			if mach, ok := job["MachServices"].(map[string]any); ok {
+				services = len(mach)
+			}
+			break
+		}
+		override := "unknown"
+		if overrides != nil {
+			if value, exists := overrides[label]; !exists {
+				override = "absent"
+			} else if disabled, ok := value.(bool); ok {
+				if disabled {
+					override = "disabled"
+				} else {
+					override = "enabled"
+				}
+			}
+		}
+		fmt.Printf("NETFIX ACCOUNT_JOB label=%s present=%t mach_services=%d override=%s\n", label, present, services, override)
+	}
 }

@@ -795,6 +795,14 @@ int main(int argc,char **argv) {
         puts("NETFIX_WEBKIT_INTERACTIVE NOT_RUN (no real account submitted)");
         printf("NETFIX_AUTH_TRANSPORT %s\n",transport?"PASS":"FAIL");
         printf("NETFIX_AUTH_SERVICE_LOOKUP %s\n",services?"PASS":"UNVERIFIED");
+        // Supplemental Store diagnostics: public HTTPS and the actual service
+        // named in upstream iDroid #804/#1192. No credentials or privileged calls.
+        int storeService=account_service("com.apple.xpc.amsaccountsd");
+        int storeDNS=libc_and_tcp("itunes.apple.com");
+        int storeHTTPS=https(@"https://itunes.apple.com/",YES);
+        printf("NETFIX_STORE_SERVICE_LOOKUP %s\n",storeService?"PASS":"UNVERIFIED");
+        printf("NETFIX_STORE_TRANSPORT %s\n",storeDNS && storeHTTPS?"PASS":"FAIL");
+        puts("NETFIX_STORE_NATIVE_CATALOG NOT_RUN");
         printf("NETFIX_ICLOUD_WEB_HTTP %s\n",web?"PASS":"FAIL");
         printf("NETFIX_SIGNIN NOT_RUN (no credentials or interactive 2FA)\n");
         int ok=activation && network && transport && services && web && icloudBody && accountBody;
