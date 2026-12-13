@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v11-netfix-store1\n"
+const launchdPruneVersion = "p1-2-v12-netfix-idle1\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -139,11 +139,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.sirittsd",
 	"com.apple.corespeechd",
 	"com.apple.generativeexperiencesd",
-	"com.apple.siriactionsd",
 	"com.apple.ospredictiond",
 	"com.apple.intelligentroutingd",
 	"com.apple.milod",
-	"com.apple.linkd",
 
 	// Cellular / Telephony / FaceTime / iMessage / Voicemail.
 	"com.apple.CommCenter",
@@ -298,6 +296,10 @@ var launchdReenabledLabels = []string{
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
 	"com.apple.photoanalysisd",
+	// Upstream iDroid #1113 (527da265): Control widgets need these App Intents
+	// services to construct CHSIntentReference. Keep both on demand.
+	"com.apple.siriactionsd",
+	"com.apple.linkd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -677,14 +679,17 @@ func reportNetFixAccountJobs(root string) {
 		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
 		"com.apple.jetpackassetd", "com.apple.accountsd", "com.apple.securityd",
 		"com.apple.trustd", "com.apple.nsurlsessiond",
+		"com.apple.chronod", "com.apple.dasd", "com.apple.assistantd",
+		"com.apple.siriactionsd", "com.apple.linkd",
 	} {
-		present, services := false, 0
+		present, services, eager := false, 0, false
 		for _, rawJob := range jobs {
 			job, ok := rawJob.(map[string]any)
 			if !ok || job["Label"] != label {
 				continue
 			}
 			present = true
+			eager, _ = job["RunAtLoad"].(bool)
 			if mach, ok := job["MachServices"].(map[string]any); ok {
 				services = len(mach)
 			}
@@ -702,6 +707,11 @@ func reportNetFixAccountJobs(root string) {
 				}
 			}
 		}
-		fmt.Printf("NETFIX ACCOUNT_JOB label=%s present=%t mach_services=%d override=%s\n", label, present, services, override)
+		switch label {
+		case "com.apple.chronod", "com.apple.dasd", "com.apple.assistantd", "com.apple.siriactionsd", "com.apple.linkd":
+			fmt.Printf("NETFIX UI_JOB label=%s present=%t mach_services=%d override=%s run_at_load=%t\n", label, present, services, override, eager)
+		default:
+			fmt.Printf("NETFIX ACCOUNT_JOB label=%s present=%t mach_services=%d override=%s\n", label, present, services, override)
+		}
 	}
 }

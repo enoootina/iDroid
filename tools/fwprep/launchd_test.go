@@ -589,7 +589,13 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 
 // A previously prepared root must restore the real store jobs and remove the
 // persistent disables. Store jobs retain MachServices but start on demand.
-func TestNetFixStoreJobsMigration(t *testing.T) {
+func TestNetFixStoreAndIntentJobsMigration(t *testing.T) {
+	for _, stamp := range []string{"p1-2-v11-netfix-auth1\n", "p1-2-v11-netfix-store1\n"} {
+		t.Run(stamp[:len(stamp)-1], func(t *testing.T) { testNetFixStoreAndIntentJobsMigration(t, stamp) })
+	}
+}
+
+func testNetFixStoreAndIntentJobsMigration(t *testing.T, stamp string) {
 	root := t.TempDir()
 	xpc := filepath.Join(root, "System/Library/xpc")
 	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
@@ -598,7 +604,8 @@ func TestNetFixStoreJobsMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	labels := []string{"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored", "com.apple.jetpackassetd"}
+	labels := []string{"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored", "com.apple.jetpackassetd",
+		"com.apple.siriactionsd", "com.apple.linkd"}
 	jobs, expected := map[string]any{}, map[string]any{}
 	disabled := map[string]any{"com.apple.bookassetd": true, "com.example.userDisabled": true}
 	for _, label := range labels {
@@ -620,7 +627,7 @@ func TestNetFixStoreJobsMigration(t *testing.T) {
 	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("p1-2-v11-netfix-auth1\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte(stamp), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := writePlist(filepath.Join(db, "disabled.plist"), disabled); err != nil {
@@ -641,7 +648,7 @@ func TestNetFixStoreJobsMigration(t *testing.T) {
 		got := doc["LaunchDaemons"].(map[string]any)
 		for key, want := range expected {
 			if !reflect.DeepEqual(got[key], want) {
-				t.Errorf("store job not restored on demand: %s: %#v", key, got[key])
+				t.Errorf("store or intent job not restored on demand: %s: %#v", key, got[key])
 			}
 		}
 		raw, err = os.ReadFile(filepath.Join(db, "disabled.plist"))
