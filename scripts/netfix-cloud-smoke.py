@@ -35,10 +35,11 @@ def host_network():
         print(line, flush=True)
     return results
 
-def cache_code_locations(root, offsets, assert_args=()):
+def cache_code_locations(root, offsets, assert_args=(), media_addresses=()):
     """Resolve firmware code locations, using only the disposable local cache."""
     import bisect
     import struct
+    import tempfile
     directories = (
         "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
         "System/Cryptexes/OS/System/Library/dyld",
@@ -101,6 +102,23 @@ def cache_code_locations(root, offsets, assert_args=()):
                         return read_at(f,off+addr-lo,n)
             return None
         result=[]
+        if media_addresses:
+            # These are fixed code addresses from the three sampled guest PCs/LRs,
+            # not memory contents from a user's device. This is best effort until
+            # the phone's cache UUID is independently confirmed.
+            build = "unknown"
+            version_path = root / "System/Library/CoreServices/SystemVersion.plist"
+            try:
+                if version_path.resolve().is_relative_to(root):
+                    with version_path.open("rb") as f:
+                        ver = plistlib.load(f)
+                    candidate = str(ver.get("ProductBuildVersion", ""))
+                    if re.fullmatch(r"[A-Za-z0-9]{1,32}", candidate):
+                        build = candidate
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                pass
+            result.append(f"NETFIX MEDIA_CACHE build={build} uuid={h[0x58:0x68].hex()} base={base:#x} attribution=ci-firmware-only")
+            offsets = {a-base for a in media_addresses if a >= base}
         for off in sorted(offsets)[:48]:
             addr=base+off
             idx=bisect.bisect_right(starts,addr)-1
@@ -128,6 +146,7 @@ def cache_code_locations(root, offsets, assert_args=()):
                     seg,vmaddr,vmsize,_,_,_,prot=struct.unpack_from("<16sQQQQII",cmds,pos+8)
                     if prot & 4 and vmaddr<=addr<vmaddr+vmsize:
                         segment=seg.split(b"\0",1)[0].decode("ascii","replace")
+                        segment_lo, segment_hi = vmaddr, vmaddr+vmsize
                         break
                 pos+=size
             if not segment or not re.fullmatch(r"[A-Za-z0-9_]{1,16}",segment):
@@ -141,6 +160,38 @@ def cache_code_locations(root, offsets, assert_args=()):
             elif word & 0xffe0001f == 0xd4200000:
                 kind=f"brk-{(word>>5)&0xffff:#x}"
             result.append(f"NETFIX CACHEMAP offset={off:#x} image={name} segment={segment} image_offset={addr-start:#x} instruction={kind}")
+            if media_addresses:
+                # Decode a small, validated executable window locally. Do not
+                # upload a cache, binary, raw instruction bytes or guest memory.
+                lo=max(segment_lo,addr-64)
+                hi=min(segment_hi,addr+68)
+                code=vmread(lo,hi-lo)
+                if not code:
+                    result.append(f"NETFIX MEDIA_DISASM offset={off:#x} status=unmapped")
+                    continue
+                try:
+                    with tempfile.TemporaryDirectory(prefix="netfix-media-") as tmp:
+                        binary=pathlib.Path(tmp)/"code.bin"
+                        binary.write_bytes(code)
+                        d=subprocess.run(["objdump","-D","-b","binary","-m","aarch64",
+                                          "--no-show-raw-insn",f"--adjust-vma={lo:#x}",str(binary)],
+                                         capture_output=True,text=True,timeout=10)
+                    if d.returncode:
+                        result.append(f"NETFIX MEDIA_DISASM offset={off:#x} status=decoder-error")
+                        continue
+                    count=0
+                    for line in d.stdout.splitlines():
+                        m=re.fullmatch(r"\s*([0-9a-fA-F]+):\s+([A-Za-z.][A-Za-z0-9_.]*)\s*([A-Za-z0-9_., #+\-\[\]!:<>$()]*)(?:\s*)",line)
+                        if not m:
+                            continue
+                        location=int(m[1],16)
+                        if not lo<=location<hi or count>=36:
+                            continue
+                        count+=1
+                        result.append(f"NETFIX MEDIA_INSN sample={off:#x} code_offset={location-base:#x} op={m[2]} operands={m[3].strip()[:160]}")
+                    result.append(f"NETFIX MEDIA_DISASM offset={off:#x} count={count}")
+                except (OSError,subprocess.TimeoutExpired):
+                    result.append(f"NETFIX MEDIA_DISASM offset={off:#x} status=decoder-unavailable")
         # WTF's fatal assertion helper may put source line and file in x0/x1.
         # Decode only a validated source filename in a read-only firmware mapping.
         # No register values, arbitrary strings, or private paths are published.
@@ -508,6 +559,10 @@ def main():
         if crash_offsets:
             results.append(f"NETFIX WTF_ASSERT candidates={len(assert_args)}")
             results.extend(cache_code_locations(root, crash_offsets, assert_args))
+        # Resolve sampled media code in the CI firmware independently of the
+        # WebKit verdict. No firmware or device log archive is uploaded.
+        results.extend(cache_code_locations(root, set(), media_addresses=(
+            0x180549144, 0x1805494b4, 0x1805494e4, 0x19729f748, 0x19729f7ac)))
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))
