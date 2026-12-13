@@ -206,7 +206,10 @@ jobs:
           scripts/build-installer.sh
           cp build/guest-dns/idroid-dns build/guest/netfix-dns-bridge
           cp build/guest-installer/idroid-installd build/guest/netfix-installer
-          codesign -f -s - build/guest/netfix_smoke
+          # Only the disposable CI probe gets its own synthetic app identity.
+          # Never give it an Apple/private keychain access group.
+          codesign -f -s - --identifier dev.netfix.ci.smoke --entitlements tests/guest/netfix_smoke.entitlements --generate-entitlement-der build/guest/netfix_smoke
+          codesign --verify --strict build/guest/netfix_smoke
           rm -rf build/guest/*.dSYM
       # The same ABI tests on this Mac's own XNU: the kept records have to be what it answers.
       - name: ABI tests on XNU

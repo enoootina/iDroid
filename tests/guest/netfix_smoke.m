@@ -249,14 +249,16 @@ static int public_get(NSString *url) {
     return ok;
 }
 
-// A unique synthetic item in this disposable CI guest. Never read or modify
-// Apple Account items, change entitlements, or bypass keychain access controls.
+// A unique synthetic item in this disposable CI guest, in its own access
+// group from netfix_smoke.entitlements. Never read or modify Apple Account
+// items, grant privileged entitlements, or bypass keychain access controls.
 static void keychain_probe(void) {
     dispatch_semaphore_t done=dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
         NSDictionary *query=@{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService:@"dev.netfix.ci.synthetic",
-            (__bridge id)kSecAttrAccount:NSUUID.UUID.UUIDString};
+            (__bridge id)kSecAttrAccount:NSUUID.UUID.UUIDString,
+            (__bridge id)kSecAttrAccessGroup:@"NETFIXCI01.dev.netfix.ci.smoke"};
         NSData *value=[@"netfix-ci-test" dataUsingEncoding:NSUTF8StringEncoding];
         NSMutableDictionary *add=[query mutableCopy];
         add[(__bridge id)kSecValueData]=value;
@@ -274,7 +276,7 @@ static void keychain_probe(void) {
             printf("NETFIX keychain stage=delete status=%d\n",(int)c);
             printf("NETFIX_KEYCHAIN %s\n",equal && c==errSecSuccess?"PASS":"FAIL");
         } else if(a==errSecMissingEntitlement) {
-            puts("NETFIX_KEYCHAIN UNVERIFIED (probe entitlement missing)");
+            puts("NETFIX_KEYCHAIN FAIL (own-group entitlement rejected)");
         } else puts("NETFIX_KEYCHAIN FAIL");
         dispatch_semaphore_signal(done);
     });
