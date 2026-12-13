@@ -34,7 +34,7 @@ def host_network():
         print(line, flush=True)
     return results
 
-def cache_code_locations(root, offsets):
+def cache_code_locations(root, offsets, assert_args=()):
     """Resolve firmware code locations, using only the disposable local cache."""
     import bisect
     import struct
@@ -72,7 +72,7 @@ def cache_code_locations(root, offsets):
                     continue
                 raw = read_at(f,moff,count*32)
                 for addr,size,off,maxprot,initprot in struct.iter_unpack("<QQQII",raw):
-                    if size and initprot & 4:
+                    if size and initprot & 1 and not initprot & 2:
                         mappings.append((addr,addr+size,p,off))
         with main.open("rb") as f:
             h=read_at(f,0,0x200)
@@ -140,6 +140,23 @@ def cache_code_locations(root, offsets):
             elif word & 0xffe0001f == 0xd4200000:
                 kind=f"brk-{(word>>5)&0xffff:#x}"
             result.append(f"NETFIX CACHEMAP offset={off:#x} image={name} segment={segment} image_offset={addr-start:#x} instruction={kind}")
+        # WTF's fatal assertion helper may put source line and file in x0/x1.
+        # Decode only a validated source filename in a read-only firmware mapping.
+        # No register values, arbitrary strings, or private paths are published.
+        for pid, pc_off, line_no, source_ptr in assert_args[:12]:
+            word = vmread(base+pc_off,4)
+            if not word or struct.unpack("<I",word)[0] != (0xd4200000 | (0xbb08<<5)):
+                continue
+            if not 0 < line_no <= 100000:
+                continue
+            source_ptr &= 0x0000007fffffffff
+            raw=vmread(source_ptr,256)
+            if not raw or b"\0" not in raw:
+                continue
+            source=raw.split(b"\0",1)[0].decode("ascii","replace")
+            match=re.search(r"(?:^|/)(?:JavaScriptCore|WTF|WebKit|bmalloc)/(?:[A-Za-z0-9_.+-]+/)*([A-Za-z0-9_+-]+\.(?:cpp|h|c|mm))$",source)
+            if match:
+                result.append(f"NETFIX WTF_ASSERT_SOURCE pid={pid} file={match[1]} line={line_no} attribution=best-effort")
         return result or ["NETFIX CACHEMAP unavailable=no-resolved-offsets"]
     except (OSError,ValueError,struct.error):
         return ["NETFIX CACHEMAP unavailable=invalid-layout"]
@@ -235,6 +252,18 @@ def main():
         "StandardOutPath": "/private/var/tmp/netfix-activation.log",
         "StandardErrorPath": "/private/var/tmp/netfix-activation.log",
     }
+    jsc_output=output.with_name("netfix-jsc-control.log")
+    if not jsc_output.resolve().is_relative_to(root):
+        raise SystemExit("NETFIX: JSC output path leaves CI root")
+    jsc_output.unlink(missing_ok=True)
+    jsc_key="/System/Library/LaunchDaemons/dev.netfix.jsc-control.plist"
+    if jsc_key in jobs:
+        raise SystemExit("NETFIX JSC control already present")
+    jobs[jsc_key]={"Label":"dev.netfix.jsc-control","UserName":"mobile",
+                   "RunAtLoad":True,"POSIXSpawnType":"Interactive",
+                   "ProgramArguments":["/usr/local/bin/netfix_smoke","jsc-control"],
+                   "StandardOutPath":"/private/var/tmp/netfix-jsc-control.log",
+                   "StandardErrorPath":"/private/var/tmp/netfix-jsc-control.log"}
     output.unlink(missing_ok=True)
     proc = None
     status = 1
@@ -393,6 +422,9 @@ def main():
         active_role = None
         active_pid = None
         details = []
+        assert_args = []
+        pending_assert = None
+        arg_rx = re.compile(r"^\s+x0\s+([0-9a-fA-F]+)\s+x1\s+([0-9a-fA-F]+)\s+x2\s+[0-9a-fA-F]+\b")
         def code_offset(raw):
             addr = int(raw, 16) & 0x0000007fffffffff
             if cache_size and cache_base <= addr < cache_base + cache_size:
@@ -405,10 +437,18 @@ def main():
                     if m:
                         base, size = (m[1], m[2]) if m[1] else (m[3], m[4])
                         cache_base, cache_size = int(base,16), int(size,16)
+                    if pending_assert:
+                        a=arg_rx.match(line)
+                        if a:
+                            assert_args.append((*pending_assert,int(a[1],16),int(a[2],16)))
+                        pending_assert=None
                     m = crash_rx.match(line)
                     if m:
                         active_role = roles.get(pathlib.PurePosixPath(m[1]).name)
                         active_pid = m[2]
+                        pc_off=code_offset(m[5])
+                        if active_role in ("webcontent","probe") and m[3]=="5" and pc_off.startswith("0x"):
+                            pending_assert=(active_pid,int(pc_off,16))
                         if active_role:
                             details.append(f"NETFIX CRASHLOC role={active_role} pid={active_pid} sig={m[3]} code={m[4]} pc_offset={code_offset(m[5])} lr_offset={code_offset(m[6])}")
                     m = abort_rx.match(line)
@@ -429,7 +469,7 @@ def main():
         results.extend(details[:160])
         crash_offsets = {int(m, 16) for line in details for m in re.findall(r"(?:pc_offset|lr_offset|offset)=(0x[0-9a-fA-F]+)", line)}
         if crash_offsets:
-            results.extend(cache_code_locations(root, crash_offsets))
+            results.extend(cache_code_locations(root, crash_offsets, assert_args))
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))
@@ -442,6 +482,14 @@ def main():
             results.extend(activation_lines[-30:])
         else:
             results.append("NETFIX activation server log unavailable")
+        if jsc_output.is_file():
+            jsc_lines=[line for line in jsc_output.read_text(errors="replace").splitlines()
+                       if re.fullmatch(r"NETFIX JSC_CONTROL stage=(load|context|eval)|NETFIX_JSC_CONTROL (?:PASS|FAIL(?: \((?:load|symbols|context|script)\))?)",line)]
+            results.extend(jsc_lines)
+            if not any(line.startswith("NETFIX_JSC_CONTROL ") for line in jsc_lines):
+                results.append("NETFIX_JSC_CONTROL INCOMPLETE (crash or timeout)")
+        else:
+            results.append("NETFIX_JSC_CONTROL INCOMPLETE (no output)")
         results.append("NETFIX_WEBKIT_GATE " + ("PASS" if "NETFIX_WEBKIT_PROBE PASS" in results else "FAIL"))
         report.write_text("\n".join(host_results + results) + "\n")
         print(report.read_text(), end="")
