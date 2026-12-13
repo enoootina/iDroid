@@ -2,8 +2,8 @@
 // Supplemental synthetic ABI probe; never a release gate.
 // No account data, external network requests, private Apple APIs, or credentials.
 #import <Foundation/Foundation.h>
-#include <mach/mach.h>
-#include <mach/vm_map.h>
+#include <JavaScriptCore/JavaScript.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <sys/mman.h>
 #include <stdint.h>
@@ -13,34 +13,54 @@ static void report(const char *name,int status,long long value) {
     printf("NETFIX_AUTO name=%s status=%d value=%lld\n",name,status,value);
 }
 
-// Compare virtual address capacity without touching any reserved pages.
-// Values are GiB. Allocation failures are observations, cleanup failures stop the run.
-static int measure(unsigned gib) {
-    const vm_size_t size=(vm_size_t)gib<<30;
-    report("begin_gib",0,gib);
+// Sample contiguous headroom before load, after load, after context creation
+// and with a live typed array. Leave no reservation across JSC calls.
+static int sample(int phase) {
+    const size_t size=(size_t)31<<30;
     void *p=mmap(NULL,size,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
-    report("bsd_reserve",p==MAP_FAILED?errno:0,gib);
-    if(p!=MAP_FAILED) {
-        int rc=munmap(p,size);
-        report("bsd_release",rc?errno:0,gib);
-        if(rc) return 1;
-    }
-
-    vm_address_t addr=0;
-    mach_port_t task=mach_task_self();
-    kern_return_t kr=vm_map(task,&addr,size,0,VM_FLAGS_ANYWHERE,
-                            MACH_PORT_NULL,0,FALSE,VM_PROT_NONE,
-                            VM_PROT_NONE,VM_INHERIT_NONE);
-    report("mach_reserve",kr,gib);
-    if(kr==KERN_SUCCESS) {
-        kr=vm_deallocate(task,addr,size);
-        report("mach_release",kr,gib);
-        if(kr!=KERN_SUCCESS) return 1;
-    }
-    return 0;
+    report("room31",p==MAP_FAILED?errno:0,phase);
+    if(p==MAP_FAILED) return 0;
+    int rc=munmap(p,size);
+    report("released31",rc?errno:0,phase);
+    return rc;
 }
 
 int main(void) {
     setvbuf(stdout,NULL,_IONBF,0);
-    return measure(1) || measure(16) || measure(32);
+    if(sample(0)) return 1;
+    void *lib=dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
+                     RTLD_LAZY|RTLD_LOCAL);
+    report("load",!lib,1);
+    if(!lib) return 1;
+#define LOAD(fn) __typeof__(&fn) fn##Ptr=(__typeof__(&fn))dlsym(lib,#fn)
+    LOAD(JSGlobalContextCreate);
+    LOAD(JSGlobalContextRelease);
+    LOAD(JSObjectMakeTypedArray);
+    LOAD(JSObjectGetTypedArrayBytesPtr);
+#undef LOAD
+    if(!JSGlobalContextCreatePtr || !JSGlobalContextReleasePtr ||
+       !JSObjectMakeTypedArrayPtr || !JSObjectGetTypedArrayBytesPtr) {
+        report("symbols",1,1);
+        return 1;
+    }
+    if(sample(1)) return 1;
+    JSGlobalContextRef ctx=JSGlobalContextCreatePtr(NULL);
+    report("context",!ctx,2);
+    if(!ctx) return 1;
+    int failed=1;
+    if(!sample(2)) {
+        JSValueRef exception=NULL;
+        JSObjectRef array=JSObjectMakeTypedArrayPtr(ctx,kJSTypedArrayTypeUint8,
+                                                    1024*1024,&exception);
+        report("array",exception || !array,3);
+        if(array && !exception) {
+            void *bytes=JSObjectGetTypedArrayBytesPtr(ctx,array,&exception);
+            // Report only membership in the extra guest range from d45058c.
+            int high=bytes && ((uintptr_t)bytes>>30)>=64 && ((uintptr_t)bytes>>30)<96;
+            report("array_high",exception || !bytes,high);
+            failed=sample(3) || exception || !bytes;
+        }
+    }
+    JSGlobalContextReleasePtr(ctx);
+    return failed;
 }
