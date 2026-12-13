@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   signing-ready:
-    if: ${{ (github.event_name == 'pull_request' && github.head_ref == 'netfix-stable-candidate' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref_name == 'netfix-stable-candidate') }}
+    if: ${{ (github.event_name == 'pull_request' && (github.head_ref == 'netfix-stable-candidate' || github.head_ref == 'netfix-stability-bundle') && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && (github.ref_name == 'netfix-stable-candidate' || github.ref_name == 'netfix-stability-bundle')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -2,6 +2,7 @@
 
 #include "proc.h"
 #include "auth_trace.h"
+#include "memory_pressure_policy.h"
 
 #include "battery.h"
 #include "gpu.h"
@@ -415,8 +416,8 @@ void on_exit(int status) {
 // and until now the first thing to die under Android pressure was the panel app whole
 // (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
 // MemAvailable and under pressure kills restartable guest processes: on-demand extensions
-// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
-// and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
+// (recognizable widget extensions) below 12%, and other extensions/non-core
+// system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
@@ -447,6 +448,7 @@ bool protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
+      "akd",                  "appleaccountd",       "appleidsetupd",
       "idroid-dns",           "cameracaptured",
   };
   for (std::string_view k : kCore)
@@ -497,8 +499,8 @@ void shed_under_pressure() {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const std::string_view gp(p.path);
       int tier;
-      if (gp.find(".appex/") != std::string_view::npos)
-        tier = 0;  // on-demand extension: shed first, restarted when asked again
+      if (memory_pressure::extension_victim(gp, severe))
+        tier = 0;  // recognizable widget, or an emergency extension
       else if (severe && !protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
                (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
@@ -522,7 +524,7 @@ void shed_under_pressure() {
     uint64_t hash;
     int64_t at_ns;
   } shed[kCooldownCap];
-  const int budget = severe ? 16 : 8;
+  const int budget = memory_pressure::budget(severe);
   int killed = 0;
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {

@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.view.Surface;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The panel's pictures with no copy (app/jni/display.c, kernel/display_link.h): the buffers the
@@ -14,6 +15,9 @@ final class DisplayLink {
     // The native display presents one panel. A previous Activity can destroy its surface
     // after the replacement has attached (for example after installing an update).
     private static volatile PanelView owner;
+    private static final AtomicLong PANEL_FRAMES = new AtomicLong();
+    static void notePanelFrame() { PANEL_FRAMES.incrementAndGet(); }
+    static long panelFrames() { return PANEL_FRAMES.get(); }
 
     /** Whether this device has it. */
     static final boolean LOADED = load();

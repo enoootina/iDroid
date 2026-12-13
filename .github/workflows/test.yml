@@ -84,6 +84,13 @@ jobs:
           mkdir -p build/host
           c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/host/auth_trace_test.cpp -o build/host/auth-trace-test
           build/host/auth-trace-test
+      - name: Display isolation and memory-pressure policy
+        run: |
+          mkdir -p build/host
+          cc -std=c11 -O2 -Wall -Wextra -Werror tests/host/display_address_test.c -o build/host/display-address-test
+          build/host/display-address-test
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/host/stability_policy_test.cpp -o build/host/stability-policy-test
+          build/host/stability-policy-test
       - name: Java unit tests
         run: |
           mkdir -p build/host/java-classes

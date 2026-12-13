@@ -28,6 +28,10 @@ final class IdleCpuSample {
         return before != null && after != null && before.start == after.start
                 && after.ticks >= before.ticks ? after.ticks - before.ticks : -1;
     }
+    static double frameRate(long before, long after, long elapsedMs) {
+        return elapsedMs > 0 && before >= 0 && after >= before
+                ? 1000.0 * (after - before) / elapsedMs : -1;
+    }
     // Linux comm is at most 15 bytes; sanitize before including a top process
     // label in a local support log. Never read cmdline or environment.
     static String safeComm(String name) {
@@ -42,6 +46,7 @@ final class IdleCpuSample {
             case "runningboardd": case "Spotlight": case "akd": case "appstored":
             case "amsaccountsd": case "itunesstored": case "securityd": case "trustd":
             case "mediaplaybackd": case "videocodecd":
+            case "launchd": case "lockdownd": case "logd": case "logd_helper": case "bluetoothd":
                 return name;
             case "CalculatorWidge": case "WorldClockWidge": case "LauncherControl":
             case "BarcodeScannerW": return "control-widgets";

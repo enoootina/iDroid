@@ -498,11 +498,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // rectangle was made for makes it again (the first picture comes after the surface's
             // first layout; the app coming back to the front makes one too).
             if (byFrame) layoutByFrameSize();
-            synchronized (lock) {
-                if (!surfaceReady) return;
-                Canvas c = getHolder().lockHardwareCanvas();
-                if (c == null) return;
-                try {
+            // SurfaceFlinger can block while obtaining or posting a Canvas.
+            // Neither operation may hold the panel state monitor: layout, touch
+            // and lifecycle readers need it even when the producer is stalled.
+            Canvas c;
+            try {
+                c = getHolder().lockHardwareCanvas();
+            } catch (IllegalStateException | IllegalArgumentException e) {
+                return; // the surface was replaced or destroyed
+            }
+            if (c == null) return;
+            try {
+                synchronized (lock) {
+                    if (!surfaceReady) return;
                     c.drawColor(Color.BLACK);
                     c.save();
                     boolean turned = canPose();  // under the GPU's layer the panel lies flat
@@ -523,10 +531,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
                     }
                     c.restore();
-                } finally {
-                    getHolder().unlockCanvasAndPost(c);
+                    alpha = shown(SystemClock.uptimeMillis());
                 }
-                alpha = shown(SystemClock.uptimeMillis());
+            } finally {
+                getHolder().unlockCanvasAndPost(c);
             }
             // A failure shows nothing of the GPU's own layer, whatever the link says it has
             // ready: the reason is the screen.
@@ -774,17 +782,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
-        boolean resized = false;
-        synchronized (lock) {
-            if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
-                frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                resized = true;
+        // Serialize bitmap updates with drawing/posting, without making
+        // readers of the panel state wait for Canvas acquisition or posting.
+        synchronized (drawLock) {
+            boolean resized = false;
+            synchronized (lock) {
+                if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
+                    frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    resized = true;
+                }
+                frame.copyPixelsFromBuffer(pixels);
+                ++linkFrames;
+                DisplayLink.notePanelFrame();
             }
-            frame.copyPixelsFromBuffer(pixels);
-            ++linkFrames;
+            if (resized) layoutScreen(getWidth(), getHeight());
+            draw();
         }
-        if (resized) layoutScreen(getWidth(), getHeight());
-        draw();
     }
 
     @Override

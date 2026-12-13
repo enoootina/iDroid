@@ -59,6 +59,7 @@ def change(path, old, new):
 # The JNI source now lives under build/apk/netfix-app, not app/jni.
 # Resolve its shared protocol header from the original kernel include directory.
 change("jni/display.c", '#include "../../kernel/display_link.h"', '#include "display_link.h"')
+change("jni/display.c", '#include "../../kernel/display_address.h"', '#include "display_address.h"')
 change("AndroidManifest.xml", 'android:label="iDroid"', 'android:label="NetFix Next"')
 java = "src/dev/idroid/panel/"
 # The panel may otherwise mistake the original app's loopback listener for its
