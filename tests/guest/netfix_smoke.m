@@ -285,22 +285,52 @@ static void keychain_probe(void) {
 // Credential-free browser diagnostics. No account data, no authentication
 // submission, and no changes to TLS trust or browser security policy.
 @interface NetFixWebProbe : NSObject <WKNavigationDelegate>
+@property(nonatomic, copy) NSString *caseLabel;
+@property(nonatomic) NSTimeInterval began;
+@property(nonatomic) BOOL started;
+@property(nonatomic) BOOL committed;
 @property(nonatomic) BOOL finished;
 @property(nonatomic) BOOL failed;
 @property(nonatomic) NSInteger errorCode;
+- (void)note:(const char *)event;
 @end
 @implementation NetFixWebProbe
+- (void)note:(const char *)event {
+    // Fixed event names and monotonic elapsed time only, no URLs or page contents.
+    printf("NETFIX webkit-event case=%s event=%s elapsed_ms=%lld\n",
+           self.caseLabel.UTF8String,event,
+           (long long)((NSProcessInfo.processInfo.systemUptime-self.began)*1000));
+}
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if(!self.started) [self note:"start"];
+    self.started=YES;
+}
+- (void)webView:(WKWebView *)webView didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    [self note:"redirect"];
+}
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if(!self.committed) [self note:"commit"];
+    self.committed=YES;
+}
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    (void)webView; (void)navigation; self.finished=YES;
+    (void)webView; (void)navigation;
+    if(!self.finished) [self note:"finish"];
+    self.finished=YES;
 }
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)webView; (void)navigation; self.errorCode=error.code; self.failed=YES;
+    [self note:"fail"];
 }
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)webView; (void)navigation; self.errorCode=error.code; self.failed=YES;
+    [self note:"fail-provisional"];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     (void)webView; self.failed=YES; self.errorCode=-1;
+    [self note:"content-terminated"];
 }
 @end
 
@@ -308,24 +338,61 @@ static void webkit_spin(void) {
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
 }
 
-static int webkit_page(BOOL local) {
-    const char *label=local?"synthetic-form":"icloud-public";
+static int webkit_page(BOOL local, const char *label) {
     printf("NETFIX webkit case=%s stage=create\n",label);
     WKWebViewConfiguration *config=[WKWebViewConfiguration new];
     config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
     WKWebView *view=[[WKWebView alloc] initWithFrame:CGRectMake(0,0,390,844) configuration:config];
     NetFixWebProbe *probe=[NetFixWebProbe new];
+    probe.caseLabel=[NSString stringWithUTF8String:label];
+    probe.began=NSProcessInfo.processInfo.systemUptime;
     view.navigationDelegate=probe;
+    WKNavigation *requested=nil;
     if(local) {
-        [view loadHTMLString:@"<!doctype html><html><body><form><input id='synthetic'><button type='button' id='check'>Check</button></form><script>document.getElementById('check').onclick=()=>document.body.dataset.result=document.getElementById('synthetic').value;</script></body></html>" baseURL:nil];
+        requested=[view loadHTMLString:@"<!doctype html><html><body><form><input id='synthetic'><button type='button' id='check'>Check</button></form><script>document.getElementById('check').onclick=()=>document.body.dataset.result=document.getElementById('synthetic').value;</script></body></html>" baseURL:nil];
     } else {
-        [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.icloud.com/"]]];
+        requested=[view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.icloud.com/"]]];
     }
+    printf("NETFIX webkit-request case=%s accepted=%d\n",label,requested!=nil);
     NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+30;
-    while(!probe.finished && !probe.failed && NSProcessInfo.processInfo.systemUptime<deadline) webkit_spin();
+    NSTimeInterval nextSample=NSProcessInfo.processInfo.systemUptime+5;
+    while(!probe.finished && !probe.failed && NSProcessInfo.processInfo.systemUptime<deadline) {
+        webkit_spin();
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(now>=nextSample && !probe.finished && !probe.failed) {
+            printf("NETFIX webkit-state case=%s elapsed_ms=%lld start=%d commit=%d loading=%d progress_pct=%d\n",
+                   label,(long long)((now-probe.began)*1000),probe.started,probe.committed,
+                   view.isLoading,(int)(view.estimatedProgress*100));
+            nextSample=now+10;
+        }
+    }
+    // Freeze the original verdict before any supplemental diagnostic.
+    BOOL navigationPassed=probe.finished && !probe.failed;
     printf("NETFIX webkit case=%s stage=navigation finished=%d failed=%d error=%ld\n",
            label,probe.finished,probe.failed,(long)probe.errorCode);
-    if(!probe.finished || probe.failed) { [view stopLoading]; view.navigationDelegate=nil; return 0; }
+    printf("NETFIX webkit-final case=%s start=%d commit=%d loading=%d progress_pct=%d\n",
+           label,probe.started,probe.committed,view.isLoading,(int)(view.estimatedProgress*100));
+    if(!navigationPassed) {
+        if(!probe.failed) {
+            // A separate, read-only, five-second diagnostic after the original timeout.
+            // Bits 0-1: DOM readiness (1 loading, 2 interactive, 3 complete);
+            // bit 2: body exists; bits 3-4: synthetic input and button exist.
+            // Neither late navigation success nor this result can pass the original test.
+            __block BOOL domDone=NO;
+            __block NSInteger domBits=-1, domError=0;
+            [view evaluateJavaScript:@"(function(){let r=document.readyState;return (r==='complete'?3:r==='interactive'?2:r==='loading'?1:0)+(document.body?4:0)+(document.getElementById('synthetic')?8:0)+(document.getElementById('check')?16:0);})()"
+                completionHandler:^(id value,NSError *error) {
+                    domError=error?error.code:0;
+                    if(!error && [value isKindOfClass:NSNumber.class]) domBits=[value integerValue];
+                    domDone=YES;
+                }];
+            NSTimeInterval diagDeadline=NSProcessInfo.processInfo.systemUptime+5;
+            while(!domDone && !probe.failed && NSProcessInfo.processInfo.systemUptime<diagDeadline) webkit_spin();
+            printf("NETFIX webkit-timeout-dom case=%s completed=%d bits=%ld error=%ld late_finish=%d\n",
+                   label,domDone,(long)domBits,(long)domError,probe.finished);
+        }
+        [view stopLoading]; view.navigationDelegate=nil; return 0;
+    }
     NSString *js=local ?
         @"(function(){let i=document.getElementById('synthetic');i.value='netfix-ci';document.getElementById('check').click();return document.body.dataset.result==='netfix-ci';})()" :
         @"(function(){return document.readyState==='complete' && !!document.body && document.scripts.length>0;})()";
@@ -789,8 +856,16 @@ int main(int argc,char **argv) {
         printf("NETFIX_PUBLIC_GET %s\n",icloudBody && accountBody?"PASS":"FAIL");
         keychain_probe();
         puts("NETFIX phase=webkit-credential-free");
-        int localForm=webkit_page(YES);
-        int publicPage=webkit_page(NO);
+        int localForm=webkit_page(YES,"synthetic-form");
+        int publicPage=webkit_page(NO,"icloud-public");
+        // Supplemental warm local navigation isolates cold-start failures from
+        // loadHTMLString-specific ones. It does not replace the first attempt.
+        if(!localForm && publicPage) {
+            int warmLocal=webkit_page(YES,"synthetic-warm");
+            printf("NETFIX_WEBKIT_WARM_LOCAL %s\n",warmLocal?"PASS":"FAIL");
+        } else {
+            puts("NETFIX_WEBKIT_WARM_LOCAL NOT_RUN");
+        }
         printf("NETFIX_WEBKIT_PROBE %s\n",localForm && publicPage?"PASS":"FAIL");
         puts("NETFIX_WEBKIT_INTERACTIVE NOT_RUN (no real account submitted)");
         printf("NETFIX_AUTH_TRANSPORT %s\n",transport?"PASS":"FAIL");
