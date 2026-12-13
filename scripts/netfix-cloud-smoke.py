@@ -446,6 +446,7 @@ def main():
         auth_lookup_roles = set()
         probe_lookup_requests = set()
         probe_lookup_replies = set()
+        runtime_catalog_count = 0
         auth_trace_pattern = re.compile(
             r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) "
             r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
@@ -463,8 +464,11 @@ def main():
             with trace.open(errors="replace") as stream:
                 for line in stream:
                     safe_line = line.strip()
+                    catalog_match = re.fullmatch(r"NETFIX AUTH_CATALOG_RUNTIME count=(\d+)", safe_line)
+                    if catalog_match:
+                        runtime_catalog_count = int(catalog_match[1])
                     # Fixed metadata only; names must be from the firmware catalog.
-                    if re.fullmatch(r"NETFIX AUTH_LOOKUP role=[a-z-]+ pid=\d+ stage=(?:request|reply) id=\d+(?: request=\d+)? service=(?:com\.apple\.[A-Za-z0-9._-]{1,150}|unresolved) state=(?:configured|pruned|unknown)(?: error_known=[01] error=-?\d+ descriptors=\d+)?",safe_line):
+                    if re.fullmatch(r"NETFIX AUTH_LOOKUP role=[a-z-]+ pid=\d+ stage=(?:request|reply) id=\d+(?: request=\d+)? service=(?:com\.apple\.[A-Za-z0-9._-]{1,150}|unresolved) state=(?:configured|pruned|unknown) method=(?:typed-field|catalog-token|unresolved)(?: error_known=[01] error=-?\d+ descriptors=\d+)?",safe_line):
                         fields = dict(v.split("=", 1) for v in safe_line.split()[2:])
                         service = fields["service"]
                         if service == "unresolved" or catalog.get(service) == fields["state"]:
@@ -669,8 +673,9 @@ def main():
         results.extend(auth_trace_events)
         results.extend(auth_lookup_events)
         live_lookups = probe_lookup_requests & probe_lookup_replies & set(account_services.values())
-        results.append(f"NETFIX_AUTH_LOOKUP_GATE {'PASS' if live_lookups else 'FAIL'} roles={len(auth_lookup_roles)} records={len(auth_lookup_events)} probe_matches={len(live_lookups)}")
-        if not live_lookups:
+        lookup_ok = bool(live_lookups) and runtime_catalog_count == len(catalog)
+        results.append(f"NETFIX_AUTH_LOOKUP_GATE {'PASS' if lookup_ok else 'FAIL'} roles={len(auth_lookup_roles)} records={len(auth_lookup_events)} probe_matches={len(live_lookups)} catalog={runtime_catalog_count}/{len(catalog)}")
+        if not lookup_ok:
             status = 1
         # Keep Push-specific evidence independently of the general trace tail.
         results.extend(push_events)

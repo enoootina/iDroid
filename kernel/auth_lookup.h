@@ -20,12 +20,14 @@ struct Service {
 inline std::vector<Service> catalog;
 inline std::atomic<unsigned> lookup_count{0}, fail_count{0};
 
+inline bool name_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
 inline bool valid_name(std::string_view s) {
-  if (!s.starts_with("com.apple.") || s.size() > 160) return false;
+  if (!s.starts_with("com.apple.") || s.size() <= 10 || s.size() > 160) return false;
   for (char c : s)
-    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-          (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
-      return false;
+    if (!name_char(c)) return false;
   return true;
 }
 
@@ -34,7 +36,10 @@ inline void init(const char* root) {
   catalog.clear();
   std::string filename = std::string(root) + "/../netfix-auth-services.tsv";
   FILE* f = fopen(filename.c_str(), "r");
-  if (!f) return;
+  if (!f) {
+    logf("NETFIX AUTH_CATALOG_RUNTIME count=0");
+    return;
+  }
   char line[256];
   while (fgets(line, sizeof line, f)) {
     std::string_view v(line);
@@ -50,6 +55,7 @@ inline void init(const char* root) {
   fclose(f);
   std::sort(catalog.begin(), catalog.end(),
             [](const Service& a, const Service& b) { return a.name < b.name; });
+  logf("NETFIX AUTH_CATALOG_RUNTIME count=%zu", catalog.size());
 }
 
 inline const Service* find(std::string_view name) {
@@ -100,6 +106,31 @@ inline const Service* match(const void* body, size_t len) {
   return valid_name(s) ? find(s) : nullptr;
 }
 
+// Conservative fallback for launchd routine 804: a unique, complete
+// NUL-terminated static service token. It is not a decoded dictionary field.
+// Never scan ordinary XPC calls, emit message bytes or accept a prefix match.
+// Multiple different catalog names make the attribution ambiguous.
+inline const Service* catalog_token(const void* body, size_t len, bool& ambiguous) {
+  if (!body || ambiguous) return nullptr;
+  std::string_view v(static_cast<const char*>(body), bounded(len));
+  const Service* found = nullptr;
+  size_t from = 0;
+  while (from < v.size()) {
+    size_t i = v.find("com.apple.", from);
+    if (i == std::string_view::npos) break;
+    from = i + 10;
+    if (i && name_char(v[i-1])) continue;
+    size_t end = i + 10;
+    while (end < v.size() && end-i <= 160 && name_char(v[end])) ++end;
+    if (end == v.size() || v[end] != '\0' || end-i > 160) continue;
+    const Service* candidate = find(v.substr(i, end-i));
+    if (!candidate) continue;
+    if (found && found != candidate) { ambiguous = true; return nullptr; }
+    found = candidate;
+  }
+  return found;
+}
+
 inline bool error(const void* body, size_t len, int64_t& result) {
   size_t left;
   const char* p = field(body, len, "error", 0x3000, left);
@@ -113,6 +144,7 @@ struct Lookup {
   int32_t pid = 0;
   uint32_t reply = 0, request = 0;
   const Service* service = nullptr;
+  bool token_only = false;
 };
 inline thread_local Lookup pending, previous;
 inline const char* name(const Service* s) { return s ? s->name.c_str() : "unresolved"; }
@@ -125,16 +157,16 @@ inline bool budget(std::atomic<unsigned>& counter, unsigned max) {
     if (counter.compare_exchange_weak(n, n+1, std::memory_order_relaxed)) return true;
   return false;
 }
-inline void request(uint32_t id, uint32_t reply, const Service* s) {
+inline void request(uint32_t id, uint32_t reply, const Service* s, bool token_only = false) {
   auto role = auth_trace::active();
   if (!role) return;
   int32_t pid = auth_trace::g_pid.load(std::memory_order_relaxed);
   if (!s && id != 0x40000324u) return;
-  pending = {pid, reply, id, s};
+  pending = {pid, reply, id, s, token_only};
   // Keep the 804 lookup evidence even when its service cannot be recognized.
   if ((s || id == 0x40000324u) && budget(lookup_count, 1024))
-    logf("NETFIX AUTH_LOOKUP role=%s pid=%d stage=request id=%u service=%s state=%s",
-         role, pid, id, name(s), state(s));
+    logf("NETFIX AUTH_LOOKUP role=%s pid=%d stage=request id=%u service=%s state=%s method=%s",
+         role, pid, id, name(s), state(s), !s ? "unresolved" : token_only ? "catalog-token" : "typed-field");
 }
 inline void response(int32_t sender, uint32_t local, uint32_t id,
                      const void* body, size_t len, uint32_t descriptors) {
@@ -147,8 +179,9 @@ inline void response(int32_t sender, uint32_t local, uint32_t id,
   if ((!l.service && l.request != 0x40000324u) || !budget(lookup_count, 1024)) return;
   int64_t status = 0;
   bool known = error(body, len, status);
-  logf("NETFIX AUTH_LOOKUP role=%s pid=%d stage=reply id=%u request=%u service=%s state=%s error_known=%d error=%lld descriptors=%u",
-       role, pid, id, l.request, name(l.service), state(l.service), int(known),
+  logf("NETFIX AUTH_LOOKUP role=%s pid=%d stage=reply id=%u request=%u service=%s state=%s method=%s error_known=%d error=%lld descriptors=%u",
+       role, pid, id, l.request, name(l.service), state(l.service),
+       !l.service ? "unresolved" : l.token_only ? "catalog-token" : "typed-field", int(known),
        static_cast<long long>(status), descriptors);
 }
 inline void invalid_dest(uint32_t id, const char* reason) {

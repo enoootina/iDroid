@@ -54,6 +54,24 @@ int main() {
   wire[name_index]=saved;
   wire[0]=0;
   check(!auth_lookup::match(wire.data(),wire.size()),"lookup-no-magic");
+  bool ambiguous = false;
+  check(auth_lookup::catalog_token(wire.data(),wire.size(),ambiguous)==service &&
+        !ambiguous,"lookup-token-format-independent");
+  const char partial[] = "com.apple.ak.auth.xpc.extra";
+  check(!auth_lookup::catalog_token(partial,sizeof partial,ambiguous),"lookup-token-no-prefix");
+  const char embedded[] = "xcom.apple.ak.auth.xpc";
+  check(!auth_lookup::catalog_token(embedded,sizeof embedded,ambiguous),"lookup-token-left-boundary");
+  const char missing[] = "com.apple.ak.auth.xpc";
+  check(!auth_lookup::catalog_token(missing,sizeof missing-1,ambiguous),"lookup-token-needs-terminator");
+  const char multiple[] = "com.apple.ak.auth.xpc\0com.apple.cdp.daemon";
+  check(!auth_lookup::catalog_token(multiple,sizeof multiple,ambiguous)&&ambiguous,
+        "lookup-token-ambiguous");
+  ambiguous=false;
+  const char repeated[] = "com.apple.ak.auth.xpc\0com.apple.ak.auth.xpc";
+  check(auth_lookup::catalog_token(repeated,sizeof repeated,ambiguous)==service &&
+        !ambiguous,"lookup-token-repeat");
+  const char secret[] = "DO_NOT_EXPORT@example.com";
+  check(!auth_lookup::catalog_token(secret,sizeof secret,ambiguous),"lookup-token-not-personal");
   wire.clear(); put32(0x42133742); put32(5); put32(0xf000); put32(24); put32(1);
   wire.append("error\0\0\0",8); put32(0x3000); put32(3); put32(0);
   int64_t err=-1;

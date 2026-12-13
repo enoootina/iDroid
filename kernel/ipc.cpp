@@ -2556,6 +2556,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     bool bootstrap = false;
     const char* dependency = nullptr;
     const auth_lookup::Service* lookup = nullptr;
+    bool lookup_token_only = false;
     const char* invalid_reason = nullptr;
     int32_t peer_pid = -1;
     DeallocList deallocs;
@@ -2602,6 +2603,24 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                     if (!lookup) lookup = auth_lookup::match(d.data, d.size);
                   }
                 }
+                // Only routine 804 directed at the real bootstrap receiver.
+                // Match complete firmware catalog tokens if the typed parser
+                // could not recognize this firmware's XPC representation.
+                if (!lookup && peer_pid == 1 && a.id == 0x40000324u) {
+                  bool ambiguous = false;
+                  const auto* token = auth_lookup::catalog_token(m->body, m->body_len, ambiguous);
+                  for (uint32_t j = 0; j < m->ndesc && j < 4 && !ambiguous; ++j) {
+                    const Desc& d = m->descs[j];
+                    if (d.type != 1 && d.type != 3) continue;
+                    const auto* candidate = auth_lookup::catalog_token(d.data, d.size, ambiguous);
+                    if (candidate && token && candidate != token) ambiguous = true;
+                    if (candidate) token = candidate;
+                  }
+                  if (!ambiguous && token) {
+                    lookup = token;
+                    lookup_token_only = true;
+                  }
+                }
               }
             }
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
@@ -2619,7 +2638,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         if (invalid_reason) auth_lookup::invalid_dest(a.id, invalid_reason);
       } else if (bootstrap) {
         auth_trace::event(S::Bootstrap, a.id, 0, peer_pid, dependency ? dependency : "other");
-        auth_lookup::request(a.id, a.local, lookup);
+        auth_lookup::request(a.id, a.local, lookup, lookup_token_only);
       }
       else if (peer_pid > 0 && peer_pid != proc::self_pid()) {
         char path[512]{};
