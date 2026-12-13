@@ -364,6 +364,15 @@ jobs:
           path: netfix-auto-report.txt
           if-no-files-found: warn
 
+      - name: Independent allocator and media buffer regression
+        if: ${{ !cancelled() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure') }}
+        shell: bash
+        run: |
+          set -o pipefail
+          timeout --kill-after=5s 90s scripts/run.sh /usr/local/bin/netfix_allocator 2>&1 | tee netfix-allocator-report.txt
+          grep -Fxq 'NETFIX_ALLOCATOR PASS' netfix-allocator-report.txt
+          grep -Fxq 'done' netfix-allocator-report.txt
+
   # Manual repair mode: paid repair and auto-publish are explicitly disabled.
   # Keep the original conditions below for review; do not re-enable without approval.
   # Only this same-repository experimental branch may invoke paid repair.

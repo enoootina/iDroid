@@ -12,6 +12,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
   extra=
   case "$name" in
     netfix_smoke) extra="-framework Security -framework WebKit -framework UIKit" ;;
+    netfix_allocator) extra="-framework CoreMedia -framework CoreFoundation" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
     metaldev) extra="-framework Metal" ;;
     tone) extra="-framework AVFAudio" ;;
