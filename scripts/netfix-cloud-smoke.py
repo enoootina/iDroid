@@ -267,7 +267,7 @@ def main():
     required = {"dev.idroid.dns", "com.apple.configd", "com.apple.akd",
                 "com.apple.appleaccountd", "com.apple.appleidsetupd",
                 "com.apple.amsaccountsd", "com.apple.appstored",
-                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd"}
+                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid"}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -276,6 +276,7 @@ def main():
         "com.apple.appleaccountd": "com.apple.aa.daemon.xpc",
         "com.apple.appleidsetupd": "com.apple.appleidsetup.xpc",
         "com.apple.apsd": "com.apple.apsd",
+        "com.apple.adid": "com.apple.adid",
     }
     by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
     for label, name in account_services.items():
@@ -315,6 +316,15 @@ def main():
     if not cdp_services or len(cdp_services) > 32:
         raise SystemExit("NETFIX CDP service names unavailable or unexpected")
     print(f"NETFIX_CDP_CONFIG PASS services={len(cdp_services)}", flush=True)
+    original_adid = [j for j in original_jobs.values()
+                     if isinstance(j, dict) and j.get("Label") == "com.apple.adid"]
+    if len(original_adid) != 1:
+        raise SystemExit("NETFIX original ADID job unavailable")
+    expected_adid = {k: v for k, v in original_adid[0].items()
+                     if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+    if by_label["com.apple.adid"] != expected_adid:
+        raise SystemExit("NETFIX ADID job differs from on-demand original")
+    print("NETFIX_ADID_CONFIG PASS", flush=True)
     disabled_file = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
     disabled = plistlib.loads(disabled_file.read_bytes())
     blocked = sorted(label for label in required if disabled.get(label) is True)
@@ -449,9 +459,9 @@ def main():
         probe_account_events = deque(maxlen=32)
         runtime_catalog_count = 0
         auth_trace_pattern = re.compile(
-            r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) "
+            r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) "
             r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
-            r"target=(?:none|other|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) capped=[01]")
+            r"target=(?:none|other|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) capped=[01]")
         auth_trace_probe_stages = set()
         push_pids = set()
         push_peers = set()
@@ -461,6 +471,13 @@ def main():
         cdp_exits = set()
         cdp_peers = set()
         cdp_events = deque(maxlen=100)
+        adid_events = deque(maxlen=80)
+        adid_pids = set()
+        adid_peer_pids = set()
+        adid_exits = set()
+        adid_abnormal_exits = set()
+        adid_probe_reply = False
+        adid_null_failures = 0
         if trace.is_file():
             with trace.open(errors="replace") as stream:
                 for line in stream:
@@ -483,10 +500,18 @@ def main():
                                     probe_lookup_requests.add(service)
                                 else:
                                     probe_lookup_replies.add(service)
+                                    if service == "com.apple.adid" and int(fields.get("descriptors", "0")) > 0:
+                                        adid_probe_reply = True
+                            if service == "com.apple.adid":
+                                adid_events.append(safe_line)
                     elif re.fullmatch(r"NETFIX AUTH_PORT_FAIL role=[a-z-]+ pid=\d+ id=\d+ reason=(?:null|dead-sentinel|missing-name|dead-name|no-rights|disposition-or-stale) previous_service=(?:com\.apple\.[A-Za-z0-9._-]{1,150}|unresolved)",safe_line):
                         prior = safe_line.rsplit("=",1)[1]
                         if prior == "unresolved" or prior in catalog:
                             auth_lookup_events.append(safe_line)
+                        if prior == "com.apple.adid":
+                            adid_events.append(safe_line)
+                            if "role=akd " in safe_line and "id=1200 reason=null " in safe_line:
+                                adid_null_failures += 1
                     auth_match = auth_trace_pattern.fullmatch(safe_line)
                     if auth_match:
                         entry = auth_match.group(0)
@@ -514,6 +539,19 @@ def main():
                             cdp_peers.add(fields["pid"])
                         if role == "cdpd" or target in ("cdpd", "cdp"):
                             cdp_events.append(entry)
+                        if role == "adid":
+                            if stage == "start":
+                                adid_pids.add(fields["pid"])
+                            elif stage == "exit":
+                                adid_exits.add(fields["pid"])
+                                if int(fields["status"]) != 0:
+                                    adid_abnormal_exits.add(fields["pid"])
+                        if stage == "peer" and role in account_roles and target == "adid":
+                            adid_peer_pids.add(fields["detail"])
+                        if stage == "peer" and role == "adid" and target in account_roles:
+                            adid_peer_pids.add(fields["pid"])
+                        if role == "adid" or target == "adid":
+                            adid_events.append(entry)
                         if "role=probe " in entry:
                             auth_trace_probe_stages.add(entry.split("stage=",1)[1].split(" ",1)[0])
                     match = pattern.search(line)
@@ -700,6 +738,16 @@ def main():
         results.append(f"NETFIX_CDP_RUNTIME {'PASS' if cdp_ok else 'FAIL'} starts={len(cdp_pids)} peers={len(cdp_peers)} exits={len(cdp_exits)}")
         results.append(f"NETFIX_CDP_ACCOUNT_IPC {'OBSERVED' if cdp_live & cdp_peers else 'NOT_OBSERVED'}")
         if not cdp_ok:
+            status = 1
+        # The exact failure seen on the phone was a null Mach destination.
+        # Require the original service lookup to return a real port and its
+        # matching trace. No authentication or device trust request is made.
+        results.extend(adid_events)
+        adid_lookup_ok = ("NETFIX_ADID_LOOKUP PASS" in results and adid_probe_reply
+                          and "com.apple.adid" in live_lookups)
+        results.append(f"NETFIX_ADID_GATE {'PASS' if adid_lookup_ok and not adid_null_failures and not adid_abnormal_exits else 'FAIL'} null_failures={adid_null_failures} abnormal_exits={len(adid_abnormal_exits)}")
+        results.append(f"NETFIX_ADID_RUNTIME {'OBSERVED' if adid_pids else 'NOT_OBSERVED'} starts={len(adid_pids)} peers={len(adid_peer_pids)} exits={len(adid_exits)}")
+        if not adid_lookup_ok or adid_null_failures or adid_abnormal_exits:
             status = 1
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)

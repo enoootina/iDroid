@@ -863,7 +863,11 @@ int main(int argc,char **argv) {
             }
         }
         printf("NETFIX_CDP_LOOKUP %s attempts=%d\n",cdp_found?"PASS":cdp_attempts?"FAIL":"NOT_RUN",cdp_attempts);
-        int services=ak && aa && setup && push;
+        // Lookup the genuine service only. Do not send authentication or
+        // device identity requests, generate credentials, or change trust.
+        int adid=account_service("com.apple.adid");
+        printf("NETFIX_ADID_LOOKUP %s\n",adid?"PASS":"FAIL");
+        int services=ak && aa && setup && push && adid;
         int web=https(@"https://www.icloud.com/",NO);
         puts("NETFIX phase=auth-deep-diagnostics");
         int icloudBody=public_get(@"https://www.icloud.com/");

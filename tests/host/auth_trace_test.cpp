@@ -30,6 +30,9 @@ int main() {
   check(!role_for_path("/var/containers/Bundle/Application/123/akd") &&
         !role_for_path("/usr/libexec/akd-helper"),"exact-role");
   check(!role_for_path("/usr/libexec/unrelated"),"unknown-role");
+  const char* adid = role_for_path("/System/Library/PrivateFrameworks/Example.framework/Support/adid");
+  check(adid && !strcmp(adid,"adid"),"adid-system-role");
+  check(!role_for_path("/var/containers/Bundle/Application/123/adid"),"adid-excludes-app");
   const char request[] = "DO_NOT_EXPORT@example.com\0com.apple.ak.auth.xpc";
   auto d = dependency(request,sizeof request);
   check(d && !strcmp(d,"authkit"),"fixed-dependency");

@@ -17,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-cdp1\n"
+const launchdPruneVersion = "p1-2-v12-netfix-adid1\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -166,7 +166,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.followupd",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
-	"com.apple.adid",
 	"com.apple.amsengagementd",
 	"com.apple.bookassetd",
 	"com.apple.watchlistd",
@@ -292,6 +291,11 @@ var launchdReenabledLabels = []string{
 	// still looked up CDP services while cdpd was pruned. Restore the real
 	// firmware job on demand; do not change its trust or security decisions.
 	"com.apple.cdpd",
+	// Device b9d2b7d: all 12 AuthKit MACH_SEND_INVALID_DEST events
+	// immediately followed unsuccessful lookups of this pruned service.
+	// Restore only the original firmware job on demand. No changes to
+	// its executable, credentials, entitlements or security decisions.
+	"com.apple.adid",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -687,7 +691,7 @@ func reportNetFixAccountJobs(root string) {
 		"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd",
 		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
 		"com.apple.jetpackassetd", "com.apple.accountsd", "com.apple.securityd",
-		"com.apple.trustd", "com.apple.nsurlsessiond", "com.apple.apsd", "com.apple.cdpd",
+		"com.apple.trustd", "com.apple.nsurlsessiond", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
 		"com.apple.chronod", "com.apple.dasd", "com.apple.assistantd",
 		"com.apple.siriactionsd", "com.apple.linkd",
 	} {
