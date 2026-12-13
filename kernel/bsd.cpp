@@ -1573,7 +1573,55 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!vm::range_in_guest(addr, len)) return outcome(Sys::fail(d::EINVAL_));
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
-      return outcome(host(mprotect(reinterpret_cast<void*>(addr), len, prot)));
+      int ret = mprotect(reinterpret_cast<void*>(addr), len, prot);
+      if (ret == 0) return outcome(Sys::ok());
+      // A libmalloc mvm_protect failure in logd caused repeated crashes on
+      // the device. Preserve the actual host errno instead of losing it
+      // in optional VM logging. Never dump a mapping address or contents.
+      const int saved_errno = errno;
+      const int guest_errno = d::err(saved_errno);
+      static std::atomic<unsigned> protect_failures{0};
+      if (protect_failures.fetch_add(1, std::memory_order_relaxed) < 32) {
+        int mappings = -1, limit = -1;
+        if (saved_errno == ENOMEM) {
+          int maps = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+          if (maps >= 0) {
+            char buffer[4096];
+            size_t total = 0;
+            int lines = 0;
+            // Do not turn a failing syscall into an unbounded maps scan.
+            while (total < 16u * 1024u * 1024u) {
+              ssize_t n = read(maps, buffer, sizeof buffer);
+              if (n == 0) { mappings = lines; break; }
+              if (n < 0) break;
+              total += static_cast<size_t>(n);
+              for (ssize_t i = 0; i < n; ++i) if (buffer[i] == '\n') ++lines;
+            }
+            close(maps);
+          }
+          int max = open("/proc/sys/vm/max_map_count", O_RDONLY | O_CLOEXEC);
+          if (max >= 0) {
+            char buffer[32]{};
+            ssize_t n = read(max, buffer, sizeof buffer - 1);
+            close(max);
+            if (n > 0) {
+              int value = 0;
+              bool valid = true;
+              for (ssize_t i = 0; i < n && buffer[i] != '\n'; ++i) {
+                if (buffer[i] < '0' || buffer[i] > '9' || value > 100000000) {
+                  valid = false; break;
+                }
+                value = value * 10 + (buffer[i] - '0');
+              }
+              if (valid && value > 0) limit = value;
+            }
+          }
+        }
+        logf("NETFIX MPROTECT_FAIL pid=%d size=%llu prot=%d host_errno=%d guest_errno=%d mappings=%d limit=%d",
+             proc::self_pid(), (unsigned long long)a[1], prot, saved_errno, guest_errno, mappings, limit);
+      }
+      errno = saved_errno;
+      return outcome(Sys::fail(guest_errno));
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page

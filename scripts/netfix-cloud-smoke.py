@@ -453,6 +453,9 @@ def main():
         events = []
         auth_trace_events = deque(maxlen=400)
         auth_lookup_events = deque(maxlen=160)
+        protect_failures = deque(maxlen=120)
+        logd_crash_pids = set()
+        logd_protect_crashes = 0
         auth_lookup_roles = set()
         probe_lookup_requests = set()
         probe_lookup_replies = set()
@@ -482,6 +485,13 @@ def main():
             with trace.open(errors="replace") as stream:
                 for line in stream:
                     safe_line = line.strip()
+                    if re.fullmatch(r"NETFIX MPROTECT_FAIL pid=\d+ size=\d+ prot=-?\d+ host_errno=\d+ guest_errno=\d+ mappings=-?\d+ limit=-?\d+", safe_line):
+                        protect_failures.append(safe_line)
+                    logd_crash = re.match(r"^ikernel: guest (?:breakpoint \(brk\)|illegal instruction|fault) \(/usr/libexec/logd pid (\d+)\):", safe_line)
+                    if logd_crash:
+                        logd_crash_pids.add(logd_crash[1])
+                    if re.match(r"^libsystem_malloc\.dylib's message: logd\(\d+,", safe_line) and "can't mvm_protect" in safe_line:
+                        logd_protect_crashes += 1
                     catalog_match = re.fullmatch(r"NETFIX AUTH_CATALOG_RUNTIME count=(\d+)", safe_line)
                     if catalog_match:
                         runtime_catalog_count = int(catalog_match[1])
@@ -713,6 +723,16 @@ def main():
             status = 1
         results.extend(auth_trace_events)
         results.extend(auth_lookup_events)
+        results.extend(protect_failures)
+        guard_ok = any(re.fullmatch(r"NETFIX_GUARD_PROBE PASS page=16384 errno=0 operations=4096", x) for x in results)
+        results.append(f"NETFIX_GUARD_GATE {'PASS' if guard_ok else 'FAIL'}")
+        results.append(f"NETFIX_LOGD_CRASHES count={len(logd_crash_pids)} protect_crashes={logd_protect_crashes}")
+        # A short credential-free probe cannot prove long-term logd stability.
+        # Keep readback independently visible, never substitute it for sign-in.
+        if not any(x.startswith("NETFIX_LOG_STORE ") for x in results):
+            results.append("NETFIX_LOG_STORE NOT_OBSERVED")
+        if not guard_ok or logd_crash_pids or logd_protect_crashes:
+            status = 1
         # Keep the actual known-service probe evidence even if the global
         # tail has been filled by other daemons.
         results.extend(probe_account_events)

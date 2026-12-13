@@ -4,6 +4,9 @@
 #import <Security/Security.h>
 #import <WebKit/WebKit.h>
 #import <UIKit/UIKit.h>
+#import <OSLog/OSLog.h>
+#include <os/log.h>
+#include <sys/mman.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -789,6 +792,95 @@ static int jsc_control(void) {
     return !ok;
 }
 
+// Exercise the real BSD mprotect path used by libmalloc's mvm_protect.
+// The protection is actually changed; it is never bypassed or simulated.
+static int guard_protection_probe(void) {
+    const size_t page = (size_t)getpagesize();
+    const unsigned pages = 1024;
+    if(page != 16384) {
+        printf("NETFIX_GUARD_PROBE FAIL page=%zu errno=0 operations=0\n",page);
+        return 0;
+    }
+    const size_t length = page * pages;
+    unsigned char *mem = mmap(NULL,length,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    if(mem==MAP_FAILED) {
+        printf("NETFIX_GUARD_PROBE FAIL page=%zu errno=%d operations=0\n",page,errno);
+        return 0;
+    }
+    unsigned operations=0;
+    int error=0;
+    for(unsigned i=0;i<pages;i++) mem[i*page]=(unsigned char)(i^0x5a);
+    for(unsigned round=0;round<4&&!error;round++) {
+        for(unsigned i=round%2;i<pages;i+=2) {
+            if(mprotect(mem+i*page,page,PROT_NONE)) { error=errno; break; }
+            ++operations;
+        }
+        // Restore the original protections and check that all bytes survived.
+        // On any failure stop, release the mapping, and report a failure.
+        if(!error) {
+            for(unsigned i=round%2;i<pages;i+=2) {
+                if(mprotect(mem+i*page,page,PROT_READ|PROT_WRITE)) { error=errno; break; }
+                ++operations;
+            }
+        }
+        if(!error) {
+            for(unsigned i=0;i<pages;i++)
+                if(mem[i*page]!=(unsigned char)(i^0x5a)) { error=EIO; break; }
+        }
+    }
+    if(munmap(mem,length) && !error) error=errno;
+    printf("NETFIX_GUARD_PROBE %s page=%zu errno=%d operations=%u\n",
+           error?"FAIL":"PASS",page,error,operations);
+    return !error && operations==4096;
+}
+
+// Only the probe's own synthetic public messages. No account data, other
+// processes' entries, private log arguments, credentials or raw log export.
+static void log_store_probe(void) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block BOOL seen=NO;
+    __block NSInteger errorCode=0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        @autoreleasepool {
+            @try {
+                NSDate *start=[NSDate dateWithTimeIntervalSinceNow:-2];
+                os_log_t logger=os_log_create("dev.netfix.ci.logprobe","synthetic");
+                for(unsigned i=0;i<2048;i++) {
+                    os_log_error(logger,"NETFIX synthetic record %{public}u",i);
+                    if((i&63u)==63u) usleep(1000);
+                }
+                os_log_error(logger,"NETFIX synthetic readback marker");
+                sleep(3);
+                NSError *err=nil;
+                OSLogStore *store=[OSLogStore storeWithScope:OSLogStoreCurrentProcessIdentifier error:&err];
+                if(store) {
+                    NSPredicate *predicate=[NSPredicate predicateWithFormat:@"subsystem == %@",@"dev.netfix.ci.logprobe"];
+                    OSLogEnumerator *entries=[store entriesEnumeratorWithOptions:0
+                        position:[store positionWithDate:start] predicate:predicate error:&err];
+                    for(unsigned i=0;entries&&i<4096;i++) {
+                        OSLogEntry *entry=[entries nextObject];
+                        if(!entry) break;
+                        if([entry.composedMessage isEqualToString:@"NETFIX synthetic readback marker"]) {
+                            seen=YES;
+                            break;
+                        }
+                    }
+                }
+                errorCode=err?err.code:0;
+            } @catch(NSException *exception) {
+                (void)exception;
+                errorCode=-1;
+            }
+        }
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC))) {
+        puts("NETFIX_LOG_STORE TIMEOUT");
+        return;
+    }
+    printf("NETFIX_LOG_STORE %s code=%ld\n",seen?"PASS":"UNVERIFIED",(long)errorCode);
+}
+
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     if(argc==2 && !strcmp(argv[1],"activation-server")) return activation_server();
@@ -899,7 +991,10 @@ int main(int argc,char **argv) {
         puts("NETFIX_STORE_NATIVE_CATALOG NOT_RUN");
         printf("NETFIX_ICLOUD_WEB_HTTP %s\n",web?"PASS":"FAIL");
         printf("NETFIX_SIGNIN NOT_RUN (no credentials or interactive 2FA)\n");
-        int ok=activation && network && transport && services && web && icloudBody && accountBody;
+        puts("NETFIX phase=guard-and-log");
+        int guards=guard_protection_probe();
+        log_store_probe();
+        int ok=activation && network && transport && services && web && icloudBody && accountBody && guards;
         printf("NETFIX_RESULT %s\n",ok?"PASS":"FAIL");
         return ok?0:1;
     }
