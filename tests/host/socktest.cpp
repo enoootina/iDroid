@@ -8,9 +8,14 @@
 // return the urgent one, as XNU's does.
 //   scripts/test-host.sh
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdarg>
@@ -18,11 +23,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/path.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
+
+static std::string test_root = "/";
+static bool route_up;
+static int route_source = -1;
 
 namespace idroid {
 char g_exe_path[1024] = "/data/local/tmp/idroid/socktest";
@@ -42,7 +52,7 @@ void logf(const char* fmt, ...) {
   abort();
 }
 namespace path {
-const char* root() { return "/"; }
+const char* root() { return test_root.c_str(); }
 const char* shm_dir() { return "/unused"; }
 size_t root_len() { return 1; }
 int resolve(const char* guest, bool, char* host_out, char*, const char*) {
@@ -54,6 +64,10 @@ namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace memobj
 namespace kevent {
+bool watch_network(int fd) {
+  route_source = fd;
+  return true;
+}
 void socket_connecting(int) {}
 // This harness links bsd_net without the kevent engine. Guest network tests
 // exercise the real readiness transitions; these are only linker substitutes.
@@ -72,6 +86,7 @@ bool is_writable_fd(int) { return false; }
 
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
+bool net_ipv4_route() { return route_up; }
 }
 
 using namespace idroid;
@@ -128,12 +143,131 @@ static void darwin_in(size_t off, uint16_t port, uint32_t addr) {
   memcpy(p + 4, &addr, 4);
 }
 
+static bool readable(int fd, int ms = 0) {
+  pollfd p{fd, POLLIN, 0};
+  return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
+}
+
+// Publish the same rename as Android's NetworkLink. Stand in for epoll_main
+// by dispatching the actual inotify event; no guest NECP call is involved.
+static bool publish_route(bool up) {
+  std::string file = test_root + "/../network-v4";
+  std::string tmp = file + ".tmp";
+  int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (fd < 0) return false;
+  close(fd);
+  route_up = up;
+  if (rename(tmp.c_str(), file.c_str())) return false;
+  if (route_source < 0) return true;  // initial publication
+  if (!readable(route_source, 1000)) return false;
+  trap::necp_route_event();
+  return true;
+}
+
+static void necp_monitor() {
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char dir[4096];
+  snprintf(dir, sizeof dir, "%s/idroid-necp-XXXXXX", tmp);
+  if (!mkdtemp(dir)) { check("NECP temporary directory", false); return; }
+  test_root = std::string(dir) + "/root";
+  check("NECP offline network", mkdir(test_root.c_str(), 0700) == 0 && publish_route(false));
+  const uint8_t params[] = {250, 4, 0, 0, 0, 0, 0, 0, 0};
+  memcpy(gmem + kData, params, sizeof params);
+  auto add = [](int fd) {
+    return !call(B_necp_client_action, {uint64_t(fd), 1, G(kAddr), 16, G(kData), 9}).err;
+  };
+  auto consume = [](int fd, bool up) {
+    // COPY_UPDATED_RESULT, wildcard. The first TLV holds the path flags.
+    memset(gmem + kPeer, 0, 16);
+    auto result = call(B_necp_client_action, {uint64_t(fd), 16, G(kPeer), 16, G(2048), 256});
+    return !result.err && result.v0 >= 9 && gmem[2048] == 7 && !!(gmem[2053] & 0x20) == up;
+  };
+  auto a = call(B_necp_open, {}), b = call(B_necp_open, {});
+  int first = int(a.v0), second = int(b.v0);
+  check("NECP clients on two descriptors", !a.err && !b.err && add(first) && add(first) && add(second));
+  check("NECP initial results drained", consume(first, false) && readable(first) &&
+        consume(first, false) && consume(second, false) && !readable(first) && !readable(second));
+  check("NECP idle monitors wake on reconnect", publish_route(true) && readable(first) && readable(second));
+  check("NECP all clients get the new route", consume(first, true) && readable(first) &&
+        consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
+  check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
+  int alias = dup(first);
+  if (alias >= 0) trap::necp_duplicated(first, alias);
+  // No rename: the panel has stopped with an old network-v4 file in place.
+  route_up = false;
+  trap::necp_route_tick();
+  check("NECP stale panel file", readable(first) && readable(second) && consume(second, false));
+  trap::necp_before_fork();
+  pid_t child = fork();
+  trap::necp_after_fork();
+  if (child == 0) {
+    trap::necp_reset(trap::NecpReset::Fork);
+    _exit(consume(alias, false) && consume(alias, false) && !readable(alias) ? 0 : 1);
+  }
+  int status = 0;
+  check("NECP child drains inherited alias", child > 0 && waitpid(child, &status, 0) == child &&
+        WIFEXITED(status) && WEXITSTATUS(status) == 0 && !readable(first) && !consume(first, false));
+  check("NECP parent wakes after child read", publish_route(true) && readable(first) &&
+        consume(first, true) && consume(first, true) && consume(second, true));
+  trap::net_fd_closed(first);
+  close(first);
+  int replacement = eventfd(0, EFD_NONBLOCK);
+  check("NECP closed number reused", alias >= 0 && replacement == first);
+  check("NECP disconnect reaches only live descriptors", publish_route(false) &&
+        !readable(replacement) && readable(alias) && readable(second) && consume(alias, false));
+  trap::net_fd_closed(alias);
+  trap::net_fd_closed(second);
+  close(alias);
+  close(second);
+  close(replacement);
+  check("NECP last close removes watch", fcntl(route_source, F_GETFD) == -1 && errno == EBADF);
+  unlink((std::string(dir) + "/network-v4").c_str());
+  rmdir(test_root.c_str());
+  rmdir(dir);
+  test_root = "/";
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  necp_monitor();
 
+  // NECP COPY_INTERFACE: verify the XNU ABI byte offsets, not a local
+  // struct whose layout could duplicate the kernel bug. A legacy 40-byte
+  // buffer must be refused and the 48-byte reply must not touch its guard.
+  trap::Sys r = call(B_necp_open, {0});
+  int necp = static_cast<int>(r.v0);
+  check("NECP open", r.err == 0 && necp >= 0);
+  if (!r.err && necp >= 0) {
+    auto copy = [&](uint32_t index, uint64_t len) {
+      *P<uint32_t>(kLen) = index;
+      memset(gmem + kData, 0xa5, 64);
+      return call(B_necp_client_action, {static_cast<uint64_t>(necp), 9,
+                                        G(kLen), 4, G(kData), len});
+    };
+    r = copy(4, 48);
+    check("NECP en0 24-byte name and interface index",
+          !r.err && !memcmp(gmem + kData, "en0", 4) &&
+          *P<uint32_t>(kData+16) == 0 && *P<uint32_t>(kData+20) == 0 &&
+          *P<uint32_t>(kData+24) == 4 && *P<uint32_t>(kData+28) == 1 &&
+          *P<uint32_t>(kData+32) == 3 && *P<uint32_t>(kData+44) == 1500 &&
+          *P<uint32_t>(kData+48) == 0xa5a5a5a5u);
+    r = copy(1, 48);
+    check("NECP lo0 layout", !r.err && !memcmp(gmem+kData, "lo0", 4) &&
+          *P<uint32_t>(kData+24) == 1 && *P<uint32_t>(kData+32) == 1 &&
+          *P<uint32_t>(kData+44) == 16384);
+    r = copy(4, 40);
+    check("NECP refuses legacy short buffer", r.err == 22 &&
+          *P<uint32_t>(kData) == 0xa5a5a5a5u);
+    r = copy(0xffffffffu, 48);
+    check("NECP refuses unknown interface", r.err == 2 &&
+          *P<uint32_t>(kData) == 0xa5a5a5a5u);
+    trap::net_fd_closed(necp);
+    close(necp);
+  }
   // A listener on the loopback and one connection to it.
-  trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
+  r = call(B_socket, {2, SOCK_STREAM, 0});
   int listener = static_cast<int>(r.v0);
   check("socket(AF_INET, SOCK_STREAM)", r.err == 0 && listener >= 0);
   darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));

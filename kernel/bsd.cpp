@@ -56,7 +56,6 @@ bool net_call(int n, const uint64_t* a, Sys* out);
 int net_lo_closing(int fd);
 bool net_lo_reconnect(int fd);
 void net_lo_closed(int port);
-void net_fd_closed(int fd);
 bool net_route_fd(int fd);
 Sys net_route_write(int fd, uint64_t buf, size_t len);
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
@@ -320,7 +319,11 @@ Sys do_mmap(const uint64_t* a) {
   } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
     addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint));
-    if (!addr) return Sys::fail(d::ENOMEM_);
+    if (!addr) {
+      ILOG(kVm, "NETFIX VM_BSD_ALLOC_FAIL pid=%d size=%llu stage=guest_allocator",
+           proc::self_pid(), (unsigned long long)len);
+      return Sys::fail(d::ENOMEM_);
+    }
   }
   // JavaScriptCore remaps MAP_JIT pages into a writable alias. A private
   // executable mapping would be copied by remap, leaving the code view empty.
@@ -338,8 +341,25 @@ Sys do_mmap(const uint64_t* a) {
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
   void* r = mmap(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
                  anon ? -1 : fd, anon ? 0 : off);
+  // Darwin guests may reserve huge, sparsely used writable regions (Gigacage).
+  // Linux's eager commit accounting can reject those even with free guest VA.
+  // Retry only private anonymous, non-fixed, non-executable mappings after ENOMEM;
+  // retain the host's limits, protection bits, address and ordinary failure path.
+  if (r == MAP_FAILED && errno == ENOMEM && len >= (1ull << 30) &&
+      anon && !shared && (flags & d::MAP_PRIVATE_) &&
+      !(flags & (d::MAP_FIXED_ | d::MAP_JIT_ | d::MAP_TPRO_)) &&
+      prot == (PROT_READ | PROT_WRITE) && !(lflags & MAP_NORESERVE)) {
+    r = mmap(reinterpret_cast<void*>(addr), len, prot,
+             lflags | MAP_NORESERVE, -1, 0);
+    int retry_errno = r == MAP_FAILED ? errno : 0;
+    ILOG(kVm, "NETFIX VM_BSD_RETRY pid=%d size=%llu noreserve=1 errno=%d",
+         proc::self_pid(), (unsigned long long)len, retry_errno);
+    if (r == MAP_FAILED) errno = retry_errno;
+  }
   if (r == MAP_FAILED) {
     int e = errno;
+    ILOG(kVm, "NETFIX VM_BSD_ALLOC_FAIL pid=%d size=%llu stage=host_mmap",
+         proc::self_pid(), (unsigned long long)len);
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
     return Sys::fail(d::err(e));
   }
@@ -380,15 +400,29 @@ int fcntl_flags_from_linux(int l) {
   return r;
 }
 
+// NECP aliases share the open description. Leave the existing stream
+// readiness policy unchanged when duplicating other descriptors.
+Sys duplicated_necp(int from, int to, bool clofork = false) {
+  if (to >= 0) necp_duplicated(from, to, clofork);
+  return host(to);
+}
+
 Sys do_fcntl(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: return host(fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return host(fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
-    case 1: return host(fcntl(fd, F_GETFD));
-    case 2: return host(fcntl(fd, F_SETFD, static_cast<int>(arg)));
+    case 0: return duplicated_necp(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
+    case 67: return duplicated_necp(fd, fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 1: {
+      int flags = fcntl(fd, F_GETFD);
+      return flags < 0 ? host(flags) : Sys::ok(flags | necp_clofork(fd));
+    }
+    case 2: {
+      int r = fcntl(fd, F_SETFD, static_cast<int>(arg));
+      if (!r) necp_clofork(fd, static_cast<int>(arg & 2));
+      return host(r);
+    }
     case 3: {
       int r = fcntl(fd, F_GETFL);
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
@@ -1246,7 +1280,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return host(dup(static_cast<int>(a[0])));
+    case B_dup: return duplicated_necp(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd) return Sys::fail(d::EBADF_);
@@ -1255,7 +1289,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = host(dup2(from, to));
+      Sys r = duplicated_necp(from, dup2(from, to));
       net_lo_closed(lo);
       return r;
     }
@@ -1269,7 +1303,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = host(dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0));
+      Sys r = duplicated_necp(from, dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0),
+                              flags & d::O_CLOFORK_);
       net_lo_closed(lo);
       return r;
     }
@@ -1510,7 +1545,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::fail(d::ENOTTY_);
     }
 
-    case B_mmap: return do_mmap(a);
+    case B_mmap: {
+      Sys r = do_mmap(a);
+      if (r.err || a[1] >= (1ull << 20) || (a[3] & d::MAP_JIT_)) {
+        ILOG(kVm, "NETFIX VM_BSD pid=%d size=%llu flags=%u prot=%d result=%d",
+             proc::self_pid(), (unsigned long long)a[1], static_cast<unsigned>(a[3]),
+             linux_prot(a[2]), r.err);
+      }
+      return r;
+    }
     case B_munmap: {
       uint64_t addr = a[0], len = vm::round_up(a[1]);
       if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
@@ -1519,11 +1562,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_mprotect: {
       uint64_t addr = vm::round_down(a[0]), len = vm::round_up(a[0] + a[1] - addr);
-      if (!vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
       int prot = linux_prot(a[2]);
+      auto outcome = [&](Sys r) {
+        if (r.err || a[1] >= (1ull << 20) || (prot & PROT_EXEC)) {
+          ILOG(kVm, "NETFIX VM_PROTECT pid=%d api=bsd size=%llu prot=%d result=%d",
+               proc::self_pid(), (unsigned long long)a[1], prot, r.err);
+        }
+        return r;
+      };
+      if (!vm::range_in_guest(addr, len)) return outcome(Sys::fail(d::EINVAL_));
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
-      return host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+      return outcome(host(mprotect(reinterpret_cast<void*>(addr), len, prot)));
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page

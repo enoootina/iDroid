@@ -42,12 +42,12 @@ app = Path(sys.argv[1])
 for p in app.rglob("*"):
     if p.is_file() and p.suffix in (".java", ".xml", ".c", ".h"):
         text = p.read_text(encoding="utf-8")
-        text = text.replace("dev.idroid.panel", "dev.enoootina.netfix")
-        text = text.replace("dev/idroid/panel", "dev/enoootina/netfix")
-        text = text.replace("dev_idroid_panel", "dev_enoootina_netfix")
+        text = text.replace("dev.idroid.panel", "dev.enoootina.netfix.next")
+        text = text.replace("dev/idroid/panel", "dev/enoootina/netfix/next")
+        text = text.replace("dev_idroid_panel", "dev_enoootina_netfix_next")
         if p.suffix == ".xml" and p.parent.name.startswith("values"):
             text = "\n".join(line if 'name="about_trademark"' in line else
-                             line.replace("iDroid", "NetFix Lab")
+                             line.replace("iDroid", "NetFix Next")
                              for line in text.split("\n"))
         p.write_text(text, encoding="utf-8")
 def change(path, old, new):
@@ -59,17 +59,17 @@ def change(path, old, new):
 # The JNI source now lives under build/apk/netfix-app, not app/jni.
 # Resolve its shared protocol header from the original kernel include directory.
 change("jni/display.c", '#include "../../kernel/display_link.h"', '#include "display_link.h"')
-change("AndroidManifest.xml", 'android:label="iDroid"', 'android:label="NetFix Lab"')
+change("AndroidManifest.xml", 'android:label="iDroid"', 'android:label="NetFix Next"')
 java = "src/dev/idroid/panel/"
 # The panel may otherwise mistake the original app's loopback listener for its
 # own boot. Use a distinct default pair and always pass it to the native kernel.
-change(java + "PanelLink.java", "static final int PORT = 27042;", "static final int PORT = 27142;")
+change(java + "PanelLink.java", "static final int PORT = 27042;", "static final int PORT = 27242;")
 change(java + "Kernel.java", "if (override == null && port != PanelLink.PORT)", "if (override == null)")
 # Do not suggest upstream APKs (different identity and signing certificate).
 change(java + "UpdateCheck.java", 'static final String REPO = "tiann/iDroid";',
        'static final String REPO = "enoootina/iDroid";')
 change(java + "MainActivity.java", "UpdateCheck.onLaunch(this);",
-       "/* NetFix Lab: no automatic release offers. */")
+       "/* NetFix Next: no automatic release offers. */")
 # Original project artwork is not the identity of this modified build.
 icon = '''<vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
@@ -79,7 +79,7 @@ icon = '''<vector xmlns:android="http://schemas.android.com/apk/res/android"
 (app / "res/drawable/ic_launcher_foreground.xml").write_text(icon, encoding="utf-8")
 (app / "res/drawable/ic_launcher_monochrome.xml").write_text(icon.replace("#4A90E2", "#FFFFFF"), encoding="utf-8")
 (app / (java + "BootAnimation.java")).write_text('''// SPDX-License-Identifier: GPL-3.0-or-later
-package dev.enoootina.netfix;
+package dev.enoootina.netfix.next;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -224,16 +224,21 @@ fi
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
-# One signing key for every build, so a new build installs over the last one.
-KS=build/debug.keystore
-[ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
-  -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
-"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+# NetFix Next is a separate install with a dedicated, user-owned key.
+# Refuse an ephemeral key rather than create an APK that cannot be updated.
+KS=build/netfix-next.p12
+if [ ! -s "$KS" ] || [ -z "${NETFIX_KS_PASS:-}" ]; then
+  echo "build-apk.sh: permanent NetFix Next signing key required" >&2
+  exit 1
+fi
+"$BT/apksigner" sign --ks "$KS" --ks-key-alias netfix \
+  --ks-pass env:NETFIX_KS_PASS --key-pass env:NETFIX_KS_PASS \
+  --out "$O/idroid.apk" "$O/aligned.apk"
 # Verify the candidate before it is handed to the artifact uploader.
 if ! "$BT/apksigner" verify --verbose --print-certs "$O/idroid.apk"; then
   rm -f "$O/idroid.apk"
   exit 1
 fi
-"$BT/aapt2" dump badging "$O/idroid.apk" | grep -q "^package: name='dev.enoootina.netfix'"
+"$BT/aapt2" dump badging "$O/idroid.apk" | grep -q "^package: name='dev.enoootina.netfix.next'"
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"

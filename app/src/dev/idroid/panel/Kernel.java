@@ -130,6 +130,7 @@ final class Kernel {
                 boot.gpu = requestsGpu;
             }
             ExitReport.watch(c, process);
+            IdleDiagnostics.start(c, home, process, generation);
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);

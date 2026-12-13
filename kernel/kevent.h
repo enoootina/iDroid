@@ -11,6 +11,8 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+// Register the NECP source on the existing epoll thread.
+bool watch_network(int fd);
 void socket_connecting(int fd);
 // Experimental: track only newly opened Internet stream sockets.
 void socket_opened_stream(int fd);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "trap.h"
+#include "auth_trace.h"
+#include "darwin.h"
 
 #include <atomic>
 #include <signal.h>
@@ -18,6 +20,44 @@
 
 namespace idroid::trap {
 namespace {
+
+// Read only the integer result of SO_ERROR after a successful copyout.
+// Other socket options may carry arbitrary data and are never inspected.
+void trace_auth_bsd(int n, const uint64_t* a, const Sys& r) {
+  if (!auth_trace::active()) return;
+  using S = auth_trace::Stage;
+  using namespace gen;
+  switch (n) {
+    case B_connect: case B_connect_nocancel: case B_connectx:
+      auth_trace::event(S::Connect, n, r.err, static_cast<int32_t>(a[0]));
+      break;
+    case B_socket:
+      if (r.err) auth_trace::event(S::SocketError, n, r.err, static_cast<int32_t>(a[0]));
+      break;
+    case B_getsockopt:
+      if (a[1] == 0xffff && a[2] == 0x1007) {
+        int32_t error = 0;
+        uint32_t len = 0;
+        if (r.err) auth_trace::event(S::SocketError, n, r.err, static_cast<int32_t>(a[0]));
+        else if (copy_in(&len, a[4], sizeof len) && len >= sizeof error &&
+                 copy_in(&error, a[3], sizeof error))
+          auth_trace::event(S::SocketError, n, static_cast<uint32_t>(error), static_cast<int32_t>(a[0]));
+      }
+      break;
+    case B_necp_open: case B_necp_session_open:
+      auth_trace::event(S::Necp, n, r.err);
+      break;
+    case B_necp_client_action: case B_necp_session_action:
+      if (r.err || a[1] == 1 || a[1] == 4 || a[1] == 16 || a[1] == 26)
+        auth_trace::event(S::Necp, static_cast<uint32_t>(a[1]), r.err, static_cast<int32_t>(a[0]));
+      break;
+    case B_csops: case B_csops_audittoken:
+      if (r.err && r.err != darwin::ERANGE_)
+        auth_trace::event(S::SignatureError, static_cast<uint32_t>(a[1]), r.err);
+      break;
+    default: break;
+  }
+}
 
 // The guest's return addresses: lr, then the frame-pointer chain (frames are in guest
 // memory, which is this process's memory).
@@ -106,6 +146,7 @@ void dispatch(ucontext_t* uc) {
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
   if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
   Sys r = bsd(c, n, a);
+  trace_auth_bsd(n, a, r);
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",

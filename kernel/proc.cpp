@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "proc.h"
+#include "auth_trace.h"
 
 #include "battery.h"
 #include "gpu.h"
@@ -13,6 +14,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 
@@ -56,8 +58,10 @@ pid_t fork_guest() {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  trap::necp_after_fork();
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
@@ -309,6 +313,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
+  auth_trace::start(path_buf, self().pid);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -373,6 +378,22 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
 void on_exit(int status) {
   if (!g) return;
+  auth_trace::event(auth_trace::Stage::Exit, 0, static_cast<uint32_t>(status));
+  // PosterBoard restarts too quickly for a periodic host CPU sample to catch.
+  // Read its real lifetime CPU counters on abnormal exit, without changing its
+  // exit status, restart policy, resource limits or any guest state.
+  if ((status & 0x7f) &&
+      std::string_view(self().path) == "/Applications/PosterBoard.app/PosterBoard") {
+    struct rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+      auto millis = [](const timeval& t) -> long long {
+        return static_cast<long long>(t.tv_sec) * 1000 + t.tv_usec / 1000;
+      };
+      logf("NETFIX POSTER_EXIT pid=%d user_ms=%lld system_ms=%lld maxrss_kib=%ld",
+           self().pid, millis(usage.ru_utime), millis(usage.ru_stime),
+           static_cast<long>(usage.ru_maxrss));
+    }
+  }
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
   {
@@ -830,6 +851,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    trap::necp_reset(trap::NecpReset::Spawn);
   }
   // File actions.
   bool keep[1025] = {};
@@ -853,14 +875,26 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
             int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
             if (nfd >= 0 && nfd != fd) {
-              dup2(nfd, fd);
+              if (dup2(nfd, fd) >= 0) trap::net_fd_closed(fd);
               close(nfd);
             }
           }
           break;
         }
-        case 1: close(fd); break;                                      // CLOSE
-        case 2: { int nfd; memcpy(&nfd, act + 8, 4); dup2(fd, nfd); break; }  // DUP2
+        case 1: {  // CLOSE
+          if (fd >= 0) trap::net_fd_closed(fd);
+          close(fd);
+          break;
+        }
+        case 2: {  // DUP2
+          int nfd;
+          memcpy(&nfd, act + 8, 4);
+          if (dup2(fd, nfd) >= 0 && fd != nfd) {
+            trap::net_fd_closed(nfd);
+            trap::necp_duplicated(fd, nfd);
+          }
+          break;
+        }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
         case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
@@ -869,7 +903,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) close(fd);
+      if (!keep[fd] && fd != kLogFd) {
+        trap::net_fd_closed(fd);
+        close(fd);
+      }
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
@@ -879,6 +916,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (setexec) note_exec();
+  trap::necp_reset(trap::NecpReset::Exec);
   exec_image(gpath, argv, envp);
 }
 
@@ -945,6 +983,8 @@ trap::Sys fork() {
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;
   }
+  trap::necp_reset(trap::NecpReset::Fork);
+  if (auth_trace::active()) auth_trace::start(self().path, self().pid);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
@@ -969,6 +1009,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
+  trap::necp_reset(trap::NecpReset::Exec);
   exec_image(path_copy, argv, envp);
 }
 

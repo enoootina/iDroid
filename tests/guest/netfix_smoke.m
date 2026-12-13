@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Booted-system smoke probe. No credentials, account access, or custom TLS trust.
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#import <WebKit/WebKit.h>
+#import <UIKit/UIKit.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -208,6 +211,207 @@ static int https(NSString *url, BOOL endpointOnly) {
     printf("NETFIX %s host=%s ok=%d status=%ld error=%ld\n",endpointOnly?"auth-transport":"https",request.URL.host.UTF8String,ok,(long)status,(long)code);
     [session finishTasksAndInvalidate];
     return ok;
+}
+
+// Real public page download, not just HEAD. No identifiers, credentials,
+// private API calls, body contents, cookies or headers are logged.
+static int public_get(NSString *url) {
+    NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.URLCredentialStorage=nil;
+    cfg.URLCache=nil;
+    cfg.timeoutIntervalForRequest=15;
+    cfg.timeoutIntervalForResource=20;
+    NSURLSession *session=[NSURLSession sessionWithConfiguration:cfg];
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block NSInteger status=0, code=0;
+    __block NSUInteger bytes=0;
+    __block BOOL ok=NO, html=NO;
+    NSURLRequest *request=[NSURLRequest requestWithURL:[NSURL URLWithString:url]];
+    NSURLSessionDataTask *task=[session dataTaskWithRequest:request completionHandler:
+      ^(NSData *data, NSURLResponse *response, NSError *error) {
+        if([response isKindOfClass:NSHTTPURLResponse.class]) status=((NSHTTPURLResponse *)response).statusCode;
+        bytes=data.length;
+        code=error ? error.code : 0;
+        html=[response.MIMEType.lowercaseString isEqualToString:@"text/html"];
+        ok=!error && status>=200 && status<300 && bytes>0 && html &&
+            [response.URL.scheme.lowercaseString isEqualToString:@"https"];
+        dispatch_semaphore_signal(done);
+      }];
+    [task resume];
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC))) {
+        [session invalidateAndCancel];
+        printf("NETFIX public-get host=%s timeout\n",request.URL.host.UTF8String);
+        return 0;
+    }
+    printf("NETFIX public-get host=%s ok=%d status=%ld bytes=%lu html=%d error=%ld\n",
+           request.URL.host.UTF8String,ok,(long)status,(unsigned long)bytes,html,(long)code);
+    [session finishTasksAndInvalidate];
+    return ok;
+}
+
+// A unique synthetic item in this disposable CI guest, in its own access
+// group from netfix_smoke.entitlements. Never read or modify Apple Account
+// items, grant privileged entitlements, or bypass keychain access controls.
+static void keychain_probe(void) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        NSDictionary *query=@{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService:@"dev.netfix.ci.synthetic",
+            (__bridge id)kSecAttrAccount:NSUUID.UUID.UUIDString,
+            (__bridge id)kSecAttrAccessGroup:@"NETFIXCI01.dev.netfix.ci.smoke"};
+        NSData *value=[@"netfix-ci-test" dataUsingEncoding:NSUTF8StringEncoding];
+        NSMutableDictionary *add=[query mutableCopy];
+        add[(__bridge id)kSecValueData]=value;
+        OSStatus a=SecItemAdd((__bridge CFDictionaryRef)add,NULL);
+        printf("NETFIX keychain stage=add status=%d\n",(int)a);
+        if(a==errSecSuccess) {
+            NSMutableDictionary *read=[query mutableCopy];
+            read[(__bridge id)kSecReturnData]=@YES;
+            CFTypeRef result=NULL;
+            OSStatus b=SecItemCopyMatching((__bridge CFDictionaryRef)read,&result);
+            BOOL equal=b==errSecSuccess && result && [value isEqual:(__bridge id)result];
+            if(result) CFRelease(result);
+            OSStatus c=SecItemDelete((__bridge CFDictionaryRef)query);
+            printf("NETFIX keychain stage=read status=%d matched=%d\n",(int)b,equal);
+            printf("NETFIX keychain stage=delete status=%d\n",(int)c);
+            printf("NETFIX_KEYCHAIN %s\n",equal && c==errSecSuccess?"PASS":"FAIL");
+        } else if(a==errSecMissingEntitlement) {
+            puts("NETFIX_KEYCHAIN FAIL (own-group entitlement rejected)");
+        } else puts("NETFIX_KEYCHAIN FAIL");
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC)))
+        puts("NETFIX_KEYCHAIN UNVERIFIED (timeout)");
+}
+
+// Credential-free browser diagnostics. No account data, no authentication
+// submission, and no changes to TLS trust or browser security policy.
+@interface NetFixWebProbe : NSObject <WKNavigationDelegate>
+@property(nonatomic, copy) NSString *caseLabel;
+@property(nonatomic) NSTimeInterval began;
+@property(nonatomic) BOOL started;
+@property(nonatomic) BOOL committed;
+@property(nonatomic) BOOL finished;
+@property(nonatomic) BOOL failed;
+@property(nonatomic) NSInteger errorCode;
+- (void)note:(const char *)event;
+@end
+@implementation NetFixWebProbe
+- (void)note:(const char *)event {
+    // Fixed event names and monotonic elapsed time only, no URLs or page contents.
+    printf("NETFIX webkit-event case=%s event=%s elapsed_ms=%lld\n",
+           self.caseLabel.UTF8String,event,
+           (long long)((NSProcessInfo.processInfo.systemUptime-self.began)*1000));
+}
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if(!self.started) [self note:"start"];
+    self.started=YES;
+}
+- (void)webView:(WKWebView *)webView didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    [self note:"redirect"];
+}
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if(!self.committed) [self note:"commit"];
+    self.committed=YES;
+}
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if(!self.finished) [self note:"finish"];
+    self.finished=YES;
+}
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation; self.errorCode=error.code; self.failed=YES;
+    [self note:"fail"];
+}
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation; self.errorCode=error.code; self.failed=YES;
+    [self note:"fail-provisional"];
+}
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    (void)webView; self.failed=YES; self.errorCode=-1;
+    [self note:"content-terminated"];
+}
+@end
+
+static void webkit_spin(void) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+}
+
+static int webkit_page(BOOL local, const char *label) {
+    printf("NETFIX webkit case=%s stage=create\n",label);
+    WKWebViewConfiguration *config=[WKWebViewConfiguration new];
+    config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
+    WKWebView *view=[[WKWebView alloc] initWithFrame:CGRectMake(0,0,390,844) configuration:config];
+    NetFixWebProbe *probe=[NetFixWebProbe new];
+    probe.caseLabel=[NSString stringWithUTF8String:label];
+    probe.began=NSProcessInfo.processInfo.systemUptime;
+    view.navigationDelegate=probe;
+    WKNavigation *requested=nil;
+    if(local) {
+        requested=[view loadHTMLString:@"<!doctype html><html><body><form><input id='synthetic'><button type='button' id='check'>Check</button></form><script>document.getElementById('check').onclick=()=>document.body.dataset.result=document.getElementById('synthetic').value;</script></body></html>" baseURL:nil];
+    } else {
+        requested=[view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.icloud.com/"]]];
+    }
+    printf("NETFIX webkit-request case=%s accepted=%d\n",label,requested!=nil);
+    NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+30;
+    NSTimeInterval nextSample=NSProcessInfo.processInfo.systemUptime+5;
+    while(!probe.finished && !probe.failed && NSProcessInfo.processInfo.systemUptime<deadline) {
+        webkit_spin();
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(now>=nextSample && !probe.finished && !probe.failed) {
+            printf("NETFIX webkit-state case=%s elapsed_ms=%lld start=%d commit=%d loading=%d progress_pct=%d\n",
+                   label,(long long)((now-probe.began)*1000),probe.started,probe.committed,
+                   view.isLoading,(int)(view.estimatedProgress*100));
+            nextSample=now+10;
+        }
+    }
+    // Freeze the original verdict before any supplemental diagnostic.
+    BOOL navigationPassed=probe.finished && !probe.failed;
+    printf("NETFIX webkit case=%s stage=navigation finished=%d failed=%d error=%ld\n",
+           label,probe.finished,probe.failed,(long)probe.errorCode);
+    printf("NETFIX webkit-final case=%s start=%d commit=%d loading=%d progress_pct=%d\n",
+           label,probe.started,probe.committed,view.isLoading,(int)(view.estimatedProgress*100));
+    if(!navigationPassed) {
+        if(!probe.failed) {
+            // A separate, read-only, five-second diagnostic after the original timeout.
+            // Bits 0-1: DOM readiness (1 loading, 2 interactive, 3 complete);
+            // bit 2: body exists; bits 3-4: synthetic input and button exist.
+            // Neither late navigation success nor this result can pass the original test.
+            __block BOOL domDone=NO;
+            __block NSInteger domBits=-1, domError=0;
+            [view evaluateJavaScript:@"(function(){let r=document.readyState;return (r==='complete'?3:r==='interactive'?2:r==='loading'?1:0)+(document.body?4:0)+(document.getElementById('synthetic')?8:0)+(document.getElementById('check')?16:0);})()"
+                completionHandler:^(id value,NSError *error) {
+                    domError=error?error.code:0;
+                    if(!error && [value isKindOfClass:NSNumber.class]) domBits=[value integerValue];
+                    domDone=YES;
+                }];
+            NSTimeInterval diagDeadline=NSProcessInfo.processInfo.systemUptime+5;
+            while(!domDone && !probe.failed && NSProcessInfo.processInfo.systemUptime<diagDeadline) webkit_spin();
+            printf("NETFIX webkit-timeout-dom case=%s completed=%d bits=%ld error=%ld late_finish=%d\n",
+                   label,domDone,(long)domBits,(long)domError,probe.finished);
+        }
+        [view stopLoading]; view.navigationDelegate=nil; return 0;
+    }
+    NSString *js=local ?
+        @"(function(){let i=document.getElementById('synthetic');i.value='netfix-ci';document.getElementById('check').click();return document.body.dataset.result==='netfix-ci';})()" :
+        @"(function(){return document.readyState==='complete' && !!document.body && document.scripts.length>0;})()";
+    __block BOOL done=NO, ok=NO;
+    __block NSInteger errorCode=0;
+    [view evaluateJavaScript:js completionHandler:^(id value,NSError *error) {
+        errorCode=error?error.code:0;
+        ok=!error && [value isKindOfClass:NSNumber.class] && [value boolValue];
+        done=YES;
+    }];
+    deadline=NSProcessInfo.processInfo.systemUptime+15;
+    while(!done && !probe.failed && NSProcessInfo.processInfo.systemUptime<deadline) webkit_spin();
+    int success=done && ok && !probe.failed;
+    printf("NETFIX webkit case=%s stage=javascript completed=%d ok=%d error=%ld\n",
+           label,done,success,(long)errorCode);
+    [view stopLoading]; view.navigationDelegate=nil;
+    return success;
 }
 
 // Credential-free lookup in the normal mobile bootstrap namespace. This tests
@@ -549,9 +753,46 @@ static int activation_client(void) {
     return ok;
 }
 
+// Separate credential-free JavaScriptCore control: no WKWebView or network.
+// It runs in its own CI launchd job so a crash cannot hide the browser result.
+static int jsc_control(void) {
+    puts("NETFIX JSC_CONTROL stage=load");
+    void *lib=dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",RTLD_LAZY|RTLD_LOCAL);
+    if(!lib) { puts("NETFIX_JSC_CONTROL FAIL (load)"); return 1; }
+    typedef void *(*create_ctx_fn)(void *);
+    typedef void (*release_fn)(void *);
+    typedef void *(*create_str_fn)(const char *);
+    typedef const void *(*eval_fn)(void *,void *,void *,void *,int,const void **);
+    typedef double (*number_fn)(void *,const void *,const void **);
+    create_ctx_fn create=(create_ctx_fn)dlsym(lib,"JSGlobalContextCreate");
+    release_fn release=(release_fn)dlsym(lib,"JSGlobalContextRelease");
+    create_str_fn str=(create_str_fn)dlsym(lib,"JSStringCreateWithUTF8CString");
+    release_fn str_release=(release_fn)dlsym(lib,"JSStringRelease");
+    eval_fn eval=(eval_fn)dlsym(lib,"JSEvaluateScript");
+    number_fn number=(number_fn)dlsym(lib,"JSValueToNumber");
+    if(!create||!release||!str||!str_release||!eval||!number) {
+        puts("NETFIX_JSC_CONTROL FAIL (symbols)"); return 1;
+    }
+    puts("NETFIX JSC_CONTROL stage=context");
+    void *ctx=create(NULL);
+    if(!ctx) { puts("NETFIX_JSC_CONTROL FAIL (context)"); return 1; }
+    puts("NETFIX JSC_CONTROL stage=eval");
+    void *script=str("(()=>{let n=0;for(let i=0;i<1000;++i)n+=i;return n;})()");
+    if(!script) { release(ctx); puts("NETFIX_JSC_CONTROL FAIL (script)"); return 1; }
+    const void *error=NULL;
+    const void *value=eval(ctx,script,NULL,NULL,1,&error);
+    double result=(!error&&value)?number(ctx,value,&error):0;
+    int ok=!error && value && result==499500;
+    str_release(script);
+    release(ctx);
+    printf("NETFIX_JSC_CONTROL %s\n",ok?"PASS":"FAIL");
+    return !ok;
+}
+
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     if(argc==2 && !strcmp(argv[1],"activation-server")) return activation_server();
+    if(argc==2 && !strcmp(argv[1],"jsc-control")) return jsc_control();
     @autoreleasepool {
         // configd and mDNSResponder start asynchronously during a cold boot.
         sleep(20);
@@ -609,13 +850,56 @@ int main(int argc,char **argv) {
         int ak=account_service("com.apple.ak.auth.xpc");
         int aa=account_service("com.apple.aa.daemon.xpc");
         int setup=account_service("com.apple.appleidsetup.xpc");
-        int services=ak && aa && setup;
+        int push=account_service("com.apple.apsd");
+        printf("NETFIX_PUSH_LOOKUP %s\n",push?"PASS":"FAIL");
+        // The CI launcher supplies names from this firmware's original job
+        // definition. Only lookup: no credentials, CDP methods or trust changes.
+        int cdp_found=0, cdp_attempts=0;
+        if(argc>=3 && !strcmp(argv[1],"cdp-probe")) {
+            for(int i=2;i<argc && i<34 && !cdp_found;i++) {
+                if(strncmp(argv[i],"com.apple.cdp",13)) continue;
+                ++cdp_attempts;
+                cdp_found=account_service(argv[i]);
+            }
+        }
+        printf("NETFIX_CDP_LOOKUP %s attempts=%d\n",cdp_found?"PASS":cdp_attempts?"FAIL":"NOT_RUN",cdp_attempts);
+        // Lookup the genuine service only. Do not send authentication or
+        // device identity requests, generate credentials, or change trust.
+        int adid=account_service("com.apple.adid");
+        printf("NETFIX_ADID_LOOKUP %s\n",adid?"PASS":"FAIL");
+        int services=ak && aa && setup && push && adid;
         int web=https(@"https://www.icloud.com/",NO);
+        puts("NETFIX phase=auth-deep-diagnostics");
+        int icloudBody=public_get(@"https://www.icloud.com/");
+        int accountBody=public_get(@"https://account.apple.com/");
+        printf("NETFIX_PUBLIC_GET %s\n",icloudBody && accountBody?"PASS":"FAIL");
+        keychain_probe();
+        puts("NETFIX phase=webkit-credential-free");
+        int localForm=webkit_page(YES,"synthetic-form");
+        int publicPage=webkit_page(NO,"icloud-public");
+        // Supplemental warm local navigation isolates cold-start failures from
+        // loadHTMLString-specific ones. It does not replace the first attempt.
+        if(!localForm && publicPage) {
+            int warmLocal=webkit_page(YES,"synthetic-warm");
+            printf("NETFIX_WEBKIT_WARM_LOCAL %s\n",warmLocal?"PASS":"FAIL");
+        } else {
+            puts("NETFIX_WEBKIT_WARM_LOCAL NOT_RUN");
+        }
+        printf("NETFIX_WEBKIT_PROBE %s\n",localForm && publicPage?"PASS":"FAIL");
+        puts("NETFIX_WEBKIT_INTERACTIVE NOT_RUN (no real account submitted)");
         printf("NETFIX_AUTH_TRANSPORT %s\n",transport?"PASS":"FAIL");
         printf("NETFIX_AUTH_SERVICE_LOOKUP %s\n",services?"PASS":"UNVERIFIED");
+        // Supplemental Store diagnostics: public HTTPS and the actual service
+        // named in upstream iDroid #804/#1192. No credentials or privileged calls.
+        int storeService=account_service("com.apple.xpc.amsaccountsd");
+        int storeDNS=libc_and_tcp("itunes.apple.com");
+        int storeHTTPS=https(@"https://itunes.apple.com/",YES);
+        printf("NETFIX_STORE_SERVICE_LOOKUP %s\n",storeService?"PASS":"UNVERIFIED");
+        printf("NETFIX_STORE_TRANSPORT %s\n",storeDNS && storeHTTPS?"PASS":"FAIL");
+        puts("NETFIX_STORE_NATIVE_CATALOG NOT_RUN");
         printf("NETFIX_ICLOUD_WEB_HTTP %s\n",web?"PASS":"FAIL");
         printf("NETFIX_SIGNIN NOT_RUN (no credentials or interactive 2FA)\n");
-        int ok=activation && network && transport && services && web;
+        int ok=activation && network && transport && services && web && icloudBody && accountBody;
         printf("NETFIX_RESULT %s\n",ok?"PASS":"FAIL");
         return ok?0:1;
     }
