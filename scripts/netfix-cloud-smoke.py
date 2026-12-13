@@ -446,6 +446,7 @@ def main():
         auth_lookup_roles = set()
         probe_lookup_requests = set()
         probe_lookup_replies = set()
+        probe_account_events = deque(maxlen=32)
         runtime_catalog_count = 0
         auth_trace_pattern = re.compile(
             r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) "
@@ -476,6 +477,8 @@ def main():
                             if fields["stage"] == "request" and fields["state"] == "configured":
                                 auth_lookup_roles.add(fields["role"])
                             if fields["role"] == "probe" and fields["state"] == "configured":
+                                if service in account_services.values():
+                                    probe_account_events.append(safe_line)
                                 if fields["stage"] == "request":
                                     probe_lookup_requests.add(service)
                                 else:
@@ -672,6 +675,9 @@ def main():
             status = 1
         results.extend(auth_trace_events)
         results.extend(auth_lookup_events)
+        # Keep the actual known-service probe evidence even if the global
+        # tail has been filled by other daemons.
+        results.extend(probe_account_events)
         live_lookups = probe_lookup_requests & probe_lookup_replies & set(account_services.values())
         lookup_ok = bool(live_lookups) and runtime_catalog_count == len(catalog)
         results.append(f"NETFIX_AUTH_LOOKUP_GATE {'PASS' if lookup_ok else 'FAIL'} roles={len(auth_lookup_roles)} records={len(auth_lookup_events)} probe_matches={len(live_lookups)} catalog={runtime_catalog_count}/{len(catalog)}")

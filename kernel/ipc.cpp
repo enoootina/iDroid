@@ -2603,10 +2603,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                     if (!lookup) lookup = auth_lookup::match(d.data, d.size);
                   }
                 }
-                // Only routine 804 directed at the real bootstrap receiver.
-                // Match complete firmware catalog tokens if the typed parser
-                // could not recognize this firmware's XPC representation.
-                if (!lookup && peer_pid == 1 && a.id == 0x40000324u) {
+                // Both launchd lookup routines (207 and 804), directed at
+                // the real bootstrap receiver. Match only complete static
+                // catalog tokens if the typed parser cannot recognize them.
+                if (!lookup && peer_pid == 1 && auth_lookup::lookup_id(a.id)) {
                   bool ambiguous = false;
                   const auto* token = auth_lookup::catalog_token(m->body, m->body_len, ambiguous);
                   for (uint32_t j = 0; j < m->ndesc && j < 4 && !ambiguous; ++j) {

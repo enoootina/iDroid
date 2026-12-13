@@ -37,6 +37,11 @@ int main() {
   std::string large(4096,'x');
   large += "com.apple.cdp";
   check(!dependency(large.data(),large.size()),"bounded-input");
+  check(auth_lookup::lookup_id(1073742031u),"bootstrap-lookup-routine207");
+  check(auth_lookup::lookup_id(1073742628u),"xpc-lookup-routine804");
+  check(!auth_lookup::lookup_id(1073742030u) &&
+        !auth_lookup::lookup_id(1073742629u) &&
+        !auth_lookup::lookup_id(1200u),"lookup-excludes-other-routines");
   // Synthetic little-endian XPC fixtures; no real authentication payloads.
   auth_lookup::catalog = {{"com.apple.ak.auth.xpc",true},{"com.apple.cdp.daemon",false}};
   std::string wire;
@@ -79,6 +84,16 @@ int main() {
   check(!auth_lookup::error(wire.data(),wire.size()-1,err),"lookup-error-truncated");
   start("/usr/libexec/akd",10);
   int before=logs;
+  auth_lookup::request(1073742031u,7,service,true);
+  check(logs==before+1 && auth_lookup::pending.request==1073742031u &&
+        auth_lookup::pending.service==service,"lookup207-request");
+  before=logs;
+  auth_lookup::response(1,8,536870912u,nullptr,0,1);
+  check(logs==before && auth_lookup::pending.reply==7,"lookup207-wrong-reply-port");
+  auth_lookup::response(1,7,536870912u,nullptr,0,1);
+  check(logs==before+1 && auth_lookup::previous.service==service &&
+        auth_lookup::pending.reply==0,"lookup207-correlated-reply");
+  before=logs;
   for(unsigned i=0;i<kLimit+20;++i) event(Stage::Connect,98,36,4);
   check(logs-before==int(kLimit),"bounded-per-stage");
   before=logs;

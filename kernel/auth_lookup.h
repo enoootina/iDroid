@@ -106,7 +106,14 @@ inline const Service* match(const void* body, size_t len) {
   return valid_name(s) ? find(s) : nullptr;
 }
 
-// Conservative fallback for launchd routine 804: a unique, complete
+// XPC Mach message IDs observed in CI 131/132: bootstrap_look_up uses
+// routine 207 (0x400000cf), XPC mach-service lookup uses routine 804
+// (0x40000324). These are distinct from the old MIG bootstrap protocol.
+inline constexpr bool lookup_id(uint32_t id) {
+  return id == 0x400000cfu || id == 0x40000324u;
+}
+
+// Conservative fallback for launchd service lookups: a unique, complete
 // NUL-terminated static service token. It is not a decoded dictionary field.
 // Never scan ordinary XPC calls, emit message bytes or accept a prefix match.
 // Multiple different catalog names make the attribution ambiguous.
@@ -161,10 +168,10 @@ inline void request(uint32_t id, uint32_t reply, const Service* s, bool token_on
   auto role = auth_trace::active();
   if (!role) return;
   int32_t pid = auth_trace::g_pid.load(std::memory_order_relaxed);
-  if (!s && id != 0x40000324u) return;
+  if (!s && !lookup_id(id)) return;
   pending = {pid, reply, id, s, token_only};
-  // Keep the 804 lookup evidence even when its service cannot be recognized.
-  if ((s || id == 0x40000324u) && budget(lookup_count, 1024))
+  // Keep both lookup routines even when the service cannot be recognized.
+  if (budget(lookup_count, 1024))
     logf("NETFIX AUTH_LOOKUP role=%s pid=%d stage=request id=%u service=%s state=%s method=%s",
          role, pid, id, name(s), state(s), !s ? "unresolved" : token_only ? "catalog-token" : "typed-field");
 }
@@ -176,7 +183,7 @@ inline void response(int32_t sender, uint32_t local, uint32_t id,
   Lookup l = pending;
   pending = {};
   previous = l;
-  if ((!l.service && l.request != 0x40000324u) || !budget(lookup_count, 1024)) return;
+  if ((!l.service && !lookup_id(l.request)) || !budget(lookup_count, 1024)) return;
   int64_t status = 0;
   bool known = error(body, len, status);
   logf("NETFIX AUTH_LOOKUP role=%s pid=%d stage=reply id=%u request=%u service=%s state=%s method=%s error_known=%d error=%lld descriptors=%u",
