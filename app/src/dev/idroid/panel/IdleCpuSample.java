@@ -41,6 +41,7 @@ final class IdleCpuSample {
             case "chronod": case "dasd": case "assistantd": case "linkd": case "siriactionsd":
             case "runningboardd": case "Spotlight": case "akd": case "appstored":
             case "amsaccountsd": case "itunesstored": case "securityd": case "trustd":
+            case "mediaplaybackd": case "videocodecd":
                 return name;
             case "CalculatorWidge": case "WorldClockWidge": case "LauncherControl":
             case "BarcodeScannerW": return "control-widgets";

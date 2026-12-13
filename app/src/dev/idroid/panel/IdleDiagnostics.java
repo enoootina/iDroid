@@ -28,7 +28,8 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /**
- * Bounded, read-only host telemetry for the first ten minutes of a boot.
+ * Bounded host telemetry for the first ten minutes of a boot, with at most
+ * three existing ikernel debug-signal requests for a persistently hot media daemon.
  * Only own processes, bounded sanitized comm labels, numeric counters and host memory
  * totals are logged locally. No account data, arguments, or paths are collected here.
  * CPU is measured on surviving owned processes; short-lived processes can be missed.
@@ -38,6 +39,42 @@ final class IdleDiagnostics {
     private static final int INTERVAL_MS = 15000;
     private static final int SAMPLES = 40;
     private static final int TOP = 12;
+    // kernel/signals.h: kDumpSignal = 30 (SIGPWR), reserved by ikernel.
+    private static final int DUMP_SIGNAL = 30;
+    private static final int MEDIA_DUMPS = 3;
+
+    private static Map<Integer, IdleCpuSample> mediaThreads(int pid) {
+        Map<Integer, IdleCpuSample> result = new HashMap<>();
+        File[] entries = new File("/proc/" + pid + "/task").listFiles();
+        if (entries == null) return result;
+        for (File e : entries) {
+            try (BufferedReader r = new BufferedReader(new FileReader(new File(e, "stat")))) {
+                int tid = Integer.parseInt(e.getName());
+                IdleCpuSample sample = IdleCpuSample.parse(r.readLine());
+                if (sample != null) result.put(tid, sample);
+            } catch (IOException | RuntimeException x) {
+                // Thread exited or counters are unavailable.
+            }
+        }
+        return result;
+    }
+
+    private static boolean sampleMedia(int pid, IdleCpuSample expected) {
+        File dir = new File("/proc/" + pid);
+        try {
+            if (Os.stat(dir.getPath()).st_uid != android.os.Process.myUid()
+                    || !Os.readlink(new File(dir, "exe").getPath()).endsWith("/libikernel.so")) return false;
+            try (BufferedReader r = new BufferedReader(new FileReader(new File(dir, "stat")))) {
+                IdleCpuSample actual = IdleCpuSample.parse(r.readLine());
+                if (actual == null || actual.start != expected.start
+                        || !"mediaplaybackd".equals(actual.name)) return false;
+            }
+            Os.kill(pid, DUMP_SIGNAL);
+            return true;
+        } catch (ErrnoException | IOException | RuntimeException x) {
+            return false;
+        }
+    }
     private static final class Entry {
         final String role;
         final IdleCpuSample cpu;
@@ -93,10 +130,13 @@ final class IdleDiagnostics {
             if (!current(child, generation)) return;
             try (PrintWriter out = new PrintWriter(new FileOutputStream(new File(home, "idle-diagnostics.log")))) {
                 long hz = Os.sysconf(OsConstants._SC_CLK_TCK);
-                out.printf(Locale.ROOT, "NETFIX IDLE version=2 interval_ms=%d hz=%d cpu=survivors_percent_one_core battery=whole_device%n", INTERVAL_MS, hz);
+                out.printf(Locale.ROOT, "NETFIX IDLE version=3 interval_ms=%d hz=%d cpu=survivors_percent_one_core battery=whole_device%n", INTERVAL_MS, hz);
                 out.flush();
                 Map<Integer, Entry> prev = readProcesses();
                 long then = SystemClock.elapsedRealtime(), frames = DisplayLink.frames();
+                int mediaPid = -1, hotIntervals = 0, mediaDumps = 0;
+                long mediaStart = -1;
+                Map<Integer, IdleCpuSample> oldThreads = new HashMap<>();
                 for (int i = 0; i < SAMPLES; i++) {
                     Thread.sleep(INTERVAL_MS);
                     if (!current(child, generation)) break;
@@ -155,6 +195,55 @@ final class IdleDiagnostics {
                     out.printf(Locale.ROOT, "NETFIX IDLE_MEM available_kib=%d total_kib=%d threshold_kib=%d low_memory=%d new_or_changed=%d lost_or_changed=%d%n",
                             available, total, threshold, lowMemory, next.size() - matched, prev.size() - matched);
                     if (hz > 0 && elapsed > 0) {
+                        // Only the exact media role from this app's ikernel processes.
+                        // Correlate a bounded top-thread measurement with the kernel's PC samples.
+                        int hotPid = -1;
+                        Entry hotMedia = null;
+                        long hotTicks = -1;
+                        for (Map.Entry<Integer, Long> e : ranked) {
+                            Entry v = next.get(e.getKey());
+                            if ("mediaplaybackd".equals(v.role) && e.getValue() > hotTicks) {
+                                hotPid = e.getKey();
+                                hotMedia = v;
+                                hotTicks = e.getValue();
+                            }
+                        }
+                        double mediaCpu = 100000.0 * hotTicks / (hz * (double) elapsed);
+                        if (hotMedia != null && mediaCpu >= 80.0 && mediaDumps < MEDIA_DUMPS) {
+                            if (mediaPid != hotPid || mediaStart != hotMedia.cpu.start) {
+                                hotIntervals = 0;
+                                oldThreads.clear();
+                                mediaPid = hotPid;
+                                mediaStart = hotMedia.cpu.start;
+                            }
+                            Map<Integer, IdleCpuSample> threads = mediaThreads(hotPid);
+                            int hotTid = -1;
+                            long threadTicks = -1;
+                            for (Map.Entry<Integer, IdleCpuSample> t : threads.entrySet()) {
+                                long d = IdleCpuSample.delta(oldThreads.get(t.getKey()), t.getValue());
+                                if (d >= 0 && d > threadTicks) {
+                                    hotTid = t.getKey();
+                                    threadTicks = d;
+                                }
+                            }
+                            oldThreads = threads;
+                            hotIntervals++;
+                            if (hotIntervals >= 2 && current(child, generation)) {
+                                // Count attempts as well as successes; never keep signaling a failed target.
+                                mediaDumps++;
+                                boolean sent = sampleMedia(hotPid, hotMedia.cpu);
+                                out.printf(Locale.ROOT,
+                                        "NETFIX MEDIA_PROFILE sample=%d pid=%d top_tid=%d thread_pct=%.2f sent=%d%n",
+                                        i + 1, hotPid, hotTid,
+                                        threadTicks < 0 ? -1 : 100000.0 * threadTicks / (hz * (double) elapsed),
+                                        sent ? 1 : 0);
+                            }
+                        } else {
+                            hotIntervals = 0;
+                            mediaPid = -1;
+                            mediaStart = -1;
+                            oldThreads.clear();
+                        }
                         for (Map.Entry<String, Long> e : totals.entrySet()) {
                             double cpu = 100000.0 * e.getValue() / (hz * (double) elapsed);
                             out.printf(Locale.ROOT, "NETFIX IDLE_CPU role=%s pct=%.2f%n", e.getKey(), cpu);

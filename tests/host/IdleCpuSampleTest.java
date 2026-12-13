@@ -20,6 +20,7 @@ public final class IdleCpuSampleTest {
         check(IdleCpuSample.parse("broken") == null);
         check(IdleCpuSample.parse(stat("bad", -1, 0, 42)) == null);
         check(IdleCpuSample.guestRole("PosterBoard").equals("PosterBoard"));
+        check(IdleCpuSample.guestRole("mediaplaybackd").equals("mediaplaybackd"));
         check(IdleCpuSample.guestRole("CalculatorWidge").equals("control-widgets"));
         check(IdleCpuSample.guestRole("unknown app").equals("guest-other"));
         check(IdleCpuSample.safeComm("a b(c)\n").equals("a_b_c__"));

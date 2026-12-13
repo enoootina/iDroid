@@ -523,6 +523,8 @@ bool emulate_sysreg(ucontext_t* uc) {
 void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
   int saved = errno;
   int self = static_cast<int>(gettid());
+  const char* base = strrchr(g_exe_path, '/');
+  const bool media = strcmp(base ? base + 1 : g_exe_path, "mediaplaybackd") == 0;
   if (si->si_code == SI_USER) {
     int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     char buf[4096];
@@ -544,7 +546,19 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
   }
   ThreadHost* th = current_thread();
   ucontext_t* g = vm::in_guest(uc->uc_mcontext.pc) ? uc : th ? th->in_call : nullptr;
-  if (!g) {
+  if (media) {
+    // The Android support sampler uses the existing reserved debug signal
+    // for this daemon alone. Log only execution locations, never arguments,
+    // general-purpose registers, frame contents or account data.
+    if (!g) {
+      logf("NETFIX MEDIA_PC pid=%d tid=%d state=host", proc::self_pid(), self);
+    } else {
+      const auto& m = g->uc_mcontext;
+      logf("NETFIX MEDIA_PC pid=%d tid=%d state=%s pc=%#llx lr=%#llx",
+           proc::self_pid(), self, g == uc ? "guest" : "call",
+           (unsigned long long)m.pc, (unsigned long long)(m.regs[30] & 0xffffffffffull));
+    }
+  } else if (!g) {
     logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());
   } else {
     auto& m = g->uc_mcontext;
