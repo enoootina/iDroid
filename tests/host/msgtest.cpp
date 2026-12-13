@@ -64,6 +64,13 @@ namespace proc {
 Cred g_cred{};
 Cred& cred() { return g_cred; }
 int32_t asid() { return 100000; }
+// This isolated IPC harness has no process table or account service.
+// Satisfy the metadata tracer's dependencies without fabricating a peer.
+int32_t self_pid() { return ipc::pid_of_task(ipc::current_task()); }
+bool path_of(int32_t, char* out, size_t cap) {
+  if (cap) out[0] = '\0';
+  return false;
+}
 }  // namespace proc
 namespace trap {
 int32_t audit_auid_of(int32_t) { return -1; }
