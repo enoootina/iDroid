@@ -296,17 +296,60 @@ jobs:
         if: ${{ !cancelled() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure') }}
         shell: bash
         run: |
-          set +e
-          (ulimit -f 2048; timeout -k 5s 45s scripts/run.sh --log missing /usr/local/bin/netfix_auto_probe) > "$RUNNER_TEMP/netfix-auto-probe.log" 2>&1
-          rc=$?
-          set -e
-          python3 - "$rc" <<'PY'
-          import os, pathlib, re, sys
-          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"netfix-auto-probe.log"
-          raw=p.open("rb").read(1048576).decode("utf-8","replace")
+          # Run the already prepared guest directly. Do not apply a file-size
+          # ulimit to run.sh: its setup copies large binaries and writes firmware state.
+          # Cap captured output without changing the guest's resource limits.
+          python3 - <<'PY'
+          import os, pathlib, re, selectors, signal, subprocess, time
+          ws=pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          work=pathlib.Path(os.environ["IDROID_LOCAL_DIR"]).resolve()
+          root=work/"root"
+          kernel=ws/"build/android/ikernel"
+          binary=root/"usr/local/bin/netfix_auto_probe"
+          raw=bytearray()
+          limit=1048576
+          rc=126
+          capture="setup"
+          if work==ws/"work/local" and root.resolve()==root and kernel.is_file() and binary.is_file() and binary.resolve().is_relative_to(root):
+              proc=None
+              try:
+                  proc=subprocess.Popen([str(kernel),"--root",str(root),"--panel-port","0","--log","missing",
+                                         "/usr/local/bin/netfix_auto_probe"],
+                                        cwd=work,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+                  deadline=time.monotonic()+45
+                  capture="ok"
+                  with selectors.DefaultSelector() as sel:
+                      sel.register(proc.stdout,selectors.EVENT_READ)
+                      while True:
+                          remaining=deadline-time.monotonic()
+                          if remaining<=0 or not sel.select(remaining):
+                              capture="timeout"
+                              break
+                          chunk=os.read(proc.stdout.fileno(),min(65536,limit-len(raw)))
+                          if not chunk:
+                              break
+                          raw.extend(chunk)
+                          if len(raw)>=limit:
+                              capture="limit"
+                              break
+                  if capture=="ok":
+                      try:
+                          rc=proc.wait(timeout=max(0.1,deadline-time.monotonic()))
+                          if rc<0: rc=128-rc
+                      except subprocess.TimeoutExpired:
+                          capture="timeout"
+                  if capture=="timeout": rc=124
+                  elif capture=="limit": rc=125
+              except OSError:
+                  capture="launch-error"
+              finally:
+                  if proc is not None:
+                      try: os.killpg(proc.pid,signal.SIGKILL)
+                      except ProcessLookupError: pass
+                      proc.wait(timeout=5)
           rx=re.compile(r"NETFIX_AUTO name=[a-zA-Z0-9_]{1,48} status=-?\d{1,10} value=-?\d{1,19}")
-          lines=[line for line in raw.splitlines() if rx.fullmatch(line)][:100]
-          result=[f"NETFIX_AUTO_RUN exit={int(sys.argv[1])}"]+lines
+          lines=[line for line in raw.decode("utf-8","replace").splitlines() if rx.fullmatch(line)][:100]
+          result=[f"NETFIX_AUTO_RUN exit={rc}",f"NETFIX_AUTO_CAPTURE state={capture} lines={len(lines)}"]+lines
           pathlib.Path("netfix-auto-report.txt").write_text("\n".join(result)+"\n")
           print("\n".join(result))
           PY
@@ -502,8 +545,8 @@ jobs:
                       raise SystemExit("Disallowed diff path")
           path=pathlib.Path(os.environ["RUNNER_TEMP"])/"netfix-proposal.diff"
           path.write_text(patch.rstrip("\n")+"\n",encoding="utf-8")
-          subprocess.run(["git","apply","--index","--check",str(path)],check=True)
-          subprocess.run(["git","apply","--index",str(path)],check=True)
+          subprocess.run(["git","apply","--recount","--index","--check",str(path)],check=True)
+          subprocess.run(["git","apply","--recount","--index",str(path)],check=True)
           names=subprocess.check_output(["git","diff","--cached","--name-only","-z"]).decode().split("\0")
           names=[n for n in names if n]
           if not names or not set(names)<=allowed or len(names)>4:
