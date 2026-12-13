@@ -852,6 +852,17 @@ int main(int argc,char **argv) {
         int setup=account_service("com.apple.appleidsetup.xpc");
         int push=account_service("com.apple.apsd");
         printf("NETFIX_PUSH_LOOKUP %s\n",push?"PASS":"FAIL");
+        // The CI launcher supplies names from this firmware's original job
+        // definition. Only lookup: no credentials, CDP methods or trust changes.
+        int cdp_found=0, cdp_attempts=0;
+        if(argc>=3 && !strcmp(argv[1],"cdp-probe")) {
+            for(int i=2;i<argc && i<34 && !cdp_found;i++) {
+                if(strncmp(argv[i],"com.apple.cdp",13)) continue;
+                ++cdp_attempts;
+                cdp_found=account_service(argv[i]);
+            }
+        }
+        printf("NETFIX_CDP_LOOKUP %s attempts=%d\n",cdp_found?"PASS":cdp_attempts?"FAIL":"NOT_RUN",cdp_attempts);
         int services=ak && aa && setup && push;
         int web=https(@"https://www.icloud.com/",NO);
         puts("NETFIX phase=auth-deep-diagnostics");

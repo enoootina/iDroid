@@ -267,7 +267,7 @@ def main():
     required = {"dev.idroid.dns", "com.apple.configd", "com.apple.akd",
                 "com.apple.appleaccountd", "com.apple.appleidsetupd",
                 "com.apple.amsaccountsd", "com.apple.appstored",
-                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd"}
+                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd"}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -293,6 +293,24 @@ def main():
     if by_label["com.apple.apsd"] != expected_push:
         raise SystemExit("NETFIX Push job differs from on-demand original")
     print("NETFIX_PUSH_CONFIG PASS", flush=True)
+    # Derive the probe's public bootstrap service names from this actual
+    # firmware, rather than assuming a private service name from another OS.
+    original_cdp = [j for j in original_jobs.values()
+                    if isinstance(j, dict) and j.get("Label") == "com.apple.cdpd"]
+    if len(original_cdp) != 1:
+        raise SystemExit("NETFIX original CDP job unavailable")
+    expected_cdp = {k: v for k, v in original_cdp[0].items()
+                    if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+    if by_label["com.apple.cdpd"] != expected_cdp:
+        raise SystemExit("NETFIX CDP job differs from on-demand original")
+    mach = expected_cdp.get("MachServices", {})
+    if not isinstance(mach, dict):
+        raise SystemExit("NETFIX CDP MachServices invalid")
+    cdp_services = sorted(k for k in mach
+                          if isinstance(k, str) and re.fullmatch(r"com\.apple\.cdp[A-Za-z0-9._-]{0,112}", k))
+    if not cdp_services or len(cdp_services) > 32:
+        raise SystemExit("NETFIX CDP service names unavailable or unexpected")
+    print(f"NETFIX_CDP_CONFIG PASS services={len(cdp_services)}", flush=True)
     disabled_file = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
     disabled = plistlib.loads(disabled_file.read_bytes())
     blocked = sorted(label for label in required if disabled.get(label) is True)
@@ -312,7 +330,7 @@ def main():
             job["StandardErrorPath"] = "/private/var/tmp/netfix-dns-service.log"
     jobs[key] = {"Label": "dev.netfix.smoke", "UserName": "mobile",
                  "RunAtLoad": True, "POSIXSpawnType": "Interactive",
-                 "ProgramArguments": ["/usr/local/bin/netfix_smoke"],
+                 "ProgramArguments": ["/usr/local/bin/netfix_smoke", "cdp-probe", *cdp_services],
                  "StandardOutPath": "/private/var/tmp/netfix-smoke.log",
                  "StandardErrorPath": "/private/var/tmp/netfix-smoke.log"}
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -429,6 +447,10 @@ def main():
         push_peers = set()
         push_exits = set()
         push_events = deque(maxlen=80)
+        cdp_pids = set()
+        cdp_exits = set()
+        cdp_peers = set()
+        cdp_events = deque(maxlen=100)
         if trace.is_file():
             with trace.open(errors="replace") as stream:
                 for line in stream:
@@ -449,6 +471,16 @@ def main():
                             push_peers.add(fields["pid"])
                         if role == "apsd" or target in ("apsd", "push"):
                             push_events.append(entry)
+                        if role == "cdpd" and stage == "start":
+                            cdp_pids.add(fields["pid"])
+                        if role == "cdpd" and stage == "exit":
+                            cdp_exits.add(fields["pid"])
+                        if stage == "peer" and role in account_roles and target == "cdpd":
+                            cdp_peers.add(fields["detail"])
+                        if stage == "peer" and role == "cdpd" and target in account_roles:
+                            cdp_peers.add(fields["pid"])
+                        if role == "cdpd" or target in ("cdpd", "cdp"):
+                            cdp_events.append(entry)
                         if "role=probe " in entry:
                             auth_trace_probe_stages.add(entry.split("stage=",1)[1].split(" ",1)[0])
                     match = pattern.search(line)
@@ -614,6 +646,18 @@ def main():
         push_active = bool((push_pids & push_peers) - push_exits)
         results.append(f"NETFIX_PUSH_RUNTIME {'PASS' if push_active else 'FAIL'} starts={len(push_pids)} peers={len(push_peers)} exits={len(push_exits)}")
         if not push_active:
+            status = 1
+        # A bootstrap lookup is not a successful authentication. Require
+        # evidence of the original daemon starting and surviving the smoke.
+        # Report account IPC separately: the credential-free probe may not
+        # exercise the account-dependent operations on every boot.
+        results.extend(cdp_events)
+        cdp_live = cdp_pids - cdp_exits
+        cdp_lookup = any(line.startswith("NETFIX_CDP_LOOKUP PASS ") for line in results)
+        cdp_ok = bool(cdp_live) and cdp_lookup
+        results.append(f"NETFIX_CDP_RUNTIME {'PASS' if cdp_ok else 'FAIL'} starts={len(cdp_pids)} peers={len(cdp_peers)} exits={len(cdp_exits)}")
+        results.append(f"NETFIX_CDP_ACCOUNT_IPC {'OBSERVED' if cdp_live & cdp_peers else 'NOT_OBSERVED'}")
+        if not cdp_ok:
             status = 1
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
