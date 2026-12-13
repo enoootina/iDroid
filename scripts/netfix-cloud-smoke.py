@@ -272,7 +272,8 @@ def main():
         with (work / "netfix-boot.log").open("wb") as boot:
             proc = subprocess.Popen([str(kernel), "--root", str(root),
                                      "--panel-port", "0",
-                                     "--log", "missing,load",
+                                     "--log", "missing,load,vm",
+                                     "--only", "com.apple.WebKit.WebContent,WebContent,netfix_smoke",
                                      "--guest-env", "CA_DISABLE_ASYNCHRONOUS=1",
                                      "/sbin/launchd"],
                                     cwd=work, stdout=boot, stderr=subprocess.STDOUT,
@@ -328,6 +329,9 @@ def main():
         trace = work / "netfix-boot.log"
         pattern = re.compile(r"NETFIX MDNS op=[a-z]+ fd=-?\d+ level=-?\d+ option=-?\d+ errno=-?\d+")
         fp_pattern = re.compile(r"NETFIX FILEPORT role=(?:launchd|mdns|probe) stage=[a-z]+ value=-?\d+ errno=-?\d+ kind=\d+")
+        vm_pattern = re.compile(r"NETFIX VM_MAP pid=\d+ size=\d+ mask=\d+ flags=\d+ prot=-?\d+ result=\d+ reason=(?:empty|range_limit|no_space|bad_address|outside|occupied|host_mmap|ok)")
+        vm_events = []
+        vm_count = 0
         fp_events = []
         events = []
         if trace.is_file():
@@ -336,6 +340,12 @@ def main():
                     match = pattern.search(line)
                     if match and len(events) < 480:
                         events.append(match.group(0))
+                    vm_match = vm_pattern.fullmatch(line.strip())
+                    if vm_match:
+                        vm_count += 1
+                        vm_events.append(vm_match.group(0))
+                        if len(vm_events) > 240:
+                            del vm_events[0]
                     fp_match = fp_pattern.search(line)
                     if fp_match and len(fp_events) < 480:
                         fp_events.append(fp_match.group(0))
@@ -476,6 +486,8 @@ def main():
         results.extend(events)
         results.append("NETFIX FILEPORT captured_events=" + str(len(fp_events)))
         results.extend(fp_events)
+        results.append(f"NETFIX VM_MAP captured_events={len(vm_events)} total={vm_count}")
+        results.extend(vm_events)
         if activation_output.is_file():
             activation_lines = [line for line in activation_output.read_text(errors="replace").splitlines()
                                 if line.startswith("NETFIX activation server ")]

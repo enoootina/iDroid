@@ -16,6 +16,7 @@
 
 #include "log.h"
 #include "memobj.h"
+#include "proc.h"
 #include "shm.h"
 
 namespace idroid::vm {
@@ -304,8 +305,19 @@ bool is_heap_tag(uint32_t tag) {
 }
 
 int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, int prot) {
+  // Opt-in diagnostics: report only numeric request metadata, never addresses.
+  // Large successful allocations and all failures in the selected process are useful
+  // for distinguishing exhaustion from the emulator's range policy.
+  auto outcome = [&](int rc, const char* reason) {
+    if (rc || size >= (1ull << 30)) {
+      ILOG(kVm, "NETFIX VM_MAP pid=%d size=%llu mask=%llu flags=%u prot=%d result=%d reason=%s",
+           proc::self_pid(), (unsigned long long)size, (unsigned long long)mask,
+           flags, prot, rc, reason);
+    }
+    return rc;
+  };
   uint64_t len = round_up(size);
-  if (!len) return 4;  // KERN_INVALID_ARGUMENT
+  if (!len) return outcome(4, "empty");  // KERN_INVALID_ARGUMENT
   uint64_t addr = *addr_io;
   uint64_t align = kPage;
   if (mask >= kPage) align = mask + 1;
@@ -316,25 +328,25 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     addr = allocate(len, hint, align);
     if (addr && (addr < lo || addr + len > hi)) {  // spilled out of its range
       mark(addr, len, false);
-      addr = 0;
+      return outcome(3, "range_limit");
     }
-    if (!addr) return 3;  // KERN_NO_SPACE
+    if (!addr) return outcome(3, "no_space");  // KERN_NO_SPACE
   } else if (addr < kGuestLo || (addr & (kPage - 1))) {
-    return 1;  // KERN_INVALID_ADDRESS
+    return outcome(1, "bad_address");  // KERN_INVALID_ADDRESS
   } else if (!range_in_guest(addr, len)) {
-    return 3;  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
+    return outcome(3, "outside");  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
   } else if (!(flags & 0x4000) && !is_free(addr, len)) {
-    return 3;
+    return outcome(3, "occupied");
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
   if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
-    return 3;
+    return outcome(3, "host_mmap");
   mark(addr, len, true);
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,
        (unsigned long long)len, flags, prot);
-  return 0;
+  return outcome(0, "ok");
 }
 
 int protect(uint64_t a, uint64_t size, int prot) {
