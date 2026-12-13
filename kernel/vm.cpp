@@ -350,12 +350,19 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
 }
 
 int protect(uint64_t a, uint64_t size, int prot) {
+  auto outcome = [&](int rc) {
+    if (rc || size >= (1ull << 20) || (prot & PROT_EXEC)) {
+      ILOG(kVm, "NETFIX VM_PROTECT pid=%d api=mach size=%llu prot=%d result=%d",
+           proc::self_pid(), (unsigned long long)size, prot, rc);
+    }
+    return rc;
+  };
   uint64_t addr = round_down(a), len = round_up(a + size - addr);
-  if (!len) return 0;
-  if (!range_in_guest(addr, len)) return 1;
+  if (!len) return outcome(0);
+  if (!range_in_guest(addr, len)) return outcome(1);
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   memobj::on_protect(addr, len, prot);
-  return mprotect(reinterpret_cast<void*>(addr), len, prot) == 0 ? 0 : 2;  // KERN_PROTECTION_FAILURE
+  return outcome(mprotect(reinterpret_cast<void*>(addr), len, prot) == 0 ? 0 : 2);  // KERN_PROTECTION_FAILURE
 }
 
 int deallocate(uint64_t a, uint64_t size) {

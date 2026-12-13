@@ -1510,7 +1510,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::fail(d::ENOTTY_);
     }
 
-    case B_mmap: return do_mmap(a);
+    case B_mmap: {
+      Sys r = do_mmap(a);
+      if (r.err || a[1] >= (1ull << 20) || (a[3] & d::MAP_JIT_)) {
+        ILOG(kVm, "NETFIX VM_BSD pid=%d size=%llu flags=%u prot=%d result=%d",
+             proc::self_pid(), (unsigned long long)a[1], static_cast<unsigned>(a[3]),
+             linux_prot(a[2]), r.err);
+      }
+      return r;
+    }
     case B_munmap: {
       uint64_t addr = a[0], len = vm::round_up(a[1]);
       if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
@@ -1519,11 +1527,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_mprotect: {
       uint64_t addr = vm::round_down(a[0]), len = vm::round_up(a[0] + a[1] - addr);
-      if (!vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
       int prot = linux_prot(a[2]);
+      auto outcome = [&](Sys r) {
+        if (r.err || a[1] >= (1ull << 20) || (prot & PROT_EXEC)) {
+          ILOG(kVm, "NETFIX VM_PROTECT pid=%d api=bsd size=%llu prot=%d result=%d",
+               proc::self_pid(), (unsigned long long)a[1], prot, r.err);
+        }
+        return r;
+      };
+      if (!vm::range_in_guest(addr, len)) return outcome(Sys::fail(d::EINVAL_));
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
-      return host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+      return outcome(host(mprotect(reinterpret_cast<void*>(addr), len, prot)));
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """CI-only booted iOS smoke test. Never touches a phone or uploads firmware."""
+from collections import deque
 import os
 import pathlib
 import plistlib
@@ -148,15 +149,21 @@ def cache_code_locations(root, offsets, assert_args=()):
             if not word or struct.unpack("<I",word)[0] != (0xd4200000 | (0xbb08<<5)):
                 continue
             if not 0 < line_no <= 100000:
+                result.append(f"NETFIX WTF_ASSERT_DECODE pid={pid} status=invalid-line")
                 continue
             source_ptr &= 0x0000007fffffffff
             raw=vmread(source_ptr,256)
             if not raw or b"\0" not in raw:
+                result.append(f"NETFIX WTF_ASSERT_DECODE pid={pid} status=no-cache-string")
                 continue
             source=raw.split(b"\0",1)[0].decode("ascii","replace")
             match=re.search(r"(?:^|/)(?:JavaScriptCore|WTF|WebKit|bmalloc)/(?:[A-Za-z0-9_.+-]+/)*([A-Za-z0-9_+-]+\.(?:cpp|h|c|mm))$",source)
+            if not match:
+                match=re.fullmatch(r"([A-Za-z0-9_+-]{1,100}\.(?:cpp|h|c|mm))",source)
             if match:
                 result.append(f"NETFIX WTF_ASSERT_SOURCE pid={pid} file={match[1]} line={line_no} attribution=best-effort")
+            else:
+                result.append(f"NETFIX WTF_ASSERT_DECODE pid={pid} status=unrecognized-source")
         return result or ["NETFIX CACHEMAP unavailable=no-resolved-offsets"]
     except (OSError,ValueError,struct.error):
         return ["NETFIX CACHEMAP unavailable=invalid-layout"]
@@ -332,6 +339,9 @@ def main():
         vm_pattern = re.compile(r"NETFIX VM_MAP pid=\d+ size=\d+ mask=\d+ flags=\d+ prot=-?\d+ result=\d+ reason=(?:empty|range_limit|no_space|bad_address|outside|occupied|host_mmap|ok)")
         vm_events = []
         vm_count = 0
+        vm_extra_pattern = re.compile(r"NETFIX (?:VM_BSD pid=(\d+) size=\d+ flags=\d+ prot=-?\d+ result=\d+|VM_PROTECT pid=(\d+) api=(?:bsd|mach) size=\d+ prot=-?\d+ result=\d+)")
+        vm_extra = {}
+        vm_extra_count = 0
         fp_events = []
         events = []
         if trace.is_file():
@@ -346,6 +356,12 @@ def main():
                         vm_events.append(vm_match.group(0))
                         if len(vm_events) > 240:
                             del vm_events[0]
+                    extra = vm_extra_pattern.fullmatch(line.strip())
+                    if extra:
+                        vm_extra_count += 1
+                        pid = int(extra[1] or extra[2])
+                        if pid in vm_extra or len(vm_extra) < 16:
+                            vm_extra.setdefault(pid, deque(maxlen=120)).append(extra.group(0))
                     fp_match = fp_pattern.search(line)
                     if fp_match and len(fp_events) < 480:
                         fp_events.append(fp_match.group(0))
@@ -479,6 +495,7 @@ def main():
         results.extend(details[:160])
         crash_offsets = {int(m, 16) for line in details for m in re.findall(r"(?:pc_offset|lr_offset|offset)=(0x[0-9a-fA-F]+)", line)}
         if crash_offsets:
+            results.append(f"NETFIX WTF_ASSERT candidates={len(assert_args)}")
             results.extend(cache_code_locations(root, crash_offsets, assert_args))
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
@@ -488,6 +505,9 @@ def main():
         results.extend(fp_events)
         results.append(f"NETFIX VM_MAP captured_events={len(vm_events)} total={vm_count}")
         results.extend(vm_events)
+        results.append(f"NETFIX VM_EXTRA captured_events={sum(map(len,vm_extra.values()))} total={vm_extra_count}")
+        for pid in sorted(vm_extra):
+            results.extend(vm_extra[pid])
         if activation_output.is_file():
             activation_lines = [line for line in activation_output.read_text(errors="replace").splitlines()
                                 if line.startswith("NETFIX activation server ")]
