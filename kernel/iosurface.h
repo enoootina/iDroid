@@ -20,6 +20,9 @@ struct Plane {
   uint64_t width, height, offset, bytes_per_row, size;
   uint16_t bytes_per_element;
   uint8_t element_width, element_height;
+  // Extended borders: the storage starts at base, visible pixels at offset.
+  uint64_t base = 0;
+  bool has_base = false;
 };
 
 // The creation properties that decide a surface's layout (0: derive it).
@@ -29,6 +32,7 @@ struct Props {
   uint16_t bytes_per_element;
   uint8_t element_width, element_height;
   Plane planes[4];
+  uint64_t offset = 0;  // visible origin of a non-planar surface
 };
 
 // Creates the shared table (first process, before any fork).

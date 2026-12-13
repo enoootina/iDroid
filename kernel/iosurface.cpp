@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "iosurface.h"
+#include "iosurface_layout.h"
 
 #include <mutex>
 #include <new>
@@ -117,74 +118,6 @@ bool local(uint32_t id, Local* out) {
   return false;
 }
 
-uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
-
-// IOSurface reports dimensions in pixels, even when one element stores a tile.
-bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
-                 uint64_t& stride, uint64_t& size) {
-  const uint64_t columns = width / ew + (width % ew != 0);
-  const uint64_t rows = height / eh + (height % eh != 0);
-  if (!stride) {
-    uint64_t row_bytes;
-    if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
-    stride = align(row_bytes, 64);
-  }
-  uint64_t extent;
-  if (__builtin_mul_overflow(rows, stride, &extent)) return false;
-  if (!size) size = extent;
-  return extent <= size;
-}
-
-// Fills in what the creator left out, the way IOSurface derives it.
-bool layout(Props& p) {
-  if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
-  if (!p.element_width) p.element_width = 1;
-  if (!p.element_height) p.element_height = 1;
-  bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
-                  p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
-  if (biplanar && !p.plane_count) {
-    bool ten = (p.pixel_format >> 24) == 'x';
-    p.plane_count = 2;
-    p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
-    p.planes[1] = {(p.width + 1) / 2, (p.height + 1) / 2, 0, 0, 0, static_cast<uint16_t>(ten ? 4 : 2), 1, 1};
-  }
-  if (p.plane_count > 4) return false;
-  if (p.plane_count) {
-    uint64_t at = 0;
-    for (uint32_t i = 0; i < p.plane_count; ++i) {
-      Plane& pl = p.planes[i];
-      if (!pl.element_width) pl.element_width = 1;
-      if (!pl.element_height) pl.element_height = 1;
-      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
-      if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       pl.bytes_per_row, pl.size)) return false;
-      if (!pl.offset && i) pl.offset = align(at, 64);
-      if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
-      at = std::max(at, pl.offset + pl.size);
-    }
-    if (!p.alloc_size) p.alloc_size = at;
-    if (p.alloc_size < at) return false;
-    if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
-    if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
-  } else {
-    if (!p.bytes_per_element) {
-      switch (p.pixel_format) {
-        case 0x4c303038: case 0x41303038: p.bytes_per_element = 1; break;  // L008 A008
-        case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L00h L016 2C08
-        case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;  // 2C0f RGhA
-        case 0x52476641: p.bytes_per_element = 16; break;  // RGfA
-        default: p.bytes_per_element = 4;
-      }
-    }
-    if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
-                     p.bytes_per_row, p.alloc_size)) return false;
-  }
-  if (!p.alloc_size) p.alloc_size = vm::kPage;
-  if (p.alloc_size > (1ull << 31)) return false;
-  p.alloc_size = vm::round_up(p.alloc_size);
-  return true;
-}
-
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
 bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
@@ -290,7 +223,7 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   u64(0x28, p.width);
   u64(0x30, p.height);
   u64(0x38, p.bytes_per_row);
-  u64(0x40, 0);  // offset
+  u64(0x40, p.offset);
   u32(0x48, p.pixel_format);
   u32(0x58, p.plane_count);
   u16(0x60, p.bytes_per_element);
@@ -303,6 +236,7 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
     const Plane& pl = p.planes[i];
     u64(o + 0x00, pl.width);
     u64(o + 0x08, pl.height);
+    u64(o + 0x10, pl.base);
     u64(o + 0x18, pl.offset);
     u64(o + 0x20, pl.bytes_per_row);
     u64(o + 0x28, pl.size);

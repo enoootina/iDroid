@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strings"
 
 	"github.com/blacktop/go-plist"
 )
@@ -15,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v11-netfix-store1\n"
+const launchdPruneVersion = "p1-2-v12-netfix-adid1\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -139,11 +141,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.sirittsd",
 	"com.apple.corespeechd",
 	"com.apple.generativeexperiencesd",
-	"com.apple.siriactionsd",
 	"com.apple.ospredictiond",
 	"com.apple.intelligentroutingd",
 	"com.apple.milod",
-	"com.apple.linkd",
 
 	// Cellular / Telephony / FaceTime / iMessage / Voicemail.
 	"com.apple.CommCenter",
@@ -160,15 +160,12 @@ var launchdDisabledLabels = []string{
 
 	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
 	"com.apple.cloudd",
-	"com.apple.apsd",
 	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
-	"com.apple.cdpd",
 	"com.apple.ind",
 	"com.apple.followupd",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
-	"com.apple.adid",
 	"com.apple.amsengagementd",
 	"com.apple.bookassetd",
 	"com.apple.watchlistd",
@@ -286,6 +283,19 @@ var launchdReenabledLabels = []string{
 	"com.apple.akd",
 	"com.apple.appleaccountd",
 	"com.apple.appleidsetupd",
+	// NetFix device trace a9554ef: akd, appleidsetupd and appleaccountd
+	// repeatedly look up Push and get IPC failures. Restore the original job
+	// on demand, without changing its executable, entitlements or credentials.
+	"com.apple.apsd",
+	// Device 2b51025: after Push IPC was restored, akd and appleaccountd
+	// still looked up CDP services while cdpd was pruned. Restore the real
+	// firmware job on demand; do not change its trust or security decisions.
+	"com.apple.cdpd",
+	// Device b9d2b7d: all 12 AuthKit MACH_SEND_INVALID_DEST events
+	// immediately followed unsuccessful lookups of this pruned service.
+	// Restore only the original firmware job on demand. No changes to
+	// its executable, credentials, entitlements or security decisions.
+	"com.apple.adid",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -298,6 +308,10 @@ var launchdReenabledLabels = []string{
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
 	"com.apple.photoanalysisd",
+	// Upstream iDroid #1113 (527da265): Control widgets need these App Intents
+	// services to construct CHSIntentReference. Keep both on demand.
+	"com.apple.siriactionsd",
+	"com.apple.linkd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -637,5 +651,162 @@ func jobCmd(args []string) error {
 	if err := refreshWatchCachePatches(*root); err != nil {
 		return err
 	}
-	return ensureOwnJobs(*root)
+	if err := ensureOwnJobs(*root); err != nil {
+		return err
+	}
+	if !isWatch(*root) {
+		reportNetFixAccountJobs(*root)
+		writeNetFixServiceCatalog(*root)
+	}
+	return nil
+}
+
+// reportNetFixAccountJobs reads only the installed job definitions and disabled
+// overrides. No account data, arguments, endpoints, or secrets are exported.
+// A job in this report is not evidence that launchd has successfully started it.
+func reportNetFixAccountJobs(root string) {
+	var doc map[string]any
+	cache, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+	if err != nil {
+		fmt.Println("NETFIX ACCOUNT_JOBS status=cache-unavailable")
+		return
+	}
+	if _, err := plist.Unmarshal(cache, &doc); err != nil {
+		fmt.Println("NETFIX ACCOUNT_JOBS status=cache-invalid")
+		return
+	}
+	jobs, ok := doc["LaunchDaemons"].(map[string]any)
+	if !ok {
+		fmt.Println("NETFIX ACCOUNT_JOBS status=jobs-unavailable")
+		return
+	}
+	var overrides map[string]any
+	raw, err := os.ReadFile(filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist"))
+	if err == nil {
+		if _, err = plist.Unmarshal(raw, &overrides); err != nil {
+			overrides = nil
+		}
+	}
+	for _, label := range []string{
+		"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd",
+		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
+		"com.apple.jetpackassetd", "com.apple.accountsd", "com.apple.securityd",
+		"com.apple.trustd", "com.apple.nsurlsessiond", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
+		"com.apple.chronod", "com.apple.dasd", "com.apple.assistantd",
+		"com.apple.siriactionsd", "com.apple.linkd",
+	} {
+		present, services, eager := false, 0, false
+		for _, rawJob := range jobs {
+			job, ok := rawJob.(map[string]any)
+			if !ok || job["Label"] != label {
+				continue
+			}
+			present = true
+			eager, _ = job["RunAtLoad"].(bool)
+			if mach, ok := job["MachServices"].(map[string]any); ok {
+				services = len(mach)
+			}
+			break
+		}
+		override := "unknown"
+		if overrides != nil {
+			if value, exists := overrides[label]; !exists {
+				override = "absent"
+			} else if disabled, ok := value.(bool); ok {
+				if disabled {
+					override = "disabled"
+				} else {
+					override = "enabled"
+				}
+			}
+		}
+		switch label {
+		case "com.apple.chronod", "com.apple.dasd", "com.apple.assistantd", "com.apple.siriactionsd", "com.apple.linkd":
+			fmt.Printf("NETFIX UI_JOB label=%s present=%t mach_services=%d override=%s run_at_load=%t\n", label, present, services, override, eager)
+		default:
+			fmt.Printf("NETFIX ACCOUNT_JOB label=%s present=%t mach_services=%d override=%s\n", label, present, services, override)
+		}
+	}
+}
+
+
+// Diagnostic allowlist: only static MachServices from firmware job definitions.
+// The file is outside the guest root, and contains neither account nor device data.
+// Do not fail a boot merely because the diagnostic catalog is unavailable.
+func writeNetFixServiceCatalog(root string) {
+	dst := filepath.Join(root, "..", "netfix-auth-services.tsv")
+	// Never use a stale catalog after a failed migration.
+	_ = os.Remove(dst)
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	readJobs := func(name string) (map[string]any, error) {
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			return nil, err
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return nil, err
+		}
+		jobs, ok := doc["LaunchDaemons"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("no LaunchDaemons")
+		}
+		return jobs, nil
+	}
+	original, e1 := readJobs(cache + ".orig")
+	current, e2 := readJobs(cache)
+	if e1 != nil || e2 != nil {
+		fmt.Println("NETFIX AUTH_CATALOG unavailable")
+		return
+	}
+	valid := func(s string) bool {
+		if !strings.HasPrefix(s, "com.apple.") || len(s) > 160 {
+			return false
+		}
+		for _, c := range s {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	services := map[string]string{}
+	add := func(jobs map[string]any, state string) {
+		for _, v := range jobs {
+			j, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			m, ok := j["MachServices"].(map[string]any)
+			if !ok {
+				continue
+			}
+			for name := range m {
+				if valid(name) && (state == "pruned" || services[name] != "") {
+					services[name] = state
+				}
+			}
+		}
+	}
+	add(original, "pruned")
+	add(current, "configured")
+	if len(services) == 0 || len(services) > 16384 {
+		fmt.Println("NETFIX AUTH_CATALOG unavailable")
+		return
+	}
+	names := make([]string, 0, len(services))
+	for name := range services {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var out strings.Builder
+	for _, name := range names {
+		fmt.Fprintf(&out, "%s\t%s\n", name, services[name])
+	}
+	if err := writeFileAtomic(dst, []byte(out.String())); err != nil {
+		fmt.Println("NETFIX AUTH_CATALOG unavailable")
+		return
+	}
+	fmt.Printf("NETFIX AUTH_CATALOG count=%d\n", len(names))
 }

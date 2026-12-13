@@ -493,6 +493,7 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
     fileport_trace("duplicate", -1, e, 0);
     return Sys::fail(d::err(e));
   }
+  necp_duplicated(fd, keep, true);
   fileport_trace("duplicate", keep, 0, fileport_kind(keep));
   uint32_t idx;
   {
@@ -530,6 +531,7 @@ Sys fileport_makefd(uint32_t name) {
   if (fp.host_pid == getpid()) {
     fd = fcntl(fp.fd, F_DUPFD, 0);
     int e = fd < 0 ? errno : 0;
+    if (fd >= 0) necp_duplicated(fp.fd, fd);
     fileport_trace("sameprocess", fd, e, fd >= 0 ? fileport_kind(fd) : 0);
     if (fd < 0) errno = e;
   } else {

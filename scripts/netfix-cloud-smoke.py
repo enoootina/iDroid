@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """CI-only booted iOS smoke test. Never touches a phone or uploads firmware."""
+from collections import deque
 import os
 import pathlib
 import plistlib
@@ -34,10 +35,11 @@ def host_network():
         print(line, flush=True)
     return results
 
-def cache_code_locations(root, offsets, assert_args=()):
+def cache_code_locations(root, offsets, assert_args=(), media_addresses=()):
     """Resolve firmware code locations, using only the disposable local cache."""
     import bisect
     import struct
+    import tempfile
     directories = (
         "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
         "System/Cryptexes/OS/System/Library/dyld",
@@ -100,6 +102,23 @@ def cache_code_locations(root, offsets, assert_args=()):
                         return read_at(f,off+addr-lo,n)
             return None
         result=[]
+        if media_addresses:
+            # These are fixed code addresses from the three sampled guest PCs/LRs,
+            # not memory contents from a user's device. This is best effort until
+            # the phone's cache UUID is independently confirmed.
+            build = "unknown"
+            version_path = root / "System/Library/CoreServices/SystemVersion.plist"
+            try:
+                if version_path.resolve().is_relative_to(root):
+                    with version_path.open("rb") as f:
+                        ver = plistlib.load(f)
+                    candidate = str(ver.get("ProductBuildVersion", ""))
+                    if re.fullmatch(r"[A-Za-z0-9]{1,32}", candidate):
+                        build = candidate
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                pass
+            result.append(f"NETFIX MEDIA_CACHE build={build} uuid={h[0x58:0x68].hex()} base={base:#x} attribution=ci-firmware-only")
+            offsets = {a-base for a in media_addresses if a >= base}
         for off in sorted(offsets)[:48]:
             addr=base+off
             idx=bisect.bisect_right(starts,addr)-1
@@ -127,6 +146,7 @@ def cache_code_locations(root, offsets, assert_args=()):
                     seg,vmaddr,vmsize,_,_,_,prot=struct.unpack_from("<16sQQQQII",cmds,pos+8)
                     if prot & 4 and vmaddr<=addr<vmaddr+vmsize:
                         segment=seg.split(b"\0",1)[0].decode("ascii","replace")
+                        segment_lo, segment_hi = vmaddr, vmaddr+vmsize
                         break
                 pos+=size
             if not segment or not re.fullmatch(r"[A-Za-z0-9_]{1,16}",segment):
@@ -140,6 +160,38 @@ def cache_code_locations(root, offsets, assert_args=()):
             elif word & 0xffe0001f == 0xd4200000:
                 kind=f"brk-{(word>>5)&0xffff:#x}"
             result.append(f"NETFIX CACHEMAP offset={off:#x} image={name} segment={segment} image_offset={addr-start:#x} instruction={kind}")
+            if media_addresses:
+                # Decode a small, validated executable window locally. Do not
+                # upload a cache, binary, raw instruction bytes or guest memory.
+                lo=max(segment_lo,addr-64)
+                hi=min(segment_hi,addr+68)
+                code=vmread(lo,hi-lo)
+                if not code:
+                    result.append(f"NETFIX MEDIA_DISASM offset={off:#x} status=unmapped")
+                    continue
+                try:
+                    with tempfile.TemporaryDirectory(prefix="netfix-media-") as tmp:
+                        binary=pathlib.Path(tmp)/"code.bin"
+                        binary.write_bytes(code)
+                        d=subprocess.run(["objdump","-D","-b","binary","-m","aarch64",
+                                          "--no-show-raw-insn",f"--adjust-vma={lo:#x}",str(binary)],
+                                         capture_output=True,text=True,timeout=10)
+                    if d.returncode:
+                        result.append(f"NETFIX MEDIA_DISASM offset={off:#x} status=decoder-error")
+                        continue
+                    count=0
+                    for line in d.stdout.splitlines():
+                        m=re.fullmatch(r"\s*([0-9a-fA-F]+):\s+([A-Za-z.][A-Za-z0-9_.]*)\s*([A-Za-z0-9_., #+\-\[\]!:<>$()]*)(?:\s*)",line)
+                        if not m:
+                            continue
+                        location=int(m[1],16)
+                        if not lo<=location<hi or count>=36:
+                            continue
+                        count+=1
+                        result.append(f"NETFIX MEDIA_INSN sample={off:#x} code_offset={location-base:#x} op={m[2]} operands={m[3].strip()[:160]}")
+                    result.append(f"NETFIX MEDIA_DISASM offset={off:#x} count={count}")
+                except (OSError,subprocess.TimeoutExpired):
+                    result.append(f"NETFIX MEDIA_DISASM offset={off:#x} status=decoder-unavailable")
         # WTF's fatal assertion helper may put source line and file in x0/x1.
         # Decode only a validated source filename in a read-only firmware mapping.
         # No register values, arbitrary strings, or private paths are published.
@@ -148,15 +200,21 @@ def cache_code_locations(root, offsets, assert_args=()):
             if not word or struct.unpack("<I",word)[0] != (0xd4200000 | (0xbb08<<5)):
                 continue
             if not 0 < line_no <= 100000:
+                result.append(f"NETFIX WTF_ASSERT_DECODE pid={pid} status=invalid-line")
                 continue
             source_ptr &= 0x0000007fffffffff
             raw=vmread(source_ptr,256)
             if not raw or b"\0" not in raw:
+                result.append(f"NETFIX WTF_ASSERT_DECODE pid={pid} status=no-cache-string")
                 continue
             source=raw.split(b"\0",1)[0].decode("ascii","replace")
             match=re.search(r"(?:^|/)(?:JavaScriptCore|WTF|WebKit|bmalloc)/(?:[A-Za-z0-9_.+-]+/)*([A-Za-z0-9_+-]+\.(?:cpp|h|c|mm))$",source)
+            if not match:
+                match=re.fullmatch(r"([A-Za-z0-9_+-]{1,100}\.(?:cpp|h|c|mm))",source)
             if match:
                 result.append(f"NETFIX WTF_ASSERT_SOURCE pid={pid} file={match[1]} line={line_no} attribution=best-effort")
+            else:
+                result.append(f"NETFIX WTF_ASSERT_DECODE pid={pid} status=unrecognized-source")
         return result or ["NETFIX CACHEMAP unavailable=no-resolved-offsets"]
     except (OSError,ValueError,struct.error):
         return ["NETFIX CACHEMAP unavailable=invalid-layout"]
@@ -176,6 +234,17 @@ def main():
     cache = root / "System/Library/xpc/launchd.plist"
     report = ws / "netfix-smoke-report.txt"
     host_results = host_network()
+    # Read-only diagnostics from the disposable Linux CI host.
+    try:
+        mode = pathlib.Path("/proc/sys/vm/overcommit_memory").read_text().strip()
+        if mode in ("0", "1", "2"):
+            host_results.append(f"NETFIX HOST_VM overcommit={mode}")
+        for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+            match = re.fullmatch(r"(MemTotal|SwapTotal|CommitLimit|Committed_AS):\s+(\d+)\s+kB", line)
+            if match:
+                host_results.append(f"NETFIX HOST_VM {match[1]}_kib={match[2]}")
+    except OSError:
+        host_results.append("NETFIX HOST_VM unavailable=1")
     output = root / "private/var/tmp/netfix-smoke.log"
     if not output.resolve().is_relative_to(root):
         raise SystemExit("NETFIX: guest output path leaves CI root")
@@ -198,7 +267,7 @@ def main():
     required = {"dev.idroid.dns", "com.apple.configd", "com.apple.akd",
                 "com.apple.appleaccountd", "com.apple.appleidsetupd",
                 "com.apple.amsaccountsd", "com.apple.appstored",
-                "com.apple.itunesstored", "com.apple.jetpackassetd"}
+                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid"}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -206,11 +275,56 @@ def main():
         "com.apple.akd": "com.apple.ak.auth.xpc",
         "com.apple.appleaccountd": "com.apple.aa.daemon.xpc",
         "com.apple.appleidsetupd": "com.apple.appleidsetup.xpc",
+        "com.apple.apsd": "com.apple.apsd",
+        "com.apple.adid": "com.apple.adid",
     }
     by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
     for label, name in account_services.items():
         if name not in by_label[label].get("MachServices", {}):
             raise SystemExit("NETFIX missing firmware service: " + name)
+    catalog = dict(line.split("\t", 1) for line in
+                   (root.parent / "netfix-auth-services.tsv").read_text().splitlines())
+    if not all(catalog.get(n) == "configured" for n in account_services.values()):
+        raise SystemExit("NETFIX diagnostic catalog missing actual account services")
+    # Check the restored real job against the original firmware. A fabricated
+    # service or an eagerly relaunched job would not validate the hypothesis.
+    original_jobs = plistlib.loads(cache.with_name("launchd.plist.orig").read_bytes())["LaunchDaemons"]
+    original_push = [j for j in original_jobs.values()
+                     if isinstance(j, dict) and j.get("Label") == "com.apple.apsd"]
+    if len(original_push) != 1:
+        raise SystemExit("NETFIX original Push job unavailable")
+    expected_push = {k: v for k, v in original_push[0].items()
+                     if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+    if by_label["com.apple.apsd"] != expected_push:
+        raise SystemExit("NETFIX Push job differs from on-demand original")
+    print("NETFIX_PUSH_CONFIG PASS", flush=True)
+    # Derive the probe's public bootstrap service names from this actual
+    # firmware, rather than assuming a private service name from another OS.
+    original_cdp = [j for j in original_jobs.values()
+                    if isinstance(j, dict) and j.get("Label") == "com.apple.cdpd"]
+    if len(original_cdp) != 1:
+        raise SystemExit("NETFIX original CDP job unavailable")
+    expected_cdp = {k: v for k, v in original_cdp[0].items()
+                    if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+    if by_label["com.apple.cdpd"] != expected_cdp:
+        raise SystemExit("NETFIX CDP job differs from on-demand original")
+    mach = expected_cdp.get("MachServices", {})
+    if not isinstance(mach, dict):
+        raise SystemExit("NETFIX CDP MachServices invalid")
+    cdp_services = sorted(k for k in mach
+                          if isinstance(k, str) and re.fullmatch(r"com\.apple\.cdp[A-Za-z0-9._-]{0,112}", k))
+    if not cdp_services or len(cdp_services) > 32:
+        raise SystemExit("NETFIX CDP service names unavailable or unexpected")
+    print(f"NETFIX_CDP_CONFIG PASS services={len(cdp_services)}", flush=True)
+    original_adid = [j for j in original_jobs.values()
+                     if isinstance(j, dict) and j.get("Label") == "com.apple.adid"]
+    if len(original_adid) != 1:
+        raise SystemExit("NETFIX original ADID job unavailable")
+    expected_adid = {k: v for k, v in original_adid[0].items()
+                     if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+    if by_label["com.apple.adid"] != expected_adid:
+        raise SystemExit("NETFIX ADID job differs from on-demand original")
+    print("NETFIX_ADID_CONFIG PASS", flush=True)
     disabled_file = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
     disabled = plistlib.loads(disabled_file.read_bytes())
     blocked = sorted(label for label in required if disabled.get(label) is True)
@@ -230,7 +344,7 @@ def main():
             job["StandardErrorPath"] = "/private/var/tmp/netfix-dns-service.log"
     jobs[key] = {"Label": "dev.netfix.smoke", "UserName": "mobile",
                  "RunAtLoad": True, "POSIXSpawnType": "Interactive",
-                 "ProgramArguments": ["/usr/local/bin/netfix_smoke"],
+                 "ProgramArguments": ["/usr/local/bin/netfix_smoke", "cdp-probe", *cdp_services],
                  "StandardOutPath": "/private/var/tmp/netfix-smoke.log",
                  "StandardErrorPath": "/private/var/tmp/netfix-smoke.log"}
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -272,7 +386,8 @@ def main():
         with (work / "netfix-boot.log").open("wb") as boot:
             proc = subprocess.Popen([str(kernel), "--root", str(root),
                                      "--panel-port", "0",
-                                     "--log", "missing,load",
+                                     "--log", "missing,load,vm",
+                                     "--only", "com.apple.WebKit.WebContent,WebContent,netfix_smoke",
                                      "--guest-env", "CA_DISABLE_ASYNCHRONOUS=1",
                                      "/sbin/launchd"],
                                     cwd=work, stdout=boot, stderr=subprocess.STDOUT,
@@ -328,14 +443,142 @@ def main():
         trace = work / "netfix-boot.log"
         pattern = re.compile(r"NETFIX MDNS op=[a-z]+ fd=-?\d+ level=-?\d+ option=-?\d+ errno=-?\d+")
         fp_pattern = re.compile(r"NETFIX FILEPORT role=(?:launchd|mdns|probe) stage=[a-z]+ value=-?\d+ errno=-?\d+ kind=\d+")
+        vm_pattern = re.compile(r"NETFIX VM_MAP pid=\d+ size=\d+ mask=\d+ flags=\d+ prot=-?\d+ result=\d+ reason=(?:empty|range_limit|no_space|bad_address|outside|occupied|host_mmap|ok)")
+        vm_events = []
+        vm_count = 0
+        vm_extra_pattern = re.compile(r"NETFIX (?:VM_BSD pid=(\d+) size=\d+ flags=\d+ prot=-?\d+ result=\d+|VM_PROTECT pid=(\d+) api=(?:bsd|mach) size=\d+ prot=-?\d+ result=\d+|VM_BSD_ALLOC_FAIL pid=(\d+) size=\d+ stage=(?:guest_allocator|host_mmap)|VM_BSD_RETRY pid=(\d+) size=\d+ noreserve=1 errno=\d+)")
+        vm_extra = {}
+        vm_extra_count = 0
         fp_events = []
         events = []
+        auth_trace_events = deque(maxlen=400)
+        auth_lookup_events = deque(maxlen=160)
+        protect_failures = deque(maxlen=120)
+        logd_crash_pids = set()
+        logd_protect_crashes = 0
+        auth_lookup_roles = set()
+        probe_lookup_requests = set()
+        probe_lookup_replies = set()
+        probe_account_events = deque(maxlen=32)
+        runtime_catalog_count = 0
+        auth_trace_pattern = re.compile(
+            r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) "
+            r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
+            r"target=(?:none|other|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) capped=[01]")
+        auth_trace_probe_stages = set()
+        push_pids = set()
+        push_peers = set()
+        push_exits = set()
+        push_events = deque(maxlen=80)
+        cdp_pids = set()
+        cdp_exits = set()
+        cdp_peers = set()
+        cdp_events = deque(maxlen=100)
+        adid_events = deque(maxlen=80)
+        adid_pids = set()
+        adid_peer_pids = set()
+        adid_exits = set()
+        adid_abnormal_exits = set()
+        adid_probe_reply = False
+        adid_null_failures = 0
         if trace.is_file():
             with trace.open(errors="replace") as stream:
                 for line in stream:
+                    safe_line = line.strip()
+                    if re.fullmatch(r"NETFIX MPROTECT_FAIL pid=\d+ size=\d+ prot=-?\d+ host_errno=\d+ guest_errno=\d+ mappings=-?\d+ limit=-?\d+", safe_line):
+                        protect_failures.append(safe_line)
+                    logd_crash = re.match(r"^ikernel: guest (?:breakpoint \(brk\)|illegal instruction|fault) \(/usr/libexec/logd pid (\d+)\):", safe_line)
+                    if logd_crash:
+                        logd_crash_pids.add(logd_crash[1])
+                    if re.match(r"^libsystem_malloc\.dylib's message: logd\(\d+,", safe_line) and "can't mvm_protect" in safe_line:
+                        logd_protect_crashes += 1
+                    catalog_match = re.fullmatch(r"NETFIX AUTH_CATALOG_RUNTIME count=(\d+)", safe_line)
+                    if catalog_match:
+                        runtime_catalog_count = int(catalog_match[1])
+                    # Fixed metadata only; names must be from the firmware catalog.
+                    if re.fullmatch(r"NETFIX AUTH_LOOKUP role=[a-z-]+ pid=\d+ stage=(?:request|reply) id=\d+(?: request=\d+)? service=(?:com\.apple\.[A-Za-z0-9._-]{1,150}|unresolved) state=(?:configured|pruned|unknown) method=(?:typed-field|catalog-token|unresolved)(?: error_known=[01] error=-?\d+ descriptors=\d+)?",safe_line):
+                        fields = dict(v.split("=", 1) for v in safe_line.split()[2:])
+                        service = fields["service"]
+                        if service == "unresolved" or catalog.get(service) == fields["state"]:
+                            auth_lookup_events.append(safe_line)
+                            if fields["stage"] == "request" and fields["state"] == "configured":
+                                auth_lookup_roles.add(fields["role"])
+                            if fields["role"] == "probe" and fields["state"] == "configured":
+                                if service in account_services.values():
+                                    probe_account_events.append(safe_line)
+                                if fields["stage"] == "request":
+                                    probe_lookup_requests.add(service)
+                                else:
+                                    probe_lookup_replies.add(service)
+                                    if service == "com.apple.adid" and int(fields.get("descriptors", "0")) > 0:
+                                        adid_probe_reply = True
+                            if service == "com.apple.adid":
+                                adid_events.append(safe_line)
+                    elif re.fullmatch(r"NETFIX AUTH_PORT_FAIL role=[a-z-]+ pid=\d+ id=\d+ reason=(?:null|dead-sentinel|missing-name|dead-name|no-rights|disposition-or-stale) previous_service=(?:com\.apple\.[A-Za-z0-9._-]{1,150}|unresolved)",safe_line):
+                        prior = safe_line.rsplit("=",1)[1]
+                        if prior == "unresolved" or prior in catalog:
+                            auth_lookup_events.append(safe_line)
+                        if prior == "com.apple.adid":
+                            adid_events.append(safe_line)
+                            if "role=akd " in safe_line and "id=1200 reason=null " in safe_line:
+                                adid_null_failures += 1
+                    auth_match = auth_trace_pattern.fullmatch(safe_line)
+                    if auth_match:
+                        entry = auth_match.group(0)
+                        auth_trace_events.append(entry)
+                        fields = dict(item.split("=", 1) for item in entry.split()[2:])
+                        role, stage, target = fields["role"], fields["stage"], fields["target"]
+                        if role == "apsd" and stage == "start":
+                            push_pids.add(fields["pid"])
+                        if role == "apsd" and stage == "exit":
+                            push_exits.add(fields["pid"])
+                        account_roles = {"akd", "appleaccountd", "appleidsetupd", "amsaccountsd", "accountsd"}
+                        if stage == "peer" and role in account_roles and target == "apsd":
+                            push_peers.add(fields["detail"])
+                        if stage == "peer" and role == "apsd" and target in account_roles:
+                            push_peers.add(fields["pid"])
+                        if role == "apsd" or target in ("apsd", "push"):
+                            push_events.append(entry)
+                        if role == "cdpd" and stage == "start":
+                            cdp_pids.add(fields["pid"])
+                        if role == "cdpd" and stage == "exit":
+                            cdp_exits.add(fields["pid"])
+                        if stage == "peer" and role in account_roles and target == "cdpd":
+                            cdp_peers.add(fields["detail"])
+                        if stage == "peer" and role == "cdpd" and target in account_roles:
+                            cdp_peers.add(fields["pid"])
+                        if role == "cdpd" or target in ("cdpd", "cdp"):
+                            cdp_events.append(entry)
+                        if role == "adid":
+                            if stage == "start":
+                                adid_pids.add(fields["pid"])
+                            elif stage == "exit":
+                                adid_exits.add(fields["pid"])
+                                if int(fields["status"]) != 0:
+                                    adid_abnormal_exits.add(fields["pid"])
+                        if stage == "peer" and role in account_roles and target == "adid":
+                            adid_peer_pids.add(fields["detail"])
+                        if stage == "peer" and role == "adid" and target in account_roles:
+                            adid_peer_pids.add(fields["pid"])
+                        if role == "adid" or target == "adid":
+                            adid_events.append(entry)
+                        if "role=probe " in entry:
+                            auth_trace_probe_stages.add(entry.split("stage=",1)[1].split(" ",1)[0])
                     match = pattern.search(line)
                     if match and len(events) < 480:
                         events.append(match.group(0))
+                    vm_match = vm_pattern.fullmatch(line.strip())
+                    if vm_match:
+                        vm_count += 1
+                        vm_events.append(vm_match.group(0))
+                        if len(vm_events) > 240:
+                            del vm_events[0]
+                    extra = vm_extra_pattern.fullmatch(line.strip())
+                    if extra:
+                        vm_extra_count += 1
+                        pid = int(extra[1] or extra[2] or extra[3] or extra[4])
+                        if pid in vm_extra or len(vm_extra) < 16:
+                            vm_extra.setdefault(pid, deque(maxlen=120)).append(extra.group(0))
                     fp_match = fp_pattern.search(line)
                     if fp_match and len(fp_events) < 480:
                         fp_events.append(fp_match.group(0))
@@ -469,13 +712,74 @@ def main():
         results.extend(details[:160])
         crash_offsets = {int(m, 16) for line in details for m in re.findall(r"(?:pc_offset|lr_offset|offset)=(0x[0-9a-fA-F]+)", line)}
         if crash_offsets:
+            results.append(f"NETFIX WTF_ASSERT candidates={len(assert_args)}")
             results.extend(cache_code_locations(root, crash_offsets, assert_args))
+        # Resolve sampled media code in the CI firmware independently of the
+        # WebKit verdict. No firmware or device log archive is uploaded.
+        results.extend(cache_code_locations(root, set(), media_addresses=(
+            0x180549144, 0x1805494b4, 0x1805494e4, 0x19729f748, 0x19729f7ac)))
+        results.append(f"NETFIX_AUTH_TRACE_GATE {'PASS' if {'start','connect'} <= auth_trace_probe_stages else 'FAIL'}")
+        if not {'start','connect'} <= auth_trace_probe_stages:
+            status = 1
+        results.extend(auth_trace_events)
+        results.extend(auth_lookup_events)
+        results.extend(protect_failures)
+        guard_ok = any(re.fullmatch(r"NETFIX_GUARD_PROBE PASS page=16384 errno=0 operations=4096", x) for x in results)
+        results.append(f"NETFIX_GUARD_GATE {'PASS' if guard_ok else 'FAIL'}")
+        results.append(f"NETFIX_LOGD_CRASHES count={len(logd_crash_pids)} protect_crashes={logd_protect_crashes}")
+        # A short credential-free probe cannot prove long-term logd stability.
+        # Keep readback independently visible, never substitute it for sign-in.
+        if not any(x.startswith("NETFIX_LOG_STORE ") for x in results):
+            results.append("NETFIX_LOG_STORE NOT_OBSERVED")
+        if not guard_ok or logd_crash_pids or logd_protect_crashes:
+            status = 1
+        # Keep the actual known-service probe evidence even if the global
+        # tail has been filled by other daemons.
+        results.extend(probe_account_events)
+        live_lookups = probe_lookup_requests & probe_lookup_replies & set(account_services.values())
+        lookup_ok = bool(live_lookups) and runtime_catalog_count == len(catalog)
+        results.append(f"NETFIX_AUTH_LOOKUP_GATE {'PASS' if lookup_ok else 'FAIL'} roles={len(auth_lookup_roles)} records={len(auth_lookup_events)} probe_matches={len(live_lookups)} catalog={runtime_catalog_count}/{len(catalog)}")
+        if not lookup_ok:
+            status = 1
+        # Keep Push-specific evidence independently of the general trace tail.
+        results.extend(push_events)
+        push_active = bool((push_pids & push_peers) - push_exits)
+        results.append(f"NETFIX_PUSH_RUNTIME {'PASS' if push_active else 'FAIL'} starts={len(push_pids)} peers={len(push_peers)} exits={len(push_exits)}")
+        if not push_active:
+            status = 1
+        # A bootstrap lookup is not a successful authentication. Require
+        # evidence of the original daemon starting and surviving the smoke.
+        # Report account IPC separately: the credential-free probe may not
+        # exercise the account-dependent operations on every boot.
+        results.extend(cdp_events)
+        cdp_live = cdp_pids - cdp_exits
+        cdp_lookup = any(line.startswith("NETFIX_CDP_LOOKUP PASS ") for line in results)
+        cdp_ok = bool(cdp_live) and cdp_lookup
+        results.append(f"NETFIX_CDP_RUNTIME {'PASS' if cdp_ok else 'FAIL'} starts={len(cdp_pids)} peers={len(cdp_peers)} exits={len(cdp_exits)}")
+        results.append(f"NETFIX_CDP_ACCOUNT_IPC {'OBSERVED' if cdp_live & cdp_peers else 'NOT_OBSERVED'}")
+        if not cdp_ok:
+            status = 1
+        # The exact failure seen on the phone was a null Mach destination.
+        # Require the original service lookup to return a real port and its
+        # matching trace. No authentication or device trust request is made.
+        results.extend(adid_events)
+        adid_lookup_ok = ("NETFIX_ADID_LOOKUP PASS" in results and adid_probe_reply
+                          and "com.apple.adid" in live_lookups)
+        results.append(f"NETFIX_ADID_GATE {'PASS' if adid_lookup_ok and not adid_null_failures and not adid_abnormal_exits else 'FAIL'} null_failures={adid_null_failures} abnormal_exits={len(adid_abnormal_exits)}")
+        results.append(f"NETFIX_ADID_RUNTIME {'OBSERVED' if adid_pids else 'NOT_OBSERVED'} starts={len(adid_pids)} peers={len(adid_peer_pids)} exits={len(adid_exits)}")
+        if not adid_lookup_ok or adid_null_failures or adid_abnormal_exits:
+            status = 1
         results.append("NETFIX WEBPROC captured_events=" + str(len(proc_events)))
         results.extend(proc_events)
         results.append("NETFIX MDNS captured_events=" + str(len(events)))
         results.extend(events)
         results.append("NETFIX FILEPORT captured_events=" + str(len(fp_events)))
         results.extend(fp_events)
+        results.append(f"NETFIX VM_MAP captured_events={len(vm_events)} total={vm_count}")
+        results.extend(vm_events)
+        results.append(f"NETFIX VM_EXTRA captured_events={sum(map(len,vm_extra.values()))} total={vm_extra_count}")
+        for pid in sorted(vm_extra):
+            results.extend(vm_extra[pid])
         if activation_output.is_file():
             activation_lines = [line for line in activation_output.read_text(errors="replace").splitlines()
                                 if line.startswith("NETFIX activation server ")]

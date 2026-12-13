@@ -23,6 +23,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "auth_lookup.h"
 #include "signals.h"
 #include "threads.h"
 #include "ipc.h"
@@ -165,6 +166,7 @@ int main(int argc, char** argv) {
   log_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  auth_lookup::init(path::root());
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。

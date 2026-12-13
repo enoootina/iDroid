@@ -11,8 +11,11 @@ namespace idroid::vm {
 inline constexpr uint64_t kPage = 0x4000;
 inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
 // WebKit needs a contiguous 32 GiB mmap for Gigacage. The fixed 34–50 GiB
-// reservation splits the address space below the commpages.
-inline constexpr uint64_t kGuestHi = 0x1800000000ull;   // 96 GiB
+// reservation splits the address space below the commpages. Above the nesting
+// range (ending at 64 GiB), a 32 GiB window alone leaves no fragmentation
+// headroom. Reserve 64 GiB there; keep the existing Mach allocation ranges,
+// commpage and guest syscall trapping boundaries consistent with kGuestHi.
+inline constexpr uint64_t kGuestHi = 0x2000000000ull;   // 128 GiB
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;

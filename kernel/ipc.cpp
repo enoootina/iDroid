@@ -2,6 +2,8 @@
 
 #include "signals.h"
 #include "ipc.h"
+#include "auth_trace.h"
+#include "auth_lookup.h"
 
 #include <cstdlib>
 #include <pthread.h>
@@ -1311,6 +1313,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
       (void)key;
     }
   }
+  auth_lookup::response(m->sender_pid, meta.local_name, m->id, m->body, m->body_len, m->ndesc);
   free_msg_storage(m);
 }
 
@@ -2549,6 +2552,13 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     mig::Kobj kind = mig::Kobj::kNone;
     uint64_t kdata = 0;
     uint64_t send_err = MACH_MSG_SUCCESS;
+    const bool trace_auth = auth_trace::active() != nullptr;
+    bool bootstrap = false;
+    const char* dependency = nullptr;
+    const auth_lookup::Service* lookup = nullptr;
+    bool lookup_token_only = false;
+    const char* invalid_reason = nullptr;
+    int32_t peer_pid = -1;
     DeallocList deallocs;
     {
       IpcHold h;
@@ -2559,8 +2569,14 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       } else {
         uint32_t dest_id;
         uint8_t right;
+        const char* before_copy = nullptr;
+        if (trace_auth)
+          before_copy = !a.remote ? "null" : a.remote == kDead ? "dead-sentinel" :
+              !re ? "missing-name" : re->dead_urefs ? "dead-name" :
+              !re->send_urefs && !re->recv && !re->sonce ? "no-rights" : "disposition-or-stale";
         if (!copyin(a.remote, remote_disp, &dest_id, &right) || !dest_id || dest_id == kDead) {
           Entry* de = entry(a.remote);
+          invalid_reason = before_copy;
           ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
                g->tasks[g_task].pid, a.id, a.remote,
                !de ? "no such name" : de->dead_urefs ? "dead name" : "no send right",
@@ -2570,6 +2586,43 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           Msg* m;
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
           if (!send_err) {
+            if (trace_auth) {
+              bootstrap = dest_id == g->tasks[g_task].special[4];
+              int32_t receiver = g->ports[dest_id].recv_task;
+              if (receiver >= 0 && receiver < kMaxTasks && g->tasks[receiver].used)
+                peer_pid = g->tasks[receiver].pid;
+              if (bootstrap) {
+                dependency = auth_trace::dependency(m->body, m->body_len);
+                lookup = auth_lookup::match(m->body, m->body_len);
+                // XPC may store its serialized launchd dictionary out of line.
+                // Examine at most four copied descriptors, no raw output.
+                for (uint32_t j = 0; (!dependency || !lookup) && j < m->ndesc && j < 4; ++j) {
+                  const Desc& d = m->descs[j];
+                  if (d.type == 1 || d.type == 3) {
+                    if (!dependency) dependency = auth_trace::dependency(d.data, d.size);
+                    if (!lookup) lookup = auth_lookup::match(d.data, d.size);
+                  }
+                }
+                // Both launchd lookup routines (207 and 804), directed at
+                // the real bootstrap receiver. Match only complete static
+                // catalog tokens if the typed parser cannot recognize them.
+                if (!lookup && peer_pid == 1 && auth_lookup::lookup_id(a.id)) {
+                  bool ambiguous = false;
+                  const auto* token = auth_lookup::catalog_token(m->body, m->body_len, ambiguous);
+                  for (uint32_t j = 0; j < m->ndesc && j < 4 && !ambiguous; ++j) {
+                    const Desc& d = m->descs[j];
+                    if (d.type != 1 && d.type != 3) continue;
+                    const auto* candidate = auth_lookup::catalog_token(d.data, d.size, ambiguous);
+                    if (candidate && token && candidate != token) ambiguous = true;
+                    if (candidate) token = candidate;
+                  }
+                  if (!ambiguous && token) {
+                    lookup = token;
+                    lookup_token_only = true;
+                  }
+                }
+              }
+            }
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
             enqueue(dest_id, m);
           }
@@ -2577,6 +2630,23 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       }
     }
     deallocs.run();
+    // Never log under the IPC lock; never print a guest-supplied string.
+    if (trace_auth) {
+      using S = auth_trace::Stage;
+      if (send_err) {
+        auth_trace::event(S::IpcError, a.id, send_err);
+        if (invalid_reason) auth_lookup::invalid_dest(a.id, invalid_reason);
+      } else if (bootstrap) {
+        auth_trace::event(S::Bootstrap, a.id, 0, peer_pid, dependency ? dependency : "other");
+        auth_lookup::request(a.id, a.local, lookup, lookup_token_only);
+      }
+      else if (peer_pid > 0 && peer_pid != proc::self_pid()) {
+        char path[512]{};
+        if (proc::path_of(peer_pid, path, sizeof path))
+          if (const char* role = auth_trace::role_for_path(path))
+            auth_trace::event(S::Peer, a.id, 0, peer_pid, role);
+      }
+    }
     if (send_err) return send_err;
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
@@ -2600,7 +2670,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 2) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
-    return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    uint64_t result = receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    if (result && result != MACH_RCV_INTERRUPTED &&
+        (result != MACH_RCV_TIMED_OUT || timeout >= 1000))
+      auth_trace::event(auth_trace::Stage::IpcError, a.id, result);
+    return result;
   }
   return MACH_MSG_SUCCESS;
 }
