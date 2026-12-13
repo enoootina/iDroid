@@ -132,8 +132,40 @@ int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
 
+  // NECP COPY_INTERFACE: verify the XNU ABI byte offsets, not a local
+  // struct whose layout could duplicate the kernel bug. A legacy 40-byte
+  // buffer must be refused and the 48-byte reply must not touch its guard.
+  trap::Sys r = call(B_necp_open, {0});
+  int necp = static_cast<int>(r.v0);
+  check("NECP open", r.err == 0 && necp >= 0);
+  if (!r.err && necp >= 0) {
+    auto copy = [&](uint32_t index, uint64_t len) {
+      *P<uint32_t>(kLen) = index;
+      memset(gmem + kData, 0xa5, 64);
+      return call(B_necp_client_action, {static_cast<uint64_t>(necp), 9,
+                                        G(kLen), 4, G(kData), len});
+    };
+    r = copy(4, 48);
+    check("NECP en0 24-byte name and interface index",
+          !r.err && !memcmp(gmem + kData, "en0", 4) &&
+          *P<uint32_t>(kData+16) == 0 && *P<uint32_t>(kData+20) == 0 &&
+          *P<uint32_t>(kData+24) == 4 && *P<uint32_t>(kData+28) == 1 &&
+          *P<uint32_t>(kData+32) == 3 && *P<uint32_t>(kData+44) == 1500 &&
+          *P<uint32_t>(kData+48) == 0xa5a5a5a5u);
+    r = copy(1, 48);
+    check("NECP lo0 layout", !r.err && !memcmp(gmem+kData, "lo0", 4) &&
+          *P<uint32_t>(kData+24) == 1 && *P<uint32_t>(kData+32) == 1 &&
+          *P<uint32_t>(kData+44) == 16384);
+    r = copy(4, 40);
+    check("NECP refuses legacy short buffer", r.err == 22 &&
+          *P<uint32_t>(kData) == 0xa5a5a5a5u);
+    r = copy(0xffffffffu, 48);
+    check("NECP refuses unknown interface", r.err == 2 &&
+          *P<uint32_t>(kData) == 0xa5a5a5a5u);
+    close(necp);
+  }
   // A listener on the loopback and one connection to it.
-  trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
+  r = call(B_socket, {2, SOCK_STREAM, 0});
   int listener = static_cast<int>(r.v0);
   check("socket(AF_INET, SOCK_STREAM)", r.err == 0 && listener >= 0);
   darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));

@@ -997,10 +997,13 @@ Sys necp_action(const uint64_t* a) {
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
   if (a[1] == 9) {  // COPY_INTERFACE
+    // XNU bsd/net/necp.h: necp_interface_details uses IFXNAMSIZ (24).
+    // Adapt upstream tiann/iDroid #1122 (83e14d8). Keep interface selection unchanged.
     struct Interface {
-      char name[16];
+      char name[24];
       uint32_t index, generation, type, delegate, flags, mtu;
     };
+    static_assert(sizeof(Interface) == 48);
     if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
