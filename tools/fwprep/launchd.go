@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strings"
 
 	"github.com/blacktop/go-plist"
 )
@@ -650,6 +652,7 @@ func jobCmd(args []string) error {
 	}
 	if !isWatch(*root) {
 		reportNetFixAccountJobs(*root)
+		writeNetFixServiceCatalog(*root)
 	}
 	return nil
 }
@@ -720,4 +723,86 @@ func reportNetFixAccountJobs(root string) {
 			fmt.Printf("NETFIX ACCOUNT_JOB label=%s present=%t mach_services=%d override=%s\n", label, present, services, override)
 		}
 	}
+}
+
+
+// Diagnostic allowlist: only static MachServices from firmware job definitions.
+// The file is outside the guest root, and contains neither account nor device data.
+// Do not fail a boot merely because the diagnostic catalog is unavailable.
+func writeNetFixServiceCatalog(root string) {
+	dst := filepath.Join(root, "..", "netfix-auth-services.tsv")
+	// Never use a stale catalog after a failed migration.
+	_ = os.Remove(dst)
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	readJobs := func(name string) (map[string]any, error) {
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			return nil, err
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return nil, err
+		}
+		jobs, ok := doc["LaunchDaemons"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("no LaunchDaemons")
+		}
+		return jobs, nil
+	}
+	original, e1 := readJobs(cache + ".orig")
+	current, e2 := readJobs(cache)
+	if e1 != nil || e2 != nil {
+		fmt.Println("NETFIX AUTH_CATALOG unavailable")
+		return
+	}
+	valid := func(s string) bool {
+		if !strings.HasPrefix(s, "com.apple.") || len(s) > 160 {
+			return false
+		}
+		for _, c := range s {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	services := map[string]string{}
+	add := func(jobs map[string]any, state string) {
+		for _, v := range jobs {
+			j, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			m, ok := j["MachServices"].(map[string]any)
+			if !ok {
+				continue
+			}
+			for name := range m {
+				if valid(name) && (state == "pruned" || services[name] != "") {
+					services[name] = state
+				}
+			}
+		}
+	}
+	add(original, "pruned")
+	add(current, "configured")
+	if len(services) == 0 || len(services) > 16384 {
+		fmt.Println("NETFIX AUTH_CATALOG unavailable")
+		return
+	}
+	names := make([]string, 0, len(services))
+	for name := range services {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var out strings.Builder
+	for _, name := range names {
+		fmt.Fprintf(&out, "%s\t%s\n", name, services[name])
+	}
+	if err := writeFileAtomic(dst, []byte(out.String())); err != nil {
+		fmt.Println("NETFIX AUTH_CATALOG unavailable")
+		return
+	}
+	fmt.Printf("NETFIX AUTH_CATALOG count=%d\n", len(names))
 }
