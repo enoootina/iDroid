@@ -26,14 +26,21 @@ static int sample(int phase) {
         if(rc) return rc;
     }
     // Match the failed WebContent request: writable, private, anonymous 32 GiB.
-    // Do not touch the pages or alter host memory accounting.
+    // Touch only two pages; validate that the sparse anonymous mapping is real,
+    // initially zero-filled, writable, and not an alias of the first page.
     const size_t large=(size_t)32<<30;
     p=mmap(NULL,large,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
     report("room32rw",p==MAP_FAILED?errno:0,phase);
     if(p==MAP_FAILED) return 0;
+    volatile unsigned char *bytes=(volatile unsigned char *)p;
+    int bad=(bytes[0]!=0 || bytes[large-1]!=0);
+    bytes[0]=0x5a;
+    bytes[large-1]=0xa5;
+    bad |= (bytes[0]!=0x5a || bytes[large-1]!=0xa5);
+    report("room32touch",bad,phase);
     rc=munmap(p,large);
     report("released32rw",rc?errno:0,phase);
-    return rc;
+    return rc || bad;
 }
 
 int main(void) {

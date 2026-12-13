@@ -342,6 +342,21 @@ Sys do_mmap(const uint64_t* a) {
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
   void* r = mmap(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
                  anon ? -1 : fd, anon ? 0 : off);
+  // Darwin guests may reserve huge, sparsely used writable regions (Gigacage).
+  // Linux's eager commit accounting can reject those even with free guest VA.
+  // Retry only private anonymous, non-fixed, non-executable mappings after ENOMEM;
+  // retain the host's limits, protection bits, address and ordinary failure path.
+  if (r == MAP_FAILED && errno == ENOMEM && len >= (1ull << 30) &&
+      anon && !shared && (flags & d::MAP_PRIVATE_) &&
+      !(flags & (d::MAP_FIXED_ | d::MAP_JIT_ | d::MAP_TPRO_)) &&
+      prot == (PROT_READ | PROT_WRITE) && !(lflags & MAP_NORESERVE)) {
+    r = mmap(reinterpret_cast<void*>(addr), len, prot,
+             lflags | MAP_NORESERVE, -1, 0);
+    int retry_errno = r == MAP_FAILED ? errno : 0;
+    ILOG(kVm, "NETFIX VM_BSD_RETRY pid=%d size=%llu noreserve=1 errno=%d",
+         proc::self_pid(), (unsigned long long)len, retry_errno);
+    if (r == MAP_FAILED) errno = retry_errno;
+  }
   if (r == MAP_FAILED) {
     int e = errno;
     ILOG(kVm, "NETFIX VM_BSD_ALLOC_FAIL pid=%d size=%llu stage=host_mmap",

@@ -183,6 +183,17 @@ def main():
     cache = root / "System/Library/xpc/launchd.plist"
     report = ws / "netfix-smoke-report.txt"
     host_results = host_network()
+    # Read-only diagnostics from the disposable Linux CI host.
+    try:
+        mode = pathlib.Path("/proc/sys/vm/overcommit_memory").read_text().strip()
+        if mode in ("0", "1", "2"):
+            host_results.append(f"NETFIX HOST_VM overcommit={mode}")
+        for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+            match = re.fullmatch(r"(MemTotal|SwapTotal|CommitLimit|Committed_AS):\s+(\d+)\s+kB", line)
+            if match:
+                host_results.append(f"NETFIX HOST_VM {match[1]}_kib={match[2]}")
+    except OSError:
+        host_results.append("NETFIX HOST_VM unavailable=1")
     output = root / "private/var/tmp/netfix-smoke.log"
     if not output.resolve().is_relative_to(root):
         raise SystemExit("NETFIX: guest output path leaves CI root")
@@ -339,7 +350,7 @@ def main():
         vm_pattern = re.compile(r"NETFIX VM_MAP pid=\d+ size=\d+ mask=\d+ flags=\d+ prot=-?\d+ result=\d+ reason=(?:empty|range_limit|no_space|bad_address|outside|occupied|host_mmap|ok)")
         vm_events = []
         vm_count = 0
-        vm_extra_pattern = re.compile(r"NETFIX (?:VM_BSD pid=(\d+) size=\d+ flags=\d+ prot=-?\d+ result=\d+|VM_PROTECT pid=(\d+) api=(?:bsd|mach) size=\d+ prot=-?\d+ result=\d+|VM_BSD_ALLOC_FAIL pid=(\d+) size=\d+ stage=(?:guest_allocator|host_mmap))")
+        vm_extra_pattern = re.compile(r"NETFIX (?:VM_BSD pid=(\d+) size=\d+ flags=\d+ prot=-?\d+ result=\d+|VM_PROTECT pid=(\d+) api=(?:bsd|mach) size=\d+ prot=-?\d+ result=\d+|VM_BSD_ALLOC_FAIL pid=(\d+) size=\d+ stage=(?:guest_allocator|host_mmap)|VM_BSD_RETRY pid=(\d+) size=\d+ noreserve=1 errno=\d+)")
         vm_extra = {}
         vm_extra_count = 0
         fp_events = []
@@ -359,7 +370,7 @@ def main():
                     extra = vm_extra_pattern.fullmatch(line.strip())
                     if extra:
                         vm_extra_count += 1
-                        pid = int(extra[1] or extra[2] or extra[3])
+                        pid = int(extra[1] or extra[2] or extra[3] or extra[4])
                         if pid in vm_extra or len(vm_extra) < 16:
                             vm_extra.setdefault(pid, deque(maxlen=120)).append(extra.group(0))
                     fp_match = fp_pattern.search(line)
