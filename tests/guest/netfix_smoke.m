@@ -684,9 +684,46 @@ static int activation_client(void) {
     return ok;
 }
 
+// Separate credential-free JavaScriptCore control: no WKWebView or network.
+// It runs in its own CI launchd job so a crash cannot hide the browser result.
+static int jsc_control(void) {
+    puts("NETFIX JSC_CONTROL stage=load");
+    void *lib=dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",RTLD_LAZY|RTLD_LOCAL);
+    if(!lib) { puts("NETFIX_JSC_CONTROL FAIL (load)"); return 1; }
+    typedef void *(*create_ctx_fn)(void *);
+    typedef void (*release_fn)(void *);
+    typedef void *(*create_str_fn)(const char *);
+    typedef const void *(*eval_fn)(void *,void *,void *,void *,int,const void **);
+    typedef double (*number_fn)(void *,const void *,const void **);
+    create_ctx_fn create=(create_ctx_fn)dlsym(lib,"JSGlobalContextCreate");
+    release_fn release=(release_fn)dlsym(lib,"JSGlobalContextRelease");
+    create_str_fn str=(create_str_fn)dlsym(lib,"JSStringCreateWithUTF8CString");
+    release_fn str_release=(release_fn)dlsym(lib,"JSStringRelease");
+    eval_fn eval=(eval_fn)dlsym(lib,"JSEvaluateScript");
+    number_fn number=(number_fn)dlsym(lib,"JSValueToNumber");
+    if(!create||!release||!str||!str_release||!eval||!number) {
+        puts("NETFIX_JSC_CONTROL FAIL (symbols)"); return 1;
+    }
+    puts("NETFIX JSC_CONTROL stage=context");
+    void *ctx=create(NULL);
+    if(!ctx) { puts("NETFIX_JSC_CONTROL FAIL (context)"); return 1; }
+    puts("NETFIX JSC_CONTROL stage=eval");
+    void *script=str("(()=>{let n=0;for(let i=0;i<1000;++i)n+=i;return n;})()");
+    if(!script) { release(ctx); puts("NETFIX_JSC_CONTROL FAIL (script)"); return 1; }
+    const void *error=NULL;
+    const void *value=eval(ctx,script,NULL,NULL,1,&error);
+    double result=(!error&&value)?number(ctx,value,&error):0;
+    int ok=!error && value && result==499500;
+    str_release(script);
+    release(ctx);
+    printf("NETFIX_JSC_CONTROL %s\n",ok?"PASS":"FAIL");
+    return !ok;
+}
+
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     if(argc==2 && !strcmp(argv[1],"activation-server")) return activation_server();
+    if(argc==2 && !strcmp(argv[1],"jsc-control")) return jsc_control();
     @autoreleasepool {
         // configd and mDNSResponder start asynchronously during a cold boot.
         sleep(20);
