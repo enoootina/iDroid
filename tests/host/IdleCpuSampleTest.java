@@ -22,6 +22,9 @@ public final class IdleCpuSampleTest {
         check(IdleCpuSample.guestRole("PosterBoard").equals("PosterBoard"));
         check(IdleCpuSample.guestRole("CalculatorWidge").equals("control-widgets"));
         check(IdleCpuSample.guestRole("unknown app").equals("guest-other"));
+        check(IdleCpuSample.safeComm("a b(c)\n").equals("a_b_c__"));
+        check(IdleCpuSample.safeComm("1234567890123456").equals("123456789012345"));
+        check(IdleCpuSample.safeComm("").equals("unknown"));
         System.out.println("IdleCpuSampleTest PASS");
     }
 }

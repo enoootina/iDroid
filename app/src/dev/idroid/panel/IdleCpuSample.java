@@ -28,6 +28,13 @@ final class IdleCpuSample {
         return before != null && after != null && before.start == after.start
                 && after.ticks >= before.ticks ? after.ticks - before.ticks : -1;
     }
+    // Linux comm is at most 15 bytes; sanitize before including a top process
+    // label in a local support log. Never read cmdline or environment.
+    static String safeComm(String name) {
+        if (name == null || name.isEmpty()) return "unknown";
+        String clean = name.replaceAll("[^A-Za-z0-9._-]", "_");
+        return clean.substring(0, Math.min(15, clean.length()));
+    }
     static String guestRole(String name) {
         switch (name) {
             case "PosterBoard": case "SpringBoard": case "backboardd":

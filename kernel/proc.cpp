@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 
@@ -373,6 +374,21 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
 void on_exit(int status) {
   if (!g) return;
+  // PosterBoard restarts too quickly for a periodic host CPU sample to catch.
+  // Read its real lifetime CPU counters on abnormal exit, without changing its
+  // exit status, restart policy, resource limits or any guest state.
+  if ((status & 0x7f) &&
+      std::string_view(self().path) == "/Applications/PosterBoard.app/PosterBoard") {
+    struct rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+      auto millis = [](const timeval& t) -> long long {
+        return static_cast<long long>(t.tv_sec) * 1000 + t.tv_usec / 1000;
+      };
+      logf("NETFIX POSTER_EXIT pid=%d user_ms=%lld system_ms=%lld maxrss_kib=%ld",
+           self().pid, millis(usage.ru_utime), millis(usage.ru_stime),
+           static_cast<long>(usage.ru_maxrss));
+    }
+  }
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
   {

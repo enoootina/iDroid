@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -19,20 +20,24 @@ import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
 /**
  * Bounded, read-only host telemetry for the first ten minutes of a boot.
- * No account data, app arguments or arbitrary process names are logged.
+ * Only own processes, bounded sanitized comm labels, numeric counters and host memory
+ * totals are logged locally. No account data, arguments, or paths are collected here.
  * CPU is measured on surviving owned processes; short-lived processes can be missed.
  */
 final class IdleDiagnostics {
     private static final String TAG = "iDroid";
-    private static final int INTERVAL_MS = 30000;
-    private static final int SAMPLES = 20;
+    private static final int INTERVAL_MS = 15000;
+    private static final int SAMPLES = 40;
+    private static final int TOP = 12;
     private static final class Entry {
         final String role;
         final IdleCpuSample cpu;
@@ -55,6 +60,7 @@ final class IdleDiagnostics {
                     String exe = Os.readlink(new File(e, "exe").getPath());
                     if (exe.endsWith("/libikernel.so")) role = "guest";
                     else if (exe.endsWith("/" + Gpu.HOST)) role = "gpu-host";
+                    else if (exe.endsWith("/libreims_vgpu_compile.so")) role = "gpu-compiler";
                     else continue;
                 }
                 try (BufferedReader r = new BufferedReader(new FileReader(new File(e, "stat")))) {
@@ -87,7 +93,7 @@ final class IdleDiagnostics {
             if (!current(child, generation)) return;
             try (PrintWriter out = new PrintWriter(new FileOutputStream(new File(home, "idle-diagnostics.log")))) {
                 long hz = Os.sysconf(OsConstants._SC_CLK_TCK);
-                out.printf(Locale.ROOT, "NETFIX IDLE version=1 interval_ms=%d hz=%d cpu=survivors_percent_one_core battery=whole_device%n", INTERVAL_MS, hz);
+                out.printf(Locale.ROOT, "NETFIX IDLE version=2 interval_ms=%d hz=%d cpu=survivors_percent_one_core battery=whole_device%n", INTERVAL_MS, hz);
                 out.flush();
                 Map<Integer, Entry> prev = readProcesses();
                 long then = SystemClock.elapsedRealtime(), frames = DisplayLink.frames();
@@ -100,12 +106,14 @@ final class IdleDiagnostics {
                     long elapsed = now - then;
                     TreeMap<String, Long> totals = new TreeMap<>();
                     int matched = 0;
+                    List<Map.Entry<Integer, Long>> ranked = new ArrayList<>();
                     for (Map.Entry<Integer, Entry> e : next.entrySet()) {
                         Entry old = prev.get(e.getKey()), v = e.getValue();
                         if (old == null || !old.role.equals(v.role)) continue;
                         long d = IdleCpuSample.delta(old.cpu, v.cpu);
                         if (d < 0) continue;
                         matched++;
+                        if (d > 0) ranked.add(new java.util.AbstractMap.SimpleImmutableEntry<>(e.getKey(), d));
                         totals.put(v.role, totals.getOrDefault(v.role, 0L) + d);
                     }
                     int thermal = -1, temp = -1, voltage = -1, plugged = -1, current = Integer.MIN_VALUE;
@@ -123,16 +131,44 @@ final class IdleDiagnostics {
                     } catch (RuntimeException x) {
                         // Unsupported readings stay unknown.
                     }
+                    long available = -1, total = -1, threshold = -1;
+                    int lowMemory = -1;
+                    try {
+                        ActivityManager am = c.getSystemService(ActivityManager.class);
+                        if (am != null) {
+                            ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+                            am.getMemoryInfo(info);
+                            available = info.availMem / 1024;
+                            total = info.totalMem / 1024;
+                            threshold = info.threshold / 1024;
+                            lowMemory = info.lowMemory ? 1 : 0;
+                        }
+                    } catch (RuntimeException x) {
+                        // Unsupported readings stay unknown.
+                    }
                     if (!current(child, generation)) break;
                     double fps = elapsed > 0 && DisplayLink.LOADED && newFrames >= frames
                             ? 1000.0 * (newFrames - frames) / elapsed : -1;
                     out.printf(Locale.ROOT,
                             "NETFIX IDLE sample=%d dt_ms=%d scan_ms=%d owned=%d matched=%d thermal=%d battery_temp_deci_c=%d current_ua=%d voltage_mv=%d plugged=%d display_fps=%.2f%n",
                             i + 1, elapsed, now - scanStart, next.size(), matched, thermal, temp, current, voltage, plugged, fps);
+                    out.printf(Locale.ROOT, "NETFIX IDLE_MEM available_kib=%d total_kib=%d threshold_kib=%d low_memory=%d new_or_changed=%d lost_or_changed=%d%n",
+                            available, total, threshold, lowMemory, next.size() - matched, prev.size() - matched);
                     if (hz > 0 && elapsed > 0) {
                         for (Map.Entry<String, Long> e : totals.entrySet()) {
                             double cpu = 100000.0 * e.getValue() / (hz * (double) elapsed);
                             out.printf(Locale.ROOT, "NETFIX IDLE_CPU role=%s pct=%.2f%n", e.getKey(), cpu);
+                        }
+                        ranked.sort((a, b) -> {
+                            int order = Long.compare(b.getValue(), a.getValue());
+                            return order == 0 ? Integer.compare(a.getKey(), b.getKey()) : order;
+                        });
+                        for (int j = 0; j < Math.min(TOP, ranked.size()); j++) {
+                            Map.Entry<Integer, Long> e = ranked.get(j);
+                            Entry v = next.get(e.getKey());
+                            double cpu = 100000.0 * e.getValue() / (hz * (double) elapsed);
+                            out.printf(Locale.ROOT, "NETFIX IDLE_TOP pid=%d role=%s comm=%s pct=%.2f%n",
+                                    e.getKey(), v.role, IdleCpuSample.safeComm(v.cpu.name), cpu);
                         }
                     }
                     out.flush();
