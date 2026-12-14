@@ -114,3 +114,47 @@ APK was produced.
 No account values, passwords, device identifiers, keys, raw payloads, logs, or
 screenshots are copied into this checkpoint. The original evidence remains
 private; transferred diagnostic results are encrypted.
+
+## Opt-in ACM audit endpoint
+
+[Run 49385303863](https://github.com/enoootina/iDroid/actions/runs/49385303863)
+used diagnostic source `30ec67037ee87c204904e41f757d0cc40820cc6b` and harness
+`cf15a26ac893a2e65be91606fcb460ebd4056fe7`. Unlike the baseline, this explicitly
+enabled an in-memory AppleCredentialManager endpoint. Opening a diagnostic
+connection succeeds, but every external method and trap returns
+`kIOReturnUnsupported`; no context, key, credential, or successful authentication
+was implemented. The diagnostic kernel passed its separate ARM64 IOKit checks in
+[build run 49378566808](https://github.com/enoootina/iDroid/actions/runs/49378566808).
+
+The real UI reached Settings, Apple Account, and the manual sign-in form. No
+email or password was entered. The private final log establishes the following:
+
+| Boundary | Observation | Private final-log lines |
+| --- | --- | --- |
+| Service lookup | AppleCredentialManager matching now returns one service | 20399, 20401 |
+| Candidate context request | Selector 0, no scalars or OOL input, 8 inline input bytes, 21-byte inline output capacity | Retained metadata prefix |
+| Native context failure | `ACMContextCreate failed: -536870201`, the signed value of the endpoint's `kIOReturnUnsupported` | 55711, 55733 |
+| Key failure | CTK `-2` still wraps `LAContext.externalizedContext failed`; SecKey reports `-26276` | 55817 |
+| Provisioning failure | `ADIProvisioningEnd -43004` remains present | 56668 |
+
+This confirms that the native context path reaches the new endpoint. It does not
+establish a working context or prove that resolving this boundary alone will fix
+provisioning. The output size is a capacity requested by the caller, not evidence
+for the semantics of response fields. The old metadata recognizer required zero
+bytes at header offsets 5–7, so these requests remained `candidate_command=unknown`.
+The reference ABI calls those bytes padding/sub-flags, and its host fixture has a
+nonzero byte; therefore `unknown` cannot exclude its candidate create opcodes.
+The bounded recognizer was corrected separately, without logging those bytes or
+changing any command result, in `c9656d11f7c0bd515e6d04e604852e777276eadd`.
+
+The five control batches completed. The independently decrypted final result
+reported **cleanup PASS**, with no unfinished sequence. Sign-in remains
+**EXTERNAL_CONTROL_NOT_VERIFIED** for this account-free run; no APK was produced.
+
+The earlier audit run 49379451186 timed out waiting for Settings despite observing
+the home marker; its public supervisor log reported cleanup PASS. Its private
+evidence was not recovered, so the cause of that intermittent readiness failure
+is not established. Bootstrap publication was moved before readiness to permit
+an encrypted recovery round. A subsequent harness revision initially failed
+workflow validation because `wait` does not accept `if`; the minimal correction
+preserved its documented unconditional cleanup behavior before the run above.

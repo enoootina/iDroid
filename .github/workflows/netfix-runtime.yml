@@ -24,7 +24,7 @@ permissions:
 env:
   # Legacy protocol field name: this is the exact diagnostic source, not a
   # released production build. The baseline APK tree is verified separately.
-  PRODUCTION_SHA: 30ec67037ee87c204904e41f757d0cc40820cc6b
+  PRODUCTION_SHA: c9656d11f7c0bd515e6d04e604852e777276eadd
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Commitment to a random controller key kept outside the repository. This is
@@ -109,10 +109,10 @@ jobs:
               raise SystemExit('Guest artifact source comparison differs from the reviewed test-only changes')
 
           specs = [
-              {'name': 'acm-kernel', 'id': 16801929991, 'run': 49378566808,
-               'source': production, 'job': 'build', 'size': 5338197,
+              {'name': 'acm-kernel', 'id': 16807985047, 'run': 49386988474,
+               'source': production, 'job': 'build', 'size': 5338087,
                'workflow': '.github/workflows/netfix-acm-build.yml',
-               'sha256': 'c7b7199a9dfdb613c8a4dd3a2561815d36ae3d28893464af44811366f3f812fa',
+               'sha256': '8e4c24cfd7de96fc6187107f02ac5ed7c9aeba76e07020d28a56c98b3e7784b3',
                'files': {'android/ikernel': 'build/android/ikernel'}},
               {'name': 'guest', 'id': 16782264889, 'run': 49334798544,
                'source': guest_source, 'job': 'guest-build', 'size': 369369,
