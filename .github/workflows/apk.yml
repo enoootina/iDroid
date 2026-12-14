@@ -198,13 +198,15 @@ jobs:
     env:
       BASE_SOURCE: 3deb69b7701022ff841d607a6e5217e14510f349
       BASE_TREE: 11f3d39cf34402d0b714e14983358a525822e1ce
-      BASE_APK: ${{ runner.temp }}/netfix-base/NetFix-Next-00dc119.apk
       NDK_VERSION: 29.0.14206865
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Initialize runner paths
+        run: echo "BASE_APK=$RUNNER_TEMP/netfix-base/NetFix-Next-00dc119.apk" >> "$GITHUB_ENV"
 
       - name: Confirm unchanged reused component sources
         run: |
