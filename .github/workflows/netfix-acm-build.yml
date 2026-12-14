@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Diagnostic kernel only. This workflow neither builds an APK nor reports a
+# successful sign-in. The ACM audit interface remains off unless explicitly
+# enabled by the isolated native-runtime harness.
+name: NetFix ACM diagnostic kernel
+
+on:
+  push:
+    branches: [netfix-acm-probe]
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+
+concurrency:
+  group: netfix-acm-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-acm-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Android NDK
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          if [ ! -d "$NDK" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null || test -d "$NDK"
+          fi
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null
+      - name: ACM audit metadata and rejected inputs
+        run: |
+          set -euo pipefail
+          mkdir -p build/host
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+            tests/host/acm_audit_test.cpp -o build/host/acm-audit-test
+          build/host/acm-audit-test
+      - name: Build ARM64 IOKit test
+        run: |
+          set -euo pipefail
+          CXX="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+            tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp \
+            kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o build/host/iokittest
+      - name: Build diagnostic ikernel
+        run: scripts/build.sh
+      - name: Record source and binary digest
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          sha256sum build/android/ikernel
+          printf 'Diagnostic source: `%s`. ACM audit is disabled by default; sign-in is not evaluated.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: acm-kernel
+          path: |
+            build/android/ikernel
+            build/host/acm-audit-test
+            build/host/iokittest
+          if-no-files-found: error
+          retention-days: 1
+
+  iokit:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: acm-kernel
+          path: build
+      - name: IOKit default-off and rejecting audit endpoint
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          chmod 755 build/host/iokittest
+          build/host/iokittest

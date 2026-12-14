@@ -5,6 +5,7 @@
 //   scripts/test-host.sh
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "../../kernel/battery.h"
+#include "../../kernel/acm_audit.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
@@ -24,6 +26,7 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/iosurface.h"
 #include "../../kernel/mig.h"
+#include "../../kernel/log.h"
 #include "../../kernel/path.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
@@ -92,13 +95,19 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 
 namespace ipc {
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
+  if (name >= 0x8000) {
+    if (data) *data = name - 0x8000;
+    return mig::Kobj::kIoConnect;
+  }
   if (name >= 0x4000) {
     if (data) *data = name - 0x4000;
     return mig::Kobj::kIoObject;
   }
   return mig::Kobj::kNone;
 }
-uint32_t kobject_port(mig::Kobj, uint64_t data) { return 0x4000 + static_cast<uint32_t>(data); }
+uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
+  return (kind == mig::Kobj::kIoConnect ? 0x8000 : 0x4000) + static_cast<uint32_t>(data);
+}
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
 }  // namespace ipc
 
@@ -181,7 +190,7 @@ static void putCStr(std::string& o, const char* x) {
 }
 
 static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std::string* payload = nullptr,
-                   mig::Kobj kind = mig::Kobj::kIoObject) {
+                   mig::Kobj kind = mig::Kobj::kIoObject, std::vector<uint32_t>* ports = nullptr) {
   mig::Request rq{};
   rq.id = id;
   rq.kobj_data = kobj_data;
@@ -190,6 +199,7 @@ static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std
   mig::ReplySpec out;
   if (!iokit::serve(kind, rq, out)) return 0x7fffffff;
   if (payload) payload->assign(out.payload.begin(), out.payload.end());
+  if (ports) *ports = out.ports;
   return out.ret;
 }
 
@@ -212,6 +222,76 @@ static void expect(const char* what, int32_t got, int32_t want) {
 
 static constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 static constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
+static constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
+
+static uint32_t find_acm() {
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>");
+  std::vector<uint32_t> ports;
+  expect("ACM service lookup", ask(2873, 0, match, nullptr, mig::Kobj::kIoMain, &ports), 0);
+  return ports.size() == 1 ? ports[0] : 0;
+}
+
+static void check_acm_probe() {
+  // Runs in a fresh child before the parent's lazy registry load. The parent remains
+  // the default-OFF case; the probe changes neither its registry nor registry.bin.
+  acm_audit::enabled = true;
+  iokit::init();
+  FILE* capture = tmpfile();
+  if (!capture || dup2(fileno(capture), kLogFd) < 0) {
+    ++failures;
+    if (capture) fclose(capture);
+    return;
+  }
+  g_log_mask = static_cast<uint32_t>(Log::kMissing);
+  const uint32_t service = find_acm();
+  expect("audit-only service published", service >= 0x4000, 1);
+  if (service < 0x4000) { fclose(capture); return; }
+  std::string open;
+  put32(open, 2);  // This must never enter the unrelated HID FastPath client.
+  std::vector<uint32_t> ports;
+  expect("audit-only service open", ask(2862, service - 0x4000, open, nullptr,
+                                       mig::Kobj::kIoObject, &ports), 0);
+  if (ports.size() != 1 || ports[0] < 0x8000) {
+    ++failures;
+    fclose(capture);
+    return;
+  }
+  const uint32_t connection = ports[0] - 0x8000;
+  std::string request;
+  put32(request, 0);  // selector
+  put32(request, 0);  // scalar count
+  put32(request, 8);  // inline byte count
+  request.append("DRCS\x24\0\0\0", 8);
+  request.append(16, '\0');  // out-of-line input address and size
+  put32(request, 21);
+  put32(request, 0);
+  request.append(16, '\0');  // out-of-line output address and size
+  std::string payload;
+  expect("audit command always unsupported", ask(2865, connection, request, &payload,
+                                                mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("audit command has no success payload", payload.empty(), 1);
+  expect("malformed audit request unsupported", ask(2865, connection, {}, &payload,
+                                                   mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("audit memory mapping unsupported", ask(2863, connection, {}, nullptr,
+                                                mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("audit notifications unsupported", ask(2867, connection, {}, nullptr,
+                                               mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("audit set-properties unsupported", ask(2821, connection, {}, nullptr,
+                                                mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  uint64_t trap[8] = {ports[0], 0};
+  expect("audit trap unsupported", static_cast<int32_t>(iokit::user_client_trap(trap)), kIOReturnUnsupported);
+  expect("audit service close", ask(2816, connection, {}, nullptr, mig::Kobj::kIoConnect), 0);
+  rewind(capture);
+  char logs[8192]{};
+  const size_t n = fread(logs, 1, sizeof logs - 1, capture);
+  logs[n] = 0;
+  expect("audit metadata present", strstr(logs, "candidate_command=0x24") != nullptr, 1);
+  expect("audit raw command omitted", strstr(logs, "DRCS") == nullptr &&
+                                     strstr(logs, "io_connect_method body") == nullptr, 1);
+  close(kLogFd);
+  fclose(capture);
+}
 
 int main() {
   const char* tmp = getenv("TMPDIR");
@@ -270,6 +350,17 @@ int main() {
   shm::init();
   iokit::init();
   path::set_root(root);
+
+  const pid_t child = fork();
+  if (child == 0) {
+    check_acm_probe();
+    fflush(stdout);
+    _exit(failures != 0);
+  }
+  int child_status = 0;
+  expect("audit probe child", child > 0 && waitpid(child, &child_status, 0) == child &&
+                             WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0, 1);
+  expect("ACM absent with default OFF", find_acm(), 0);
 
   std::string payload;
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "acm_audit.h"
 #include "commpage.h"
 #include "gpu.h"
 #include "hostlink.h"
@@ -46,6 +47,7 @@ int g_touch_rotate = 0;
 
 namespace {
 std::atomic<bool>* g_panel_on;
+acm_audit::Budget* g_acm_audit_budget;
 }
 
 void init_panel_power() {
@@ -467,6 +469,11 @@ std::vector<Node> g_nodes;
 int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 bool g_loaded = false;
+int g_acm_audit_node = -1;
+
+bool acm_audit_record() {
+  return g_acm_audit_budget && g_acm_audit_budget->take();
+}
 
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
@@ -713,6 +720,40 @@ void add_haptics() {
   g_nodes.push_back(std::move(n));
 }
 
+// An explicitly requested diagnostic endpoint, present only in this boot's in-memory
+// registry. It owns no contexts or credentials; every user-client operation is rejected.
+// Never replace a real service if a future registry already supplies one.
+void add_acm_audit() {
+  if (!acm_audit::enabled) return;
+  int parent = 0;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (conforms(g_nodes[i], "AppleCredentialManager")) return;
+    if (g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (g_nodes.empty() || top == UINT64_MAX) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  Node n;
+  n.name = n.cls = "AppleCredentialManager";
+  n.chain = {n.cls, "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", str("AppleCredentialManager")},
+                  {"IOUserClientClass", str("AppleCredentialManagerUserClient")},
+                  {"iDroidAuditOnly", str("all-commands-unsupported")}};
+  n.parent = parent;
+  g_acm_audit_node = static_cast<int>(g_nodes.size());
+  g_nodes[parent].children.push_back(g_acm_audit_node);
+  g_nodes.push_back(std::move(n));
+}
+
 Value make_num(uint64_t n, uint32_t bits = 64) {
   Value v;
   v.t = Value::kNumber;
@@ -838,6 +879,7 @@ void load() {
   add_network_stack();
   add_smc();
   add_haptics();
+  add_acm_audit();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -2252,6 +2294,12 @@ uint64_t user_client_trap(const uint64_t* a) {
   uint64_t data = 0;
   if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != Kobj::kIoConnect || data >= g_conns.size())
     return static_cast<uint32_t>(kIOReturnBadArgument);
+  if (g_acm_audit_node >= 0 && g_conns[data].node == g_acm_audit_node) {
+    if (acm_audit_record())
+      logf("ACM_AUDIT trap host_pid=%d index=%llu status=unsupported", getpid(),
+           static_cast<unsigned long long>(a[1]));
+    return static_cast<uint32_t>(kIOReturnUnsupported);
+  }
   const std::string& cls = g_nodes[g_conns[data].node].cls;
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
   ILOG(kMissing, "IOConnectTrap %s index %llu", cls.c_str(), (unsigned long long)a[1]);
@@ -2260,9 +2308,58 @@ uint64_t user_client_trap(const uint64_t* a) {
 
 bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   load();
-  Reader rd(rq);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
+  if (g_acm_audit_node >= 0 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
+      g_conns[rq.kobj_data].node == g_acm_audit_node) {
+    // Keep only the object's identity, service link and close operation. In particular,
+    // no connect type can enter the generic HID map-memory or method success paths.
+    if (rq.id == 2800) {
+      constexpr char cls[] = "AppleCredentialManagerUserClient";
+      out.cstr(cls, sizeof cls);
+      return true;
+    }
+    if (rq.id == 2817) { out.ports.push_back(object_port(g_acm_audit_node)); return true; }
+    if (rq.id == 2816) return true;
+    if (acm_audit_record()) {
+      acm_audit::Metadata m;
+      const bool method = rq.id == 2865 || rq.id == 2866;
+      if (method && acm_audit::inspect(rq.data, rq.data_size, rq.id == 2866, m)) {
+        char command[16] = "unknown";
+        if (m.command >= 0) snprintf(command, sizeof command, "0x%02x", m.command);
+        logf("ACM_AUDIT method host_pid=%d type=%u async=%u selector=%u scalar_in=%u inline_in=%u ool_in=%llu scalar_out=%u inline_out=%u ool_out=%llu refs=%u candidate_command=%s status=unsupported",
+             getpid(), g_conns[rq.kobj_data].type, rq.id == 2866, m.selector,
+             m.scalar_input, m.inline_input, static_cast<unsigned long long>(m.ool_input),
+             m.scalar_output, m.inline_output, static_cast<unsigned long long>(m.ool_output),
+             m.async_references, command);
+      } else {
+        logf("ACM_AUDIT request host_pid=%d mig=%u bytes=%u shape=%s status=unsupported",
+             getpid(), rq.id, rq.data_size, method ? "malformed" : "unparsed");
+      }
+    }
+    // This must precede the generic Reader and raw io_connect_method body logging.
+    out.ret = kIOReturnUnsupported;
+    return true;
+  }
+  if (g_acm_audit_node >= 0 && node == g_acm_audit_node && rq.id == 2862) {
+    if (!rq.data || rq.data_size < sizeof(uint32_t)) {
+      if (acm_audit_record()) logf("ACM_AUDIT open host_pid=%d shape=malformed", getpid());
+      out.ret = kIOReturnUnsupported;
+      return true;
+    }
+    uint32_t type;
+    memcpy(&type, rq.data, sizeof type);
+    g_conns.push_back({node, type});
+    out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, g_conns.size() - 1));
+    out.u32(0);  // A real diagnostic connection; no ACM command has succeeded.
+    if (acm_audit_record()) logf("ACM_AUDIT open host_pid=%d type=%u mode=unsupported", getpid(), type);
+    return true;
+  }
+  if (g_acm_audit_node >= 0 && node == g_acm_audit_node && rq.id == 2828) {
+    out.ret = kIOReturnUnsupported;
+    return true;
+  }
+  Reader rd(rq);
   auto need_node = [&]() {
     if (node < 0) { out.ret = kIOReturnBadArgument; return false; }
     return true;
@@ -3033,6 +3130,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   (void)kIOReturnNoDevice;
 }
 
-void init() { g_latest_motion = shm::make<LatestMotion>(); }
+void init() {
+  g_latest_motion = shm::make<LatestMotion>();
+  // Before fork: the hard log bound applies to the entire boot, not each process.
+  if (acm_audit::enabled)
+    g_acm_audit_budget = new (shm::alloc(sizeof(acm_audit::Budget))) acm_audit::Budget();
+}
 
 }  // namespace idroid::iokit
