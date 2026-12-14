@@ -43,6 +43,7 @@ add_executable(ikernel
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
+  kernel/acm_context.cpp
   kernel/battery.cpp
   kernel/torch.cpp
   kernel/hostlink.cpp

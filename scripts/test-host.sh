@@ -44,8 +44,12 @@ if [ -x "$CXX" ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp -o build/host/memobjtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
+    tests/host/iokittest.cpp kernel/iokit.cpp kernel/acm_context.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
     -o build/host/iokittest
+  for ACM_CONTEXT_TEST in acm_context_test acm_context_bridge_test; do
+    "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -pthread -fno-exceptions -fno-rtti \
+      "tests/host/$ACM_CONTEXT_TEST.cpp" kernel/acm_context.cpp kernel/shm.cpp kernel/log.cpp -o "build/host/$ACM_CONTEXT_TEST"
+  done
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/signtest.cpp -o build/host/signtest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -86,10 +90,18 @@ if [ "$TARGET" = local ] && [ ! -x build/host/signtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/signtest.cpp -o build/host/signtest
 fi
+if [ "$TARGET" = local ]; then
+  for ACM_CONTEXT_TEST in acm_context_test acm_context_bridge_test; do
+    if [ ! -x "build/host/$ACM_CONTEXT_TEST" ]; then
+      "${CXX_HOST:-c++}" -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti \
+        "tests/host/$ACM_CONTEXT_TEST.cpp" kernel/acm_context.cpp kernel/shm.cpp kernel/log.cpp -o "build/host/$ACM_CONTEXT_TEST"
+    fi
+  done
+fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/acm_context_test build/host/acm_context_bridge_test build/host/signtest
   build/host/machotest
   build/host/pathtest
   build/host/fdtest
@@ -101,10 +113,12 @@ if [ "$TARGET" = local ]; then
   build/host/msgtest
   build/host/memobjtest
   build/host/iokittest
+  build/host/acm_context_test
+  build/host/acm_context_bridge_test
   build/host/signtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/acm_context_test build/host/acm_context_bridge_test build/host/signtest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
@@ -116,5 +130,7 @@ adb shell /data/local/tmp/idroid/torchtest
 adb shell /data/local/tmp/idroid/msgtest
 adb shell /data/local/tmp/idroid/memobjtest
 adb shell /data/local/tmp/idroid/iokittest
+adb shell /data/local/tmp/idroid/acm_context_test
+adb shell /data/local/tmp/idroid/acm_context_bridge_test
 adb shell /data/local/tmp/idroid/signtest
 adb shell /data/local/tmp/idroid/locktest

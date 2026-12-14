@@ -19,6 +19,7 @@
 
 #include "../../kernel/battery.h"
 #include "../../kernel/acm_audit.h"
+#include "../../kernel/acm_context_bridge.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
@@ -35,6 +36,10 @@
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
 // are stubbed here; the shared arena and its lock are the real ones (kernel/shm.cpp), and
 // so is path resolution (kernel/path.cpp), which finds the registry.
+static int test_task = 3;
+static int32_t test_pid = 100;
+static int32_t live_task_pid = 100;
+
 namespace idroid {
 
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { return 0; }
@@ -95,9 +100,14 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
 namespace ipc {
+static std::vector<uint64_t> connect_objects;
+int current_task() { return test_task; }
+int32_t pid_of_task(int task) { return task >= 0 && task < 512 ? live_task_pid : -1; }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x8000) {
-    if (data) *data = name - 0x8000;
+    const size_t index = name - 0x8000;
+    if (index >= connect_objects.size()) return mig::Kobj::kNone;
+    if (data) *data = connect_objects[index];
     return mig::Kobj::kIoConnect;
   }
   if (name >= 0x4000) {
@@ -107,10 +117,18 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   return mig::Kobj::kNone;
 }
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
-  return (kind == mig::Kobj::kIoConnect ? 0x8000 : 0x4000) + static_cast<uint32_t>(data);
+  if (kind == mig::Kobj::kIoConnect) {
+    connect_objects.push_back(data);
+    return 0x8000 + static_cast<uint32_t>(connect_objects.size() - 1);
+  }
+  return 0x4000 + static_cast<uint32_t>(data);
 }
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
 }  // namespace ipc
+
+namespace proc {
+int32_t self_pid() { return test_pid; }
+}  // namespace proc
 
 }  // namespace idroid
 
@@ -190,13 +208,18 @@ static void putCStr(std::string& o, const char* x) {
   while (o.size() & 3) o.push_back(0);
 }
 
-static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std::string* payload = nullptr,
-                   mig::Kobj kind = mig::Kobj::kIoObject, std::vector<uint32_t>* ports = nullptr) {
+static int32_t ask(uint32_t id, uint64_t kobj_data, const std::string& data, std::string* payload = nullptr,
+                   mig::Kobj kind = mig::Kobj::kIoObject, std::vector<uint32_t>* ports = nullptr,
+                   uint32_t bits = 0, uint32_t nports = 0) {
   mig::Request rq{};
+  rq.bits = bits;
+  rq.nports = nports;
   rq.id = id;
   rq.kobj_data = kobj_data;
   rq.data = reinterpret_cast<const uint8_t*>(data.data());
   rq.data_size = static_cast<uint32_t>(data.size());
+  rq.body = rq.data;  // A bounded synthetic body, also safe if a regression reaches generic logging.
+  rq.size = 24 + rq.data_size;
   mig::ReplySpec out;
   if (!iokit::serve(kind, rq, out)) return 0x7fffffff;
   if (payload) payload->assign(out.payload.begin(), out.payload.end());
@@ -225,6 +248,12 @@ static constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 static constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
 static constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
 
+static uint64_t connection_data(uint32_t port) {
+  uint64_t data = 0;
+  expect("connection port retains full kobject data", ipc::kobject_of(port, &data) == mig::Kobj::kIoConnect, 1);
+  return data;
+}
+
 static uint32_t find_acm() {
   std::string match;
   putCStr(match, "<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>");
@@ -238,38 +267,44 @@ static void capture_error(const char* operation, int error) {
   ++failures;
 }
 
-static void check_acm_probe(const char* root) {
-  // Runs in a fresh child before the parent's lazy registry load. The parent remains
-  // the default-OFF case; the probe changes neither its registry nor registry.bin.
-  acm_audit::enabled = true;
-  iokit::init();
+static FILE* capture_log(const char* root) {
   // Bionic tmpfile() defaults to /data/local/tmp when TMPDIR is unset, even on a
   // Linux host. Use the writable private root this test has already created.
   std::string capture_path = std::string(root) + "/acm-audit.XXXXXX";
   const int capture_fd = mkstemp(capture_path.data());
   if (capture_fd < 0) {
     capture_error("mkstemp", errno);
-    return;
+    return nullptr;
   }
   if (unlink(capture_path.c_str()) != 0) {
     const int error = errno;
     close(capture_fd);
     capture_error("unlink", error);
-    return;
+    return nullptr;
   }
   FILE* capture = fdopen(capture_fd, "w+");
   if (!capture) {
     const int error = errno;
     close(capture_fd);
     capture_error("fdopen", error);
-    return;
+    return nullptr;
   }
   if (dup2(capture_fd, kLogFd) < 0) {
     const int error = errno;
     fclose(capture);
     capture_error("dup2", error);
-    return;
+    return nullptr;
   }
+  return capture;
+}
+
+static void check_acm_probe(const char* root) {
+  // Runs in a fresh child before the parent's lazy registry load. The parent remains
+  // the default-OFF case; the probe changes neither its registry nor registry.bin.
+  acm_audit::enabled = true;
+  iokit::init();
+  FILE* capture = capture_log(root);
+  if (!capture) return;
   g_log_mask = static_cast<uint32_t>(Log::kMissing);
   const uint32_t service = find_acm();
   expect("audit-only service published", service >= 0x4000, 1);
@@ -284,7 +319,7 @@ static void check_acm_probe(const char* root) {
     fclose(capture);
     return;
   }
-  const uint32_t connection = ports[0] - 0x8000;
+  const uint64_t connection = connection_data(ports[0]);
   std::string request;
   put32(request, 0);  // selector
   put32(request, 0);  // scalar count
@@ -318,6 +353,270 @@ static void check_acm_probe(const char* root) {
                                      strstr(logs, "io_connect_method body") == nullptr, 1);
   close(kLogFd);
   fclose(capture);
+}
+
+static std::string context_method(const std::string& input, uint32_t output = 21) {
+  std::string request;
+  put32(request, 0);
+  put32(request, 0);
+  put32(request, static_cast<uint32_t>(input.size()));
+  request += input;
+  while (request.size() & 3) request.push_back(0);
+  request.append(16, '\0');
+  put32(request, output);
+  put32(request, 0);
+  request.append(16, '\0');
+  return request;
+}
+
+static std::string hex_bytes(const std::string& bytes) {
+  std::string out;
+  for (unsigned char byte : bytes) {
+    char part[4];
+    snprintf(part, sizeof part, "%02x ", byte);
+    out += part;
+  }
+  return out;
+}
+
+static void check_acm_context(const char* root) {
+  acm_context_bridge::enabled = true;
+  iokit::init();
+  FILE* capture = capture_log(root);
+  if (!capture) return;
+  g_log_mask = static_cast<uint32_t>(Log::kMissing) | static_cast<uint32_t>(Log::kTrap);
+  const uint32_t service = find_acm();
+  expect("experimental service published", service >= 0x4000, 1);
+  if (service < 0x4000) { fclose(capture); return; }
+  std::string open;
+  put32(open, 0);  // Only this type was observed by native audit.
+  std::vector<uint32_t> ports;
+  std::string payload;
+  expect("experimental service open", ask(2862, service - 0x4000, open, &payload,
+                                           mig::Kobj::kIoObject, &ports), 0);
+  expect("open has explicit complex reply result", payload.size() == 4 && u32At(payload, 0) == 0, 1);
+  if (ports.size() != 1 || ports[0] < 0x8000) { ++failures; fclose(capture); return; }
+  const uint32_t connection_port = ports[0];
+  const uint64_t connection = connection_data(connection_port);
+  const std::string create = context_method(std::string("DRCS\x24\0\0\x02", 8));
+  auto denied = [&](const char* label, uint32_t id, const std::string& request,
+                    int32_t expected, uint32_t bits = 0, uint32_t nports = 0) {
+    const int32_t status = ask(id, connection, request, &payload, mig::Kobj::kIoConnect,
+                               nullptr, bits, nports);
+    expect(label, status, expected);
+    expect("experimental rejection has no payload", payload.empty(), 1);
+  };
+  denied("complex Create unsupported", 2865, create, kIOReturnUnsupported, 0x80000000u);
+  denied("descriptor-bearing Create unsupported", 2865, create, kIOReturnUnsupported, 0, 1);
+  denied("async Create unsupported", 2866, create, kIOReturnUnsupported);
+  denied("malformed experimental request rejected", 2865, {}, acm_context_bridge::kBadArgument);
+  const std::string marker = "ACM_TEST_PRIVATE_BYTES_OMIT";
+  denied("context data unsupported", 2865,
+         context_method(std::string("DRCS\x28\0\0\x02", 8) + marker), kIOReturnUnsupported);
+  std::string changed = create;
+  changed[0] = 2;
+  denied("experimental selector2 unsupported", 2865, changed, kIOReturnUnsupported);
+  changed = create;
+  changed[19] = 0;
+  denied("unconfirmed header profile unsupported", 2865, changed, kIOReturnUnsupported);
+  changed = create;
+  changed[16] = 0x34;
+  denied("unobserved CreateFlags unsupported", 2865, changed, kIOReturnUnsupported);
+  changed = create;
+  changed[20] = 1;
+  denied("OOL input address is not dereferenced", 2865, changed, kIOReturnUnsupported);
+  changed = create;
+  changed[44] = 1;
+  denied("OOL output address is not dereferenced", 2865, changed, kIOReturnUnsupported);
+  changed = create;
+  changed[36] = 20;
+  denied("short Create capacity rejected", 2865, changed, acm_context_bridge::kBadArgument);
+
+  std::string other_open;
+  put32(other_open, 2);
+  std::vector<uint32_t> other_ports;
+  expect("unconfirmed client type opens only diagnostic connection",
+         ask(2862, service - 0x4000, other_open, nullptr, mig::Kobj::kIoObject, &other_ports), 0);
+  if (other_ports.size() != 1 || other_ports[0] < 0x8000) { ++failures; fclose(capture); return; }
+  expect("type2 Create cannot enter empty-context or HID success",
+         ask(2865, connection_data(other_ports[0]), create, &payload, mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("type2 rejection has no payload", payload.empty(), 1);
+
+  expect("experimental Create", ask(2865, connection, create, &payload, mig::Kobj::kIoConnect), 0);
+  expect("Create payload is exactly40 bytes", payload.size(), 40);
+  std::string handle;
+  if (payload.size() == 40) {
+    expect("Create inline result is exactly21 bytes", u32At(payload, 0), 21);
+    handle = payload.substr(4, 16);
+    expect("Create handle is nonzero", handle != std::string(16, '\0'), 1);
+    expect("experimental iOS Create tail is five zero bytes", payload.substr(20, 5) == std::string(5, '\0'), 1);
+    expect("Create pad and scalar/OOL outputs are zero", payload.substr(25) == std::string(15, '\0'), 1);
+    const std::string remove = context_method(std::string("DRCS\x02\0\0\x02", 8) + handle, 0);
+    test_pid = live_task_pid = 101;
+    denied("foreign owner Delete denied", 2865, remove, acm_context_bridge::kNotFound);
+    test_pid = 100;
+    denied("invalid live task identity denied", 2865, remove, acm_context_bridge::kNotPrivileged);
+    live_task_pid = 100;
+    expect("close does not destroy context", ask(2816, connection, {}, nullptr, mig::Kobj::kIoConnect), 0);
+    expect("new connection for owner Delete", ask(2862, service - 0x4000, open, nullptr,
+                                                  mig::Kobj::kIoObject, &ports), 0);
+    if (ports.size() == 1 && ports[0] >= 0x8000) {
+      const uint64_t new_connection = connection_data(ports[0]);
+      expect("owner Delete after connection close", ask(2865, new_connection, remove,
+                                                       &payload, mig::Kobj::kIoConnect), 0);
+      expect("Delete has empty MIG outputs", payload == std::string(16, '\0'), 1);
+      expect("stale Delete rejected", ask(2865, new_connection, remove,
+                                          &payload, mig::Kobj::kIoConnect), acm_context_bridge::kNotFound);
+      expect("stale Delete has no payload", payload.empty(), 1);
+    } else ++failures;
+  }
+  for (uint32_t id : {2863u, 2867u, 2821u})
+    denied("unimplemented connection operation unsupported", id, {}, kIOReturnUnsupported);
+  uint64_t trap[8] = {connection_port, 0};
+  expect("experimental trap unsupported", static_cast<int32_t>(iokit::user_client_trap(trap)), kIOReturnUnsupported);
+
+  rewind(capture);
+  std::string logs(65536, '\0');
+  const size_t n = fread(logs.data(), 1, logs.size(), capture);
+  logs.resize(n);
+  expect("experimental diagnostic capture stays bounded", fgetc(capture) == EOF, 1);
+  expect("experimental success is labelled truthfully",
+         logs.find("status=empty-context-only result=0") != std::string::npos, 1);
+  expect("experimental rejection is labelled truthfully", logs.find("status=rejected result=") != std::string::npos, 1);
+  expect("experimental logs use separate prefix",
+         logs.find("ACM_CONTEXT_EXPERIMENT method") != std::string::npos &&
+         logs.find("ACM_AUDIT") == std::string::npos, 1);
+  expect("raw method input is never logged",
+         logs.find("DRCS") == std::string::npos && logs.find("io_connect_method body") == std::string::npos &&
+         logs.find(marker) == std::string::npos && logs.find(hex_bytes(marker)) == std::string::npos, 1);
+  if (!handle.empty()) expect("context handle is never logged",
+                             logs.find(handle) == std::string::npos && logs.find(hex_bytes(handle)) == std::string::npos, 1);
+  close(kLogFd);
+  fclose(capture);
+}
+
+static void check_acm_transfer(const char* root) {
+  // The real IPC transport preserves shared Port::kobj_data when copying a send
+  // right. This unit models that decoded boundary, with two genuinely separate
+  // process-local g_conns vectors; it does not claim to run Mach IPC itself.
+  acm_context_bridge::enabled = true;
+  iokit::init();  // One shared context pool before the sender is forked.
+  FILE* capture = capture_log(root);
+  if (!capture) return;
+  g_log_mask = static_cast<uint32_t>(Log::kMissing) | static_cast<uint32_t>(Log::kTrap);
+  struct Transferred { uint64_t data; char handle[16]; } transferred{};
+  int channel[2];
+  if (pipe(channel) != 0) { capture_error("transfer pipe", errno); fclose(capture); return; }
+  fflush(stdout);
+  const pid_t sender = fork();
+  if (sender == 0) {
+    close(channel[0]);
+    const uint32_t service = find_acm();
+    std::string open;
+    put32(open, 0);
+    std::vector<uint32_t> ports;
+    std::string payload;
+    if (service < 0x4000 || ask(2862, service - 0x4000, open, nullptr,
+                               mig::Kobj::kIoObject, &ports) != 0 || ports.size() != 1) _exit(2);
+    transferred.data = connection_data(ports[0]);
+    const auto create = context_method(std::string("DRCS\x24\0\0\x02", 8));
+    if (ask(2865, transferred.data, create, &payload, mig::Kobj::kIoConnect) != 0 || payload.size() != 40) _exit(3);
+    memcpy(transferred.handle, payload.data() + 4, sizeof transferred.handle);
+    ssize_t sent;
+    do { sent = write(channel[1], &transferred, sizeof transferred); } while (sent < 0 && errno == EINTR);
+    fflush(stdout);
+    _exit(sent == sizeof transferred ? 0 : 4);
+  }
+  close(channel[1]);
+  ssize_t got;
+  do { got = read(channel[0], &transferred, sizeof transferred); } while (got < 0 && errno == EINTR);
+  close(channel[0]);
+  int status = 0;
+  pid_t waited = -1;
+  if (sender > 0) do { waited = waitpid(sender, &status, 0); } while (waited < 0 && errno == EINTR);
+  expect("ACM source process created transfer fixture", sender > 0 && waited == sender &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 0 && got == sizeof transferred, 1);
+  if (sender <= 0 || waited != sender || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || got != sizeof transferred) {
+    fclose(capture);
+    return;
+  }
+
+  test_task = 4;
+  test_pid = live_task_pid = 200;
+  std::string open;
+  put32(open, 2);
+  std::vector<uint32_t> ports;
+  expect("receiver creates unrelated type2 at local index0",
+         ask(2862, 1, open, nullptr, mig::Kobj::kIoObject, &ports), 0);
+  if (ports.size() != 1) { ++failures; fclose(capture); return; }
+  expect("receiver local index0 is occupied", connection_data(ports[0]) == 0, 1);
+  const std::string handle(transferred.handle, sizeof transferred.handle);
+  const auto remove = context_method(std::string("DRCS\x02\0\0\x02", 8) + handle, 0);
+  std::string payload;
+  expect("transferred ACM Delete cannot alias receiver local index0",
+         ask(2865, transferred.data, remove, &payload, mig::Kobj::kIoConnect), acm_context_bridge::kNotFound);
+  expect("transferred foreign Delete has no payload", payload.empty(), 1);
+  const auto import = context_method(std::string("DRCS\x25\0\0\x02", 8) + handle, 9);
+  expect("transferred ACM import remains unsupported",
+         ask(2865, transferred.data, import, &payload, mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("transferred import has no payload", payload.empty(), 1);
+  const uint32_t imported_port = ipc::kobject_port(mig::Kobj::kIoConnect, transferred.data);
+  uint64_t trap[8] = {imported_port, 0};
+  expect("transferred ACM trap cannot reach foreign client",
+         static_cast<int32_t>(iokit::user_client_trap(trap)), kIOReturnUnsupported);
+
+  const auto create = context_method(std::string("DRCS\x24\0\0\x02", 8));
+  expect("receiver may create only its own empty context",
+         ask(2865, transferred.data, create, &payload, mig::Kobj::kIoConnect), 0);
+  if (payload.size() == 40) {
+    const std::string own_handle = payload.substr(4, 16);
+    expect("receiver context is distinct", own_handle != handle && own_handle != std::string(16, '\0'), 1);
+    const auto own_remove = context_method(std::string("DRCS\x02\0\0\x02", 8) + own_handle, 0);
+    expect("receiver may delete its own context", ask(2865, transferred.data, own_remove,
+                                                     &payload, mig::Kobj::kIoConnect), 0);
+  } else { ++failures; }
+  test_task = 3;
+  test_pid = live_task_pid = 100;
+  expect("foreign requests preserved source owner's context",
+         ask(2865, transferred.data, remove, &payload, mig::Kobj::kIoConnect), 0);
+
+  rewind(capture);
+  std::string logs(65536, '\0');
+  const size_t n = fread(logs.data(), 1, logs.size(), capture);
+  logs.resize(n);
+  expect("transferred ACM commands never reach generic body logging",
+         logs.find("io_connect_method body") == std::string::npos &&
+         logs.find(handle) == std::string::npos && logs.find(hex_bytes(handle)) == std::string::npos, 1);
+  close(kLogFd);
+  fclose(capture);
+}
+
+static void check_acm_conflict(const char*) {
+  acm_audit::enabled = acm_context_bridge::enabled = true;
+  iokit::init();
+  expect("conflicting modes publish no ACM endpoint", find_acm(), 0);
+}
+
+static void run_child(const char* label, void (*check)(const char*), const char* root) {
+  fflush(stdout);
+  const pid_t child = fork();
+  if (child == 0) {
+    check(root);
+    fflush(stdout);
+    _exit(failures != 0);
+  }
+  int status = 0;
+  pid_t waited = -1;
+  if (child < 0) {
+    fprintf(stderr, "FAIL %s fork: errno=%d\n", label, errno);
+  } else {
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    if (waited < 0) fprintf(stderr, "FAIL %s waitpid: errno=%d\n", label, errno);
+    else if (WIFSIGNALED(status)) fprintf(stderr, "FAIL %s child: signal=%d\n", label, WTERMSIG(status));
+    else if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
+      fprintf(stderr, "FAIL %s child: exit=%d\n", label, WEXITSTATUS(status));
+  }
+  expect(label, waited == child && child > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
 }
 
 int main() {
@@ -378,26 +677,11 @@ int main() {
   iokit::init();
   path::set_root(root);
 
-  const pid_t child = fork();
-  if (child == 0) {
-    check_acm_probe(root);
-    fflush(stdout);
-    _exit(failures != 0);
-  }
-  int child_status = 0;
-  pid_t waited = -1;
-  if (child < 0) {
-    fprintf(stderr, "FAIL audit probe fork: errno=%d\n", errno);
-  } else {
-    do { waited = waitpid(child, &child_status, 0); } while (waited < 0 && errno == EINTR);
-    if (waited < 0) fprintf(stderr, "FAIL audit probe waitpid: errno=%d\n", errno);
-    else if (WIFSIGNALED(child_status))
-      fprintf(stderr, "FAIL audit probe child: signal=%d\n", WTERMSIG(child_status));
-    else if (WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0)
-      fprintf(stderr, "FAIL audit probe child: exit=%d\n", WEXITSTATUS(child_status));
-  }
-  expect("audit probe child", waited == child && child > 0 && WIFEXITED(child_status) &&
-                             WEXITSTATUS(child_status) == 0, 1);
+  expect("ACM modes default OFF", !acm_audit::enabled && !acm_context_bridge::enabled, 1);
+  run_child("audit probe child", check_acm_probe, root);
+  run_child("experimental context child", check_acm_context, root);
+  run_child("transferred context child", check_acm_transfer, root);
+  run_child("conflicting modes child", check_acm_conflict, root);
   expect("ACM absent with default OFF", find_acm(), 0);
 
   std::string payload;

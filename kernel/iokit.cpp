@@ -25,6 +25,7 @@
 
 #include "battery.h"
 #include "acm_audit.h"
+#include "acm_context_bridge.h"
 #include "commpage.h"
 #include "gpu.h"
 #include "hostlink.h"
@@ -48,6 +49,7 @@ int g_touch_rotate = 0;
 namespace {
 std::atomic<bool>* g_panel_on;
 acm_audit::Budget* g_acm_audit_budget;
+acm_context::State* g_acm_context_state;
 }
 
 void init_panel_power() {
@@ -469,7 +471,7 @@ std::vector<Node> g_nodes;
 int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 bool g_loaded = false;
-int g_acm_audit_node = -1;
+int g_acm_node = -1;
 
 bool acm_audit_record() {
   return g_acm_audit_budget && g_acm_audit_budget->take();
@@ -720,11 +722,11 @@ void add_haptics() {
   g_nodes.push_back(std::move(n));
 }
 
-// An explicitly requested diagnostic endpoint, present only in this boot's in-memory
-// registry. It owns no contexts or credentials; every user-client operation is rejected.
+// An explicitly requested endpoint, present only in this boot's in-memory registry.
+// Audit mode rejects commands; the separate experimental mode owns only empty contexts.
 // Never replace a real service if a future registry already supplies one.
 void add_acm_audit() {
-  if (!acm_audit::enabled) return;
+  if (acm_audit::enabled == acm_context_bridge::enabled) return;  // Both off, or invalid both on.
   int parent = 0;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
@@ -748,9 +750,11 @@ void add_acm_audit() {
   n.props.dict = {{"IOClass", str("AppleCredentialManager")},
                   {"IOUserClientClass", str("AppleCredentialManagerUserClient")},
                   {"iDroidAuditOnly", str("all-commands-unsupported")}};
+  if (acm_context_bridge::enabled)
+    n.props.dict.back() = {"iDroidExperimentalACM", str("empty-context-only")};
   n.parent = parent;
-  g_acm_audit_node = static_cast<int>(g_nodes.size());
-  g_nodes[parent].children.push_back(g_acm_audit_node);
+  g_acm_node = static_cast<int>(g_nodes.size());
+  g_nodes[parent].children.push_back(g_acm_node);
   g_nodes.push_back(std::move(n));
 }
 
@@ -2292,14 +2296,16 @@ bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
 uint64_t user_client_trap(const uint64_t* a) {
   load();
   uint64_t data = 0;
-  if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != Kobj::kIoConnect || data >= g_conns.size())
+  if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != Kobj::kIoConnect)
     return static_cast<uint32_t>(kIOReturnBadArgument);
-  if (g_acm_audit_node >= 0 && g_conns[data].node == g_acm_audit_node) {
+  if (acm_context_bridge::is_connection(data)) {
     if (acm_audit_record())
-      logf("ACM_AUDIT trap host_pid=%d index=%llu status=unsupported", getpid(),
+      logf("%s trap host_pid=%d index=%llu status=unsupported",
+           acm_context_bridge::enabled ? "ACM_CONTEXT_EXPERIMENT" : "ACM_AUDIT", getpid(),
            static_cast<unsigned long long>(a[1]));
     return static_cast<uint32_t>(kIOReturnUnsupported);
   }
+  if (data >= g_conns.size()) return static_cast<uint32_t>(kIOReturnBadArgument);
   const std::string& cls = g_nodes[g_conns[data].node].cls;
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
   ILOG(kMissing, "IOConnectTrap %s index %llu", cls.c_str(), (unsigned long long)a[1]);
@@ -2310,8 +2316,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   load();
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
-  if (g_acm_audit_node >= 0 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-      g_conns[rq.kobj_data].node == g_acm_audit_node) {
+  if (kind == Kobj::kIoConnect && acm_context_bridge::is_connection(rq.kobj_data)) {
+    // The tag survives IPC transfer. Resolve it before any process-local connection
+    // lookup, and reject absent/ambiguous modes without entering the generic path.
+    if (g_acm_node < 0 || acm_audit::enabled == acm_context_bridge::enabled) {
+      out.ret = kIOReturnUnsupported;
+      return true;
+    }
+    const uint32_t type = acm_context_bridge::connection_type(rq.kobj_data);
     // Keep only the object's identity, service link and close operation. In particular,
     // no connect type can enter the generic HID map-memory or method success paths.
     if (rq.id == 2800) {
@@ -2319,43 +2331,73 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.cstr(cls, sizeof cls);
       return true;
     }
-    if (rq.id == 2817) { out.ports.push_back(object_port(g_acm_audit_node)); return true; }
+    if (rq.id == 2817) { out.ports.push_back(object_port(g_acm_node)); return true; }
+    // Context lifetime is not inferred from connection lifetime. No implicit destroy.
     if (rq.id == 2816) return true;
+    const bool method = rq.id == 2865 || rq.id == 2866;
+    out.ret = kIOReturnUnsupported;
+    if (acm_context_bridge::enabled && g_acm_context_state && method &&
+        type == 0) {  // Only the native-audited open type.
+      acm_context::Pool pool(*g_acm_context_state);
+      // A synchronous method has no descriptors. mig::parse skips OOL descriptors,
+      // so nports alone cannot establish that this is a plain inline request.
+      const bool descriptors = (rq.bits & 0x80000000u) != 0 || rq.nports != 0;
+      const auto reply = acm_context_bridge::dispatch(pool, rq.data, rq.data_size,
+                                                     rq.id == 2866, descriptors);
+      out.ret = reply.status;
+      if (reply.size) out.append(reply.payload.data(), reply.size);
+    }
     if (acm_audit_record()) {
       acm_audit::Metadata m;
-      const bool method = rq.id == 2865 || rq.id == 2866;
       if (method && acm_audit::inspect(rq.data, rq.data_size, rq.id == 2866, m)) {
         char command[16] = "unknown";
         if (m.command >= 0) snprintf(command, sizeof command, "0x%02x", m.command);
-        logf("ACM_AUDIT method host_pid=%d type=%u async=%u selector=%u scalar_in=%u inline_in=%u ool_in=%llu scalar_out=%u inline_out=%u ool_out=%llu refs=%u candidate_command=%s status=unsupported",
-             getpid(), g_conns[rq.kobj_data].type, rq.id == 2866, m.selector,
-             m.scalar_input, m.inline_input, static_cast<unsigned long long>(m.ool_input),
-             m.scalar_output, m.inline_output, static_cast<unsigned long long>(m.ool_output),
-             m.async_references, command);
+        if (acm_context_bridge::enabled) {
+          logf("ACM_CONTEXT_EXPERIMENT method host_pid=%d type=%u async=%u selector=%u scalar_in=%u inline_in=%u ool_in=%llu scalar_out=%u inline_out=%u ool_out=%llu refs=%u candidate_command=%s status=%s result=%#x",
+               getpid(), type, rq.id == 2866, m.selector,
+               m.scalar_input, m.inline_input, static_cast<unsigned long long>(m.ool_input),
+               m.scalar_output, m.inline_output, static_cast<unsigned long long>(m.ool_output),
+               m.async_references, command, out.ret == 0 ? "empty-context-only" : "rejected",
+               static_cast<uint32_t>(out.ret));
+        } else {
+          logf("ACM_AUDIT method host_pid=%d type=%u async=%u selector=%u scalar_in=%u inline_in=%u ool_in=%llu scalar_out=%u inline_out=%u ool_out=%llu refs=%u candidate_command=%s status=unsupported",
+               getpid(), type, rq.id == 2866, m.selector,
+               m.scalar_input, m.inline_input, static_cast<unsigned long long>(m.ool_input),
+               m.scalar_output, m.inline_output, static_cast<unsigned long long>(m.ool_output),
+               m.async_references, command);
+        }
       } else {
-        logf("ACM_AUDIT request host_pid=%d mig=%u bytes=%u shape=%s status=unsupported",
-             getpid(), rq.id, rq.data_size, method ? "malformed" : "unparsed");
+        if (acm_context_bridge::enabled)
+          logf("ACM_CONTEXT_EXPERIMENT request host_pid=%d mig=%u bytes=%u shape=%s status=rejected result=%#x",
+               getpid(), rq.id, rq.data_size, method ? "malformed" : "unparsed",
+               static_cast<uint32_t>(out.ret));
+        else
+          logf("ACM_AUDIT request host_pid=%d mig=%u bytes=%u shape=%s status=unsupported",
+               getpid(), rq.id, rq.data_size, method ? "malformed" : "unparsed");
       }
     }
     // This must precede the generic Reader and raw io_connect_method body logging.
-    out.ret = kIOReturnUnsupported;
     return true;
   }
-  if (g_acm_audit_node >= 0 && node == g_acm_audit_node && rq.id == 2862) {
+  if (g_acm_node >= 0 && node == g_acm_node && rq.id == 2862) {
     if (!rq.data || rq.data_size < sizeof(uint32_t)) {
-      if (acm_audit_record()) logf("ACM_AUDIT open host_pid=%d shape=malformed", getpid());
+      if (acm_audit_record()) logf("%s open host_pid=%d shape=malformed",
+                                 acm_context_bridge::enabled ? "ACM_CONTEXT_EXPERIMENT" : "ACM_AUDIT", getpid());
       out.ret = kIOReturnUnsupported;
       return true;
     }
     uint32_t type;
     memcpy(&type, rq.data, sizeof type);
-    g_conns.push_back({node, type});
-    out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, g_conns.size() - 1));
-    out.u32(0);  // A real diagnostic connection; no ACM command has succeeded.
-    if (acm_audit_record()) logf("ACM_AUDIT open host_pid=%d type=%u mode=unsupported", getpid(), type);
+    // Each open still allocates its own Mach send-right-backed object. No new
+    // cache/refcount/lifetime rule: only its routing data stops being a local index.
+    out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, acm_context_bridge::connection(type)));
+    out.u32(0);  // A real connection; open alone has not created any ACM context.
+    if (acm_audit_record()) logf("%s open host_pid=%d type=%u mode=%s",
+                               acm_context_bridge::enabled ? "ACM_CONTEXT_EXPERIMENT" : "ACM_AUDIT",
+                               getpid(), type, acm_context_bridge::enabled ? "empty-context-experiment" : "unsupported");
     return true;
   }
-  if (g_acm_audit_node >= 0 && node == g_acm_audit_node && rq.id == 2828) {
+  if (g_acm_node >= 0 && node == g_acm_node && rq.id == 2828) {
     out.ret = kIOReturnUnsupported;
     return true;
   }
@@ -3133,8 +3175,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
 void init() {
   g_latest_motion = shm::make<LatestMotion>();
   // Before fork: the hard log bound applies to the entire boot, not each process.
-  if (acm_audit::enabled)
+  if (acm_audit::enabled != acm_context_bridge::enabled)
     g_acm_audit_budget = new (shm::alloc(sizeof(acm_audit::Budget))) acm_audit::Budget();
+  if (acm_context_bridge::enabled && !acm_audit::enabled)
+    g_acm_context_state = new (shm::alloc(sizeof(acm_context::State))) acm_context::State();
 }
 
 }  // namespace idroid::iokit

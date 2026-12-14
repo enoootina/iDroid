@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Diagnostic kernel only. This workflow neither builds an APK nor reports a
-# successful sign-in. The ACM audit interface remains off unless explicitly
-# enabled by the isolated native-runtime harness.
+# successful sign-in. Both ACM modes remain off unless explicitly enabled by
+# the isolated native-runtime harness. Empty-context responses are experimental.
 name: NetFix ACM diagnostic kernel
 
 on:
   push:
-    branches: [netfix-acm-probe]
+    branches: [netfix-acm-probe, netfix-acm-context]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-acm-probe'
+    if: github.repository == 'enoootina/iDroid' && (github.ref == 'refs/heads/netfix-acm-probe' || github.ref == 'refs/heads/netfix-acm-context')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -50,7 +50,16 @@ jobs:
           CXX="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
           "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
             tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp \
-            kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o build/host/iokittest
+            kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp kernel/acm_context.cpp -o build/host/iokittest
+      - name: Build ARM64 empty-context core and bridge tests
+        run: |
+          set -euo pipefail
+          CXX="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          for component in acm_context acm_context_bridge; do
+            "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -pthread -fno-exceptions -fno-rtti \
+              "tests/host/${component}_test.cpp" kernel/acm_context.cpp kernel/shm.cpp kernel/log.cpp \
+              -o "build/host/${component}-test"
+          done
       - name: Build diagnostic ikernel
         run: scripts/build.sh
       - name: Record source and binary digest
@@ -59,7 +68,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --exit-code
           sha256sum build/android/ikernel
-          printf 'Diagnostic source: `%s`. ACM audit is disabled by default; sign-in is not evaluated.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Diagnostic source: `%s`. ACM modes are disabled by default; empty-context responses are experimental and sign-in is not evaluated.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: acm-kernel
@@ -67,6 +76,8 @@ jobs:
             build/android/ikernel
             build/host/acm-audit-test
             build/host/iokittest
+            build/host/acm_context-test
+            build/host/acm_context_bridge-test
           if-no-files-found: error
           retention-days: 1
 
@@ -79,9 +90,11 @@ jobs:
         with:
           name: acm-kernel
           path: build
-      - name: IOKit default-off and rejecting audit endpoint
+      - name: IOKit isolation and empty-context experiment bounds
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
-          chmod 755 build/host/iokittest
+          chmod 755 build/host/iokittest build/host/acm_context-test build/host/acm_context_bridge-test
+          build/host/acm_context-test
+          build/host/acm_context_bridge-test
           build/host/iokittest
