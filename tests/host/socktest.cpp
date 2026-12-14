@@ -31,7 +31,7 @@
 #include "../../kernel/vm.h"
 
 static std::string test_root = "/";
-static bool route_up;
+static uint32_t route_addr;
 static int route_source = -1;
 
 namespace idroid {
@@ -86,7 +86,7 @@ bool is_writable_fd(int) { return false; }
 
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
-bool net_ipv4_route() { return route_up; }
+uint32_t net_ipv4_source() { return route_addr; }
 }
 
 using namespace idroid;
@@ -168,13 +168,13 @@ static bool readable(int fd, int ms = 0) {
 
 // Publish the same rename as Android's NetworkLink. Stand in for epoll_main
 // by dispatching the actual inotify event; no guest NECP call is involved.
-static bool publish_route(bool up) {
+static bool publish_route(bool up, uint32_t source = htonl(0x0a000001)) {
   std::string file = test_root + "/../network-v4";
   std::string tmp = file + ".tmp";
   int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd < 0) return false;
   close(fd);
-  route_up = up;
+  route_addr = up ? source : 0;
   if (rename(tmp.c_str(), file.c_str())) return false;
   if (route_source < 0) return true;  // initial publication
   if (!readable(route_source, 1000)) return false;
@@ -210,10 +210,27 @@ static void necp_monitor() {
   check("NECP all clients get the new route", consume(first, true) && readable(first) &&
         consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
   check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
+  // A VPN or network handoff can change the source address without losing the
+  // IPv4 route. The unread result must reach every client, even though its path
+  // flags still report a satisfied IPv4 route.
+  check("NECP source change wakes idle monitors", publish_route(true, htonl(0x0a000002)) &&
+        readable(first) && readable(second));
+  check("NECP all clients get the changed source route", consume(first, true) && readable(first) &&
+        consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
+  check("NECP unchanged source stays quiet", publish_route(true, htonl(0x0a000002)) &&
+        !readable(first) && !readable(second));
+  // The periodic probe must also catch a change if the panel did not publish it.
+  route_addr = htonl(0x0a000003);
+  trap::necp_route_tick();
+  check("NECP source change without panel update", readable(first) && readable(second) &&
+        consume(first, true) && consume(first, true) && consume(second, true) &&
+        !readable(first) && !readable(second));
+  trap::necp_route_tick();
+  check("NECP repeated source probe stays quiet", !readable(first) && !readable(second));
   int alias = dup(first);
   if (alias >= 0) trap::necp_duplicated(first, alias);
   // No rename: the panel has stopped with an old network-v4 file in place.
-  route_up = false;
+  route_addr = 0;
   trap::necp_route_tick();
   check("NECP stale panel file", readable(first) && readable(second) && consume(second, false));
   trap::necp_before_fork();

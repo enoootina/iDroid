@@ -255,8 +255,10 @@ static int public_get(NSString *url) {
 // A unique synthetic item in this disposable CI guest, in its own access
 // group from netfix_smoke.entitlements. Never read or modify Apple Account
 // items, grant privileged entitlements, or bypass keychain access controls.
-static void keychain_probe(void) {
+static int keychain_probe(void) {
     dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block BOOL ok=NO;
+    __block BOOL missingEntitlement=NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
         NSDictionary *query=@{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService:@"dev.netfix.ci.synthetic",
@@ -277,14 +279,19 @@ static void keychain_probe(void) {
             OSStatus c=SecItemDelete((__bridge CFDictionaryRef)query);
             printf("NETFIX keychain stage=read status=%d matched=%d\n",(int)b,equal);
             printf("NETFIX keychain stage=delete status=%d\n",(int)c);
-            printf("NETFIX_KEYCHAIN %s\n",equal && c==errSecSuccess?"PASS":"FAIL");
-        } else if(a==errSecMissingEntitlement) {
-            puts("NETFIX_KEYCHAIN FAIL (own-group entitlement rejected)");
-        } else puts("NETFIX_KEYCHAIN FAIL");
+            ok=equal && c==errSecSuccess;
+        } else missingEntitlement=a==errSecMissingEntitlement;
         dispatch_semaphore_signal(done);
     });
-    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC)))
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC))) {
         puts("NETFIX_KEYCHAIN UNVERIFIED (timeout)");
+        return 0;
+    }
+    // Print one terminal verdict here. A late worker may still report its
+    // numeric stages, but cannot turn an already-timed-out probe into PASS.
+    if(missingEntitlement) puts("NETFIX_KEYCHAIN FAIL (own-group entitlement rejected)");
+    else printf("NETFIX_KEYCHAIN %s\n",ok?"PASS":"FAIL");
+    return ok;
 }
 
 // Credential-free browser diagnostics. No account data, no authentication
@@ -984,7 +991,7 @@ int main(int argc,char **argv) {
         int icloudBody=public_get(@"https://www.icloud.com/");
         int accountBody=public_get(@"https://account.apple.com/");
         printf("NETFIX_PUBLIC_GET %s\n",icloudBody && accountBody?"PASS":"FAIL");
-        keychain_probe();
+        int keychain=keychain_probe();
         puts("NETFIX phase=webkit-credential-free");
         int localForm=webkit_page(YES,"synthetic-form");
         int publicPage=webkit_page(NO,"icloud-public");
@@ -1013,7 +1020,10 @@ int main(int argc,char **argv) {
         puts("NETFIX phase=guard-and-log");
         int guards=guard_protection_probe();
         log_store_probe();
-        int ok=activation && network && transport && services && web && icloudBody && accountBody && guards;
+        // All required credential-free probes must pass. Endpoint reachability
+        // alone cannot pass a broken Keychain or WebKit, or prove real sign-in.
+        int ok=activation && network && transport && services && web && icloudBody && accountBody &&
+               guards && keychain && localForm && publicPage;
         printf("NETFIX_RESULT %s\n",ok?"PASS":"FAIL");
         return ok?0:1;
     }

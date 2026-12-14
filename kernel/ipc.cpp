@@ -68,7 +68,7 @@ struct Msg {
   Desc* descs;
   uint8_t* body;
   uint32_t body_len;
-  int32_t sender_pid;
+  int32_t sender_pid;                 // zero for kernel-originated messages
   uint32_t sender_uid, sender_gid;    // effective, at send time
   uint32_t sender_ruid, sender_rgid;  // real, at send time
   int32_t sender_auid;                // audit user id at send time
@@ -1080,10 +1080,11 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   m->bits = bits & 0x80000000u;
   m->id = id;
   m->sender_pid = g->tasks[g_task].pid;
-  m->sender_uid = proc::cred().euid;
-  m->sender_gid = proc::cred().egid;
-  m->sender_ruid = proc::cred().ruid;
-  m->sender_rgid = proc::cred().rgid;
+  const proc::Cred& sender = proc::process_cred();
+  m->sender_uid = sender.euid;
+  m->sender_gid = sender.egid;
+  m->sender_ruid = sender.ruid;
+  m->sender_rgid = sender.rgid;
   m->sender_asid = proc::asid();
   m->sender_auid = trap::audit_auid_of(m->sender_asid);
   uint32_t local_disp = (bits >> 8) & 0x1F;
@@ -1270,6 +1271,26 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   return meta;
 }
 
+// XNU mach/message.h gives kernel messages a security token {0, 1} and an
+// all-zero audit token. A null message denotes a kernel-generated error reply.
+// Guest messages carry the credentials captured when they were enqueued,
+// even if an identity changes before this copyout.
+void copyout_sender_tokens(const Msg* m, uint8_t* trailer) {
+  const bool kernel = !m || m->sender_pid == 0;
+  const uint32_t sender[2] = {kernel ? 0u : m->sender_uid, kernel ? 1u : m->sender_gid};
+  memcpy(trailer + 12, sender, sizeof sender);
+  if (kernel) {
+    memset(trailer + 20, 0, 32);
+    return;
+  }
+  const int32_t audit[8] = {
+      m->sender_auid, static_cast<int32_t>(m->sender_uid),
+      static_cast<int32_t>(m->sender_gid), static_cast<int32_t>(m->sender_ruid),
+      static_cast<int32_t>(m->sender_rgid), m->sender_pid,
+      m->sender_asid ? m->sender_asid : 100000, 1};
+  memcpy(trailer + 20, audit, sizeof audit);
+}
+
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
 void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
@@ -1328,11 +1349,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   uint32_t tsize = trailer_size(options);
   memcpy(tr + 4, &tsize, 4);
   memcpy(tr + 8, &meta.seqno, 4);
-  int32_t euid = static_cast<int32_t>(m->sender_uid), egid = static_cast<int32_t>(m->sender_gid);
-  int32_t ruid = static_cast<int32_t>(m->sender_ruid), rgid = static_cast<int32_t>(m->sender_rgid);
-  int32_t asid = m->sender_asid ? m->sender_asid : 100000;
-  int32_t audit[8] = {m->sender_auid, euid, egid, ruid, rgid, m->sender_pid, asid, 1};
-  memcpy(tr + 20, audit, 32);
+  copyout_sender_tokens(m, tr);
   memcpy(tr + 52, &meta.context, 8);
   memcpy(out + meta.size, tr, tsize);
   if (log_on(Log::kTrap)) {
@@ -1391,7 +1408,8 @@ struct ReceiveIssue {
   bool via_set = false;
 };
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
-                 uint32_t* out_size, ReceiveIssue* issue = nullptr) {
+                 uint32_t* out_size, ReceiveIssue* issue = nullptr, bool linear_copyout = false) {
+  *out_size = 0;
   // A blocked receiver owns a reference to the original port object in XNU.
   // Names in this implementation can be reused; do not re-resolve a recycled
   // name to an unrelated port after wakeup.
@@ -1464,8 +1482,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
             // XNU mach_msg_receive_too_large reports the message proper in
             // msgh_size (libdispatch adds its own trailer space). The queued
             // message is untouched. LARGE_IDENTITY identifies the member.
-            if (cap >= 8) memcpy(buf + 4, &message_size, 4);
-            if ((options & 0x8) && cap >= 16) {
+            if (!linear_copyout && cap >= 8) memcpy(buf + 4, &message_size, 4);
+            if (!linear_copyout && (options & 0x8) && cap >= 16) {
               uint32_t idx = rev(g_task)[id];
               uint32_t on = idx ? name_of(idx) : 0;
               memcpy(buf + 12, &on, 4);
@@ -1488,27 +1506,23 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           uint8_t error_trailer[68] = {};
           memcpy(error_trailer + 4, &trailer, 4);
           memcpy(error_trailer + 8, &seqno, 4);
-          // Keep the original sender's audit information, as in normal
-          // copyout. An error must never grant a new right or impersonate
-          // a different sender.
-          const int32_t audit[8] = {
-              m->sender_auid, static_cast<int32_t>(m->sender_uid),
-              static_cast<int32_t>(m->sender_gid), static_cast<int32_t>(m->sender_ruid),
-              static_cast<int32_t>(m->sender_rgid), m->sender_pid,
-              m->sender_asid ? m->sender_asid : 100000, 1};
-          memcpy(error_trailer + 20, audit, sizeof(audit));
+          // XNU ipc_kmsg_copyout_dest_to_user turns this into a kernel-origin
+          // error reply; the discarded sender's body and tokens are not copied.
+          copyout_sender_tokens(nullptr, error_trailer);
           memcpy(error_trailer + 52, &context, sizeof(context));
           if (m->dest_send_ref) {
             m->dest_send_ref = false;
             drop_send(id);
           }
           destroy_msg(m);
-          // XNU ipc_kmsg_put_to_user rejects a buffer shorter than the
-          // minimal header, but clips its trailer to the remaining space.
+          // XNU ipc_kmsg_put_to_user requires the complete error reply for
+          // linear kevent copyout. Scalar receives only require the header,
+          // and clip its trailer to the remaining space.
           // Preserve TOO_LARGE when that header fits; never write outside
           // the caller's capacity. The trailer's length field still names
           // the requested format, even when only a prefix is delivered.
-          if (cap < sizeof(header)) return MACH_RCV_INVALID_DATA;
+          if (cap < sizeof(header) ||
+              (linear_copyout && cap - sizeof(header) < trailer)) return MACH_RCV_INVALID_DATA;
           const uint32_t trailer_capacity = cap - sizeof(header);
           const uint32_t copied_trailer = trailer < trailer_capacity ? trailer : trailer_capacity;
           memcpy(buf, header, sizeof(header));
@@ -2909,8 +2923,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       }
     }
     if (result && result != MACH_RCV_INTERRUPTED &&
-        (result != MACH_RCV_TIMED_OUT || timeout >= 1000))
-      auth_trace::event(auth_trace::Stage::IpcError, a.id, result);
+        (result != MACH_RCV_TIMED_OUT || timeout >= 1000)) {
+      const auto stage = result == MACH_RCV_TOO_LARGE && (a.options & 0x4) ?
+          auth_trace::Stage::IpcProbe : auth_trace::Stage::IpcError;
+      auth_trace::event(stage, a.id, result);
+    }
     return result;
   }
   return MACH_MSG_SUCCESS;
@@ -2929,8 +2946,9 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
   return true;
 }
 
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size) {
-  return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size);
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
+                      uint32_t* out_size, bool linear_copyout) {
+  return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size, nullptr, linear_copyout);
 }
 
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {

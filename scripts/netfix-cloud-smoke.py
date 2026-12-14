@@ -12,6 +12,24 @@ import subprocess
 import sys
 import time
 
+def complete_lines(text):
+    """Keep only newline-terminated records from a possibly growing log."""
+    return text.split("\n")[:-1]
+
+
+def terminal_pass(lines, marker):
+    """Require one unambiguous verdict; a late PASS cannot erase a timeout."""
+    verdicts = [line for line in lines if line.startswith(marker + " ")]
+    return verdicts == [marker + " PASS"]
+
+
+def smoke_passed(lines):
+    # Keep these independent checks even when the guest's aggregate passes.
+    # A previous probe omitted Keychain and WebKit from its aggregate result.
+    return all(terminal_pass(lines, marker) for marker in (
+        "NETFIX_RESULT", "NETFIX_WEBKIT_PROBE", "NETFIX_KEYCHAIN"))
+
+
 def host_network():
     # The same public destinations, same HEAD method, ordinary TLS validation.
     # No proxy overrides on the guest; host explicitly tests direct egress.
@@ -445,20 +463,20 @@ def main():
                 if time.monotonic() >= next_heartbeat:
                     print("NETFIX heartbeat probe_output=" + str(output.is_file()), flush=True)
                     next_heartbeat = time.monotonic() + 30
+                # Sample exit before reading: once exit is observed, include the
+                # records already written instead of stopping on an older snapshot.
+                exit_code = proc.poll()
                 if output.is_file():
-                    lines = output.read_text(errors="replace").splitlines()
-                    # The last line can be partial while the guest is writing.
-                    complete = [line for line in output.read_text(errors="replace").splitlines(keepends=True)
-                                if line.endswith("\n") and line.startswith("NETFIX")]
+                    lines = complete_lines(output.read_text(errors="replace"))
+                    complete = [line for line in lines if line.startswith("NETFIX")]
                     for line in complete[seen:]:
-                        print(line.rstrip(), flush=True)
+                        print(line, flush=True)
                     seen = len(complete)
                     if any(line.startswith("NETFIX_RESULT ") for line in lines):
-                        status = 0 if ("NETFIX_RESULT PASS" in lines and
-                                       "NETFIX_WEBKIT_PROBE PASS" in lines) else 1
+                        status = 0 if smoke_passed(lines) else 1
                         break
-                if proc.poll() is not None:
-                    print("NETFIX boot process exited", proc.returncode)
+                if exit_code is not None:
+                    print("NETFIX boot process exited", exit_code)
                     break
                 time.sleep(2)
     finally:
@@ -470,7 +488,7 @@ def main():
             proc.wait(timeout=10)
         cache.write_bytes(original)
         # Only the probe's public-host status lines are kept; no raw guest logs or firmware.
-        lines = output.read_text(errors="replace").splitlines() if output.is_file() else []
+        lines = complete_lines(output.read_text(errors="replace")) if output.is_file() else []
         results = [line for line in lines if line.startswith("NETFIX")]
         if not any(line.startswith("NETFIX_RESULT ") for line in results):
             results.append("NETFIX_RESULT INCOMPLETE (boot or probe timeout)")
@@ -510,7 +528,7 @@ def main():
         runtime_catalog_count = 0
         auth_trace_pattern = re.compile(
             r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|transparencyd|familycircled|networkserviceproxy|amsengagementd|syncdefaultsd|bluetoothd|webkit-networking|dns|probe) "
-            r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
+            r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|ipc-probe|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
             r"target=(?:none|other|kv-sync|setsockopt|getsockopt|transparency|family|networkproxy|engagement|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|transparencyd|familycircled|networkserviceproxy|amsengagementd|syncdefaultsd|bluetoothd|webkit-networking|dns|probe) capped=[01]")
         auth_trace_probe_stages = set()
         push_pids = set()
@@ -844,7 +862,12 @@ def main():
                 results.append("NETFIX_JSC_CONTROL INCOMPLETE (crash or timeout)")
         else:
             results.append("NETFIX_JSC_CONTROL INCOMPLETE (no output)")
-        results.append("NETFIX_WEBKIT_GATE " + ("PASS" if "NETFIX_WEBKIT_PROBE PASS" in results else "FAIL"))
+        webkit_ok = terminal_pass(results, "NETFIX_WEBKIT_PROBE")
+        keychain_ok = terminal_pass(results, "NETFIX_KEYCHAIN")
+        results.append("NETFIX_WEBKIT_GATE " + ("PASS" if webkit_ok else "FAIL"))
+        results.append("NETFIX_KEYCHAIN_GATE " + ("PASS" if keychain_ok else "FAIL"))
+        if not smoke_passed(results):
+            status = 1
         report.write_text("\n".join(host_results + results) + "\n")
         print(report.read_text(), end="")
     return status

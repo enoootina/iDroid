@@ -1036,6 +1036,7 @@ static thread_local Cred t_cred;
 static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
+const Cred& process_cred() { return self().cred; }
 
 bool assumed_identity() { return assumed(); }
 

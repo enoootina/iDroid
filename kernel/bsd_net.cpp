@@ -1081,6 +1081,7 @@ struct NecpState {
   size_t nflows = 0;
   bool signalled = false;
   bool up = false;
+  uint32_t source = 0;
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -1341,12 +1342,16 @@ void stop_unused_route_watch() {
 }
 
 void refresh_route() {
-  bool up = net_ipv4_route();
+  // A VPN/network handoff can replace the selected source while IPv4 stays up.
+  // Adapted from tiann/iDroid commit 38f7bd92362ca65d290ab869632f10c5fc88aa86 (GPL-3.0-or-later).
+  const uint32_t source = net_ipv4_source();
+  const bool up = source != 0;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    if (up == state.up) continue;
+    if (up == state.up && source == state.source) continue;
     state.up = up;
+    state.source = source;
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
   }

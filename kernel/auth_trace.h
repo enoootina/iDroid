@@ -73,41 +73,73 @@ inline const char* dependency(const void* data, size_t size) {
 }
 
 enum class Stage : unsigned {
-  Start, Exit, Bootstrap, Peer, IpcError, Connect, SocketError, Necp, SignatureError, Count
+  Start, Exit, Bootstrap, Peer, IpcError, Connect, SocketError, Necp, SignatureError, IpcProbe, Count
 };
 inline constexpr const char* kStages[] = {
   "start", "exit", "bootstrap", "peer", "ipc-error", "connect",
-  "socket-error", "necp", "signature-error"
+  "socket-error", "necp", "signature-error", "ipc-probe"
 };
 static_assert(sizeof(kStages)/sizeof(*kStages) == static_cast<unsigned>(Stage::Count));
 inline std::atomic<const char*> g_role{nullptr};
 inline std::atomic<int32_t> g_pid{0};
-inline std::atomic<uint32_t> g_counts[static_cast<unsigned>(Stage::Count)]{};
 inline constexpr uint32_t kLimit = 256;
+inline constexpr uint64_t kWindowMs = 60000;
+
+inline uint64_t monotonic_ms() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec)*1000 + ts.tv_nsec/1000000;
+}
+
+// Bound the write rate, not the process lifetime. The previous lifetime cap
+// hid later phone sign-in attempts after startup traffic filled the trace.
+// One atomic holds both the window and its count, so concurrent callers cannot
+// reset each other's counters. No mutex can be inherited locked across fork.
+class WindowBudget {
+  std::atomic<uint64_t> state_{0};
+public:
+  void reset() { state_.store(0, std::memory_order_relaxed); }
+  // Return the admitted record's ordinal, or zero when this window is full.
+  uint32_t take(uint64_t ms, uint32_t limit) {
+    const uint64_t window = ms / kWindowMs;
+    uint64_t before = state_.load(std::memory_order_relaxed);
+    for (;;) {
+      uint64_t current = before >> 32;
+      uint32_t count = static_cast<uint32_t>(before);
+      // A caller can have sampled time before another thread advanced the
+      // window. Charge it to the current window; never rewind and refill.
+      if (window > current) { current = window; count = 0; }
+      if (count >= limit) return 0;
+      uint64_t next = (current << 32) | (count + 1);
+      if (state_.compare_exchange_weak(before, next, std::memory_order_relaxed)) return count + 1;
+    }
+  }
+};
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+inline WindowBudget g_budgets[static_cast<unsigned>(Stage::Count)];
 
 inline const char* active() { return g_role.load(std::memory_order_relaxed); }
-inline void event(Stage stage, uint32_t code, uint64_t status, int32_t detail = 0,
-                  const char* target = "none") {
+inline void event_at(uint64_t ms, Stage stage, uint32_t code, uint64_t status,
+                     int32_t detail = 0, const char* target = "none") {
   const char* role = active();
   if (!role) return;
   auto index = static_cast<unsigned>(stage);
   if (index >= static_cast<unsigned>(Stage::Count)) return;
-  auto& count = g_counts[index];
-  uint32_t n = count.load(std::memory_order_relaxed);
-  do {
-    if (n >= kLimit) return;
-  } while (!count.compare_exchange_weak(n, n+1, std::memory_order_relaxed));
-  timespec ts{};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  const auto ms = static_cast<unsigned long long>(ts.tv_sec)*1000 + ts.tv_nsec/1000000;
+  uint32_t n = g_budgets[index].take(ms, kLimit);
+  if (!n) return;
   logf("NETFIX AUTH_TRACE role=%s pid=%d host=%d ms=%llu stage=%s code=%u status=%llu detail=%d target=%s capped=%u",
-       role, g_pid.load(std::memory_order_relaxed), static_cast<int>(getpid()), ms,
+       role, g_pid.load(std::memory_order_relaxed), static_cast<int>(getpid()), static_cast<unsigned long long>(ms),
        kStages[index], code, static_cast<unsigned long long>(status), detail,
-       target, n+1 == kLimit ? 1u : 0u);
+       target, n == kLimit ? 1u : 0u);
+}
+inline void event(Stage stage, uint32_t code, uint64_t status, int32_t detail = 0,
+                  const char* target = "none") {
+  if (!active()) return;
+  event_at(monotonic_ms(), stage, code, status, detail, target);
 }
 inline void start(const char* path, int32_t guest_pid) {
   g_role.store(nullptr, std::memory_order_relaxed);
-  for (auto& n : g_counts) n.store(0, std::memory_order_relaxed);
+  for (auto& b : g_budgets) b.reset();
   g_pid.store(guest_pid, std::memory_order_relaxed);
   g_role.store(role_for_path(path), std::memory_order_relaxed);
   event(Stage::Start, 0, 0);

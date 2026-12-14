@@ -155,8 +155,10 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
-// Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size);
+// Linear kevent copyout requires the complete trailer, and reports size probes
+// through the event instead of modifying buf. Scalar receives may clip error trailers.
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
+                      uint32_t* out_size, bool linear_copyout = false);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);

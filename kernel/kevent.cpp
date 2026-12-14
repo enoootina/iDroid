@@ -902,7 +902,7 @@ int send_space(int fd) {
 }
 
 // Called with g_lock held; may drop it to receive a message.
-bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool stack_data) {
+bool produce(int i, Kev* out, uint64_t* data_top, uint64_t& data_bottom, bool stack_data) {
   Knote& k = g_knotes[i];
   *out = k.kev;
   out->flags = static_cast<uint16_t>(k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC));
@@ -944,6 +944,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       break;
     }
     case EVFILT_MACHPORT: {
+      out->ext[3] = 0;  // no auxiliary Mach message data is delivered
       uint32_t name = static_cast<uint32_t>(k.kev.ident);
       uint32_t size = 0, member = name;
       // g_lock is dropped to look at the port. A message that arrives meanwhile activates
@@ -962,38 +963,45 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       if (k.kev.fflags & MACH_RCV_MSG) {
         uint64_t buf = k.kev.ext[0];
         uint32_t cap = static_cast<uint32_t>(k.kev.ext[1]);
-        uint64_t opts = k.kev.fflags | 0x4 /*LARGE*/;
-        if (!cap && data_top) {
-          const uint64_t top = stack_data ? (*data_top & ~7ull) : *data_top;
-          const uint64_t bottom = stack_data && data_bottom <= UINT64_MAX - 7 ? ((data_bottom + 7) & ~7ull) : data_bottom;
-          const uint64_t available = top >= bottom ? top - bottom : 0;
-          cap = static_cast<uint32_t>(available > UINT32_MAX ? UINT32_MAX : available);
-          // Keep the final aligned stack copy inside the caller's data area.
-          if (stack_data) cap &= ~7u;
-          buf = data_bottom;  // filled from the bottom, then moved to the top
+        uint64_t opts = k.kev.fflags;
+        if (!cap) {
+          opts |= 0x4 | 0x8;  // automatic buffer: LARGE | LARGE_IDENTITY
+          if (data_top) {
+            const uint64_t available = *data_top >= data_bottom ? *data_top - data_bottom : 0;
+            cap = static_cast<uint32_t>(available > UINT32_MAX ? UINT32_MAX : available);
+            buf = data_bottom;  // filled from the bottom, then moved to the top for stack data
+          }
         }
         uint32_t got = 0;
-        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got);
+        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, true);
         if (r == 0x10004003) {  // MACH_RCV_TIMED_OUT: another receiver took it; no event
           g_lock.lock();
           k.active = k.activations != seen;
           return false;
         }
-        if (r == 0 && stack_data && !k.kev.ext[1] && data_top) {
+        const bool copied = r == 0 || (r == 0x10004004 && !(opts & 0x4));
+        const uint32_t full = copied ? got + ipc::receive_trailer_size(opts) : 0;
+        if (r == 0 && !k.kev.ext[1] && data_top) {
           // Use the trailer selected by the real receive options.
           // Copying a fixed 68 bytes could read past a valid small buffer.
-          const uint32_t full = got + ipc::receive_trailer_size(opts);
-          uint64_t dst = (*data_top - full) & ~7ull;
-          memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
-          buf = dst;
-          *data_top = dst;
+          if (stack_data) {
+            uint64_t dst = *data_top - full;
+            memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
+            buf = dst;
+            *data_top = dst;
+          } else {
+            // The next event must receive beyond this message and its trailer.
+            data_bottom += full;
+          }
         }
         if (r) ILOG(kMissing, "machport knote %#x: receive %#llx (cap %u got %u, stack %d, ext %#llx/%#llx)", name,
                     (unsigned long long)r, cap, got, stack_data, (unsigned long long)k.kev.ext[0], (unsigned long long)k.kev.ext[1]);
         out->fflags = static_cast<uint32_t>(r);
-        out->ext[0] = r == 0 ? buf : 0;
-        out->ext[1] = r == 0 || r == 0x10004004 ? got : 0;
-        out->data = r == 0x10004004 ? member : 0;  // MACH_RCV_LARGE_IDENTITY
+        out->ext[0] = r == 0 ? buf : k.kev.ext[0];
+        // A preserved LARGE probe reports the queued message size. A copied
+        // message or minimal error reply includes the selected trailer.
+        out->ext[1] = copied ? full : r == 0x10004004 ? got : 0;
+        out->data = r == 0x10004004 && (opts & 0x8) ? member : 0;  // LARGE_IDENTITY
       } else {
         // Readiness only: the name of the port with a message; fflags carries receive
         // results, none here (the registration's fflags stay in the knote).
@@ -1060,7 +1068,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   return true;
 }
 
-int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
+int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t& data_bottom, bool stack_data,
             int manager = -1) {
   int cands[128];
   int nc = 0;

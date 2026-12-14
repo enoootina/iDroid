@@ -63,7 +63,10 @@ int deallocate(uint64_t addr, uint64_t size) {
 }  // namespace vm
 namespace proc {
 Cred g_cred{};
-Cred& cred() { return g_cred; }
+Cred g_thread_cred{};
+bool g_assumed = false;
+Cred& cred() { return g_assumed ? g_thread_cred : g_cred; }
+const Cred& process_cred() { return g_cred; }
 int32_t asid() { return 100000; }
 // This isolated IPC harness has no process table or account service.
 // Satisfy the metadata tracer's dependencies without fabricating a peer.
@@ -180,6 +183,105 @@ static Received roundtrip(uint32_t port, uint32_t copy, uint32_t payload_size) {
   memcpy(&trailer_size, rcv + rsize + 4, 4);
   check(trailer_size == 8, "received trailer");
   return got;
+}
+
+// Sender metadata belongs to the queued message, not the credentials of the
+// thread receiving it. Both security and audit trailers carry the same uid/gid
+// snapshot. Discarding an oversized message instead yields a kernel error reply.
+static void sender_trailer_regressions() {
+  const proc::Cred saved = proc::g_cred, saved_thread = proc::g_thread_cred;
+  const bool saved_assumed = proc::g_assumed;
+  const uint32_t port = ipc::port_allocate(1);
+  uint32_t sent[32] = {20, sizeof sent, port, 0, 0, 0x6363};
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 1;
+  a.bits = sent[0]; a.send_size = sizeof sent; a.remote = port; a.id = sent[5];
+  a.buf = reinterpret_cast<uint64_t>(sent);
+  for (bool kernel : {false, true}) {
+    for (uint32_t elements : {2u, 3u}) {  // MACH_RCV_TRAILER_SENDER / AUDIT
+      for (bool discard : {false, true}) {
+        proc::g_cred = {501, 502, 503, 601, 602, 603};
+        proc::g_thread_cred = {901, 902, 903, 904, 905, 906};
+        proc::g_assumed = true;
+        uint64_t r = kernel ? ipc::kernel_send(port, 20, reinterpret_cast<uint8_t*>(sent), sizeof sent)
+                            : ipc::mach_msg(ctx, a);
+        check(r == ipc::MACH_MSG_SUCCESS, "sender trailer enqueue");
+        proc::g_assumed = false;
+        proc::g_cred = {701, 702, 703, 801, 802, 803};
+        uint8_t received[256];
+        memset(received, 0xa5, sizeof received);
+        const uint64_t options = 2 | 0x100 | (static_cast<uint64_t>(elements) << 24);
+        const uint32_t trailer = ipc::receive_trailer_size(options);
+        const uint32_t capacity = discard ? 24 + trailer : sizeof received;
+        uint32_t got = 0;
+        r = ipc::receive_into(port, options, reinterpret_cast<uint64_t>(received), capacity, &got);
+        check(r == (discard ? ipc::MACH_RCV_TOO_LARGE : ipc::MACH_MSG_SUCCESS) &&
+              got == (discard ? 24u : sizeof sent), "sender trailer receive status and size");
+        const uint32_t offset = discard ? 24 : sizeof sent;
+        const bool kernel_reply = kernel || discard;
+        uint32_t token[2];
+        memcpy(token, received + offset + 12, sizeof token);
+        check(token[0] == (kernel_reply ? 0u : 502u) && token[1] == (kernel_reply ? 1u : 602u),
+              kernel_reply ? "kernel security token is distinct from a guest sender" :
+                             "security token preserves process credentials despite settid and later changes");
+        if (elements == 3) {
+          int32_t audit[8];
+          memcpy(audit, received + offset + 20, sizeof audit);
+          if (kernel_reply) {
+            bool zero = true;
+            for (int32_t field : audit) zero &= field == 0;
+            check(zero, "kernel audit token has the canonical all-zero identity");
+          } else {
+            check(audit[0] == -1 && audit[1] == 502 && audit[2] == 602 &&
+                  audit[3] == 501 && audit[4] == 601 &&
+                  audit[5] == ipc::pid_of_task(ipc::current_task()) &&
+                  audit[6] == 100000 && audit[7] == 1,
+                  "guest audit snapshot remains intact");
+          }
+        }
+        bool bounded = true;
+        for (size_t i = offset + trailer; i < sizeof received; ++i)
+          bounded &= received[i] == 0xa5;
+        check(bounded, "sender trailer does not overwrite bytes after the requested format");
+      }
+    }
+  }
+  proc::g_cred = saved;
+  proc::g_thread_cred = saved_thread;
+  proc::g_assumed = saved_assumed;
+  ipc::port_mod_refs(port, 1, -1);
+}
+
+static void linear_receive_regressions() {
+  const uint32_t port = ipc::port_allocate(1);
+  uint32_t sent[32] = {20, sizeof sent, port, 0, 0, 0x6464};
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 1;
+  a.bits = sent[0]; a.send_size = sizeof sent; a.remote = port; a.id = sent[5];
+  a.buf = reinterpret_cast<uint64_t>(sent);
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "linear error enqueue");
+  uint8_t received[96];
+  memset(received, 0xa5, sizeof received);
+  const uint64_t options = 2 | (3ull << 24);  // RCV_MSG, audit trailer
+  // The queued message is 128 bytes; even its minimal error header plus
+  // audit trailer needs 76. A linear 75-byte buffer cannot copy either.
+  uint32_t got = 0;
+  auto r = ipc::receive_into(port, options | 4 | 8, reinterpret_cast<uint64_t>(received), 75, &got, true);
+  check(r == ipc::MACH_RCV_TOO_LARGE && got == sizeof sent, "linear LARGE probe reports queued size");
+  bool untouched = true;
+  for (uint8_t byte : received) untouched &= byte == 0xa5;
+  check(untouched, "linear LARGE probe leaves the receive buffer untouched");
+  got = UINT32_MAX;
+  r = ipc::receive_into(port, options, reinterpret_cast<uint64_t>(received), 75, &got, true);
+  check(r == ipc::MACH_RCV_INVALID_DATA && got == 0, "short linear error reply resets copied size");
+  untouched = true;
+  for (uint8_t byte : received) untouched &= byte == 0xa5;
+  check(untouched, "short linear error reply performs no partial copyout");
+  check(ipc::receive_into(port, options, reinterpret_cast<uint64_t>(received), sizeof received, &got, true)
+        == ipc::MACH_RCV_TIMED_OUT, "short linear error consumes the oversized message once");
+  ipc::port_mod_refs(port, 1, -1);
 }
 
 // A small receive buffer must report the size of the queued message, not
@@ -435,6 +537,8 @@ static void semaphore_regression() {
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  sender_trailer_regressions();
+  linear_receive_regressions();
   receive_regressions();
   destination_regressions();
   message_buffer_regressions();
