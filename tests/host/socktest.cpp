@@ -250,6 +250,7 @@ int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
   necp_monitor();
+  // New socket options are exercised below against real host descriptors.
 
   int linger_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (linger_fd >= 0) {
@@ -325,6 +326,63 @@ int main() {
   int server = static_cast<int>(r.v0);
   check("accept", r.err == 0 && server >= 0);
 
+  // Both Darwin TCP records must describe this actual established socket,
+  // not a zero-filled Linux record copied with the wrong offsets.
+  for (int opt : {0x106,0x200}) {
+    const uint32_t size=opt==0x106?112:440;
+    memset(gmem+4096,0xa5,size+16);
+    *P<uint32_t>(kLen)=size;
+    auto q=call(B_getsockopt,{uint64_t(client),6,uint64_t(opt),G(4096),G(kLen)});
+    check("Darwin TCP info state and MSS",!q.err && *P<uint32_t>(kLen)==size &&
+          *P<uint8_t>(4096)==4 && *P<uint32_t>(4096+(opt==0x106?16:12))>0 &&
+          *P<uint32_t>(4096+size)==0xa5a5a5a5u);
+    *P<uint32_t>(kLen)=4;
+    memset(gmem+4096,0xa5,16);
+    q=call(B_getsockopt,{uint64_t(client),6,uint64_t(opt),G(4096),G(kLen)});
+    check("Darwin TCP info truncated prefix",!q.err && *P<uint32_t>(kLen)==4 &&
+          *P<uint8_t>(4096)==4 && *P<uint32_t>(4100)==0xa5a5a5a5u);
+  }
+  for (int opt : {0x1137,0x10000,0x20000,0x1086,28}) {
+    const int level=opt==28?0:0xffff;
+    *P<int>(kData)=opt==0x1086?200:1;
+    auto set=call(B_setsockopt,{uint64_t(client),uint64_t(level),uint64_t(opt),G(kData),4});
+    *P<uint32_t>(kLen)=4;
+    auto get=call(B_getsockopt,{uint64_t(client),uint64_t(level),uint64_t(opt),G(kPeer),G(kLen)});
+    const int expected=opt==0x1086?200:opt==0x10000||opt==0x20000?opt:1;
+    check("socket flag or traffic class round trip",!set.err&&!get.err&&*P<int>(kPeer)==expected);
+  }
+  // An actual NECP client UUID can be associated with an actual socket.
+  const int nf=static_cast<int>(call(B_necp_open,{}).v0);
+  uint8_t params[9]={250,4,0,0,0,0,0,0,0};
+  memcpy(gmem+8192,params,9);
+  auto nr=call(B_necp_client_action,{uint64_t(nf),1,G(8208),16,G(8192),9});
+  auto bind_uuid=call(B_setsockopt,{uint64_t(client),0xffff,0x1111,G(8208),16});
+  *P<uint32_t>(kLen)=16;
+  auto read_uuid=call(B_getsockopt,{uint64_t(client),0xffff,0x1111,G(8240),G(kLen)});
+  check("NECP client association round trip",!nr.err&&!bind_uuid.err&&!read_uuid.err&&
+       !memcmp(gmem+8208,gmem+8240,16));
+  uint8_t attrs[]={7,3,0,0,0,'a','b','c',8,3,0,0,0,'d','e','f'};
+  memcpy(gmem+8300,attrs,sizeof attrs);
+  auto setattrs=call(B_setsockopt,{uint64_t(client),0xffff,0x1109,G(8300),sizeof attrs});
+  *P<uint32_t>(kLen)=64;
+  auto getattrs=call(B_getsockopt,{uint64_t(client),0xffff,0x1109,G(8400),G(kLen)});
+  check("NECP attributes real round trip",!setattrs.err&&!getattrs.err&&
+       *P<uint32_t>(kLen)==sizeof attrs&&!memcmp(gmem+8400,attrs,sizeof attrs));
+  gmem[8301]=0xff;
+  setattrs=call(B_setsockopt,{uint64_t(client),0xffff,0x1109,G(8300),sizeof attrs});
+  check("NECP malformed TLV refused",setattrs.err==22);
+  memset(gmem+8300,0,16);
+  check("NECP null UUID refused",call(B_setsockopt,{uint64_t(client),0xffff,0x1111,G(8300),16}).err==22);
+  gmem[8300]=1;
+  check("NECP unknown UUID refused",call(B_setsockopt,{uint64_t(client),0xffff,0x1111,G(8300),16}).err==2);
+  check("no unverified delegated identity",call(B_setsockopt,{uint64_t(client),0xffff,0x1108,G(8300),16}).err==13);
+  int alias=dup(client);
+  trap::necp_duplicated(client,alias);
+  *P<uint32_t>(kLen)=4;
+  auto alias_get=call(B_getsockopt,{uint64_t(alias),0xffff,0x1137,G(kPeer),G(kLen)});
+  check("socket metadata follows dup",alias>=0&&!alias_get.err&&*P<int>(kPeer)==1);
+  trap::net_fd_closed(alias); close(alias);
+  trap::net_fd_closed(nf); close(nf);
   // The urgent byte arrives first, then a normal one. A recv that asks for the urgent
   // byte must get it, not the normal byte that follows it in the stream.
   const char urgent = 'A', normal = 'B';

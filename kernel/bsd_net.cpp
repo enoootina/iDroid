@@ -2,6 +2,8 @@
 
 // Darwin Internet sockets and Network.framework's network path queries.
 #include <arpa/inet.h>
+#include <array>
+#include <cstdlib>
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -38,6 +40,7 @@
 #include "path.h"
 #include "shm.h"
 #include "trap.h"
+#include "tcp_darwin_info.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -801,6 +804,52 @@ Sys connect_socket(int fd, Address& dst) {
   return result;
 }
 
+// XNU sooptcopyout copies the available prefix, then reports bytes copied.
+// Use fault-contained guest copies for these newly implemented ABI options.
+Sys copy_socket_option(const uint64_t* a, const void* value, size_t size) {
+  uint32_t capacity = 0;
+  if (!copy_in(&capacity, a[4], sizeof capacity)) return Sys::fail(d::EFAULT_);
+  uint32_t count = static_cast<uint32_t>(std::min<size_t>(capacity, size));
+  if (count && !copy_out(a[3], value, count)) return Sys::fail(d::EFAULT_);
+  return copy_out(a[4], &count, sizeof count) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
+Sys darwin_tcp_info(int fd, const uint64_t* a, bool get, bool extended) {
+  if (!get) return Sys::fail(d::ENOPROTOOPT_);
+  // Linux extends TCP_INFO; a byte buffer avoids depending on how much of
+  // the UAPI the Android NDK's netinet/tcp.h declares.
+  alignas(8) uint8_t raw[256]{};
+  socklen_t len = sizeof raw;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, raw, &len) < 0)
+    return Sys::fail(d::err(errno));
+  if (!len) return Sys::fail(d::EIO_);
+  int queued = 0;
+  if (ioctl(fd, TIOCOUTQ, &queued) < 0 || queued < 0) queued = 0;
+  uint8_t result[tcp_info::kPrivateSize];
+  tcp_info::translate({raw, std::min<size_t>(len,sizeof raw)},
+                      static_cast<uint32_t>(queued), extended, result);
+  return copy_socket_option(a, result, extended ? tcp_info::kPrivateSize : tcp_info::kPublicSize);
+}
+
+Sys dont_fragment(int fd, const uint64_t* a, bool get) {
+  int value = 0;
+  if (!get) {
+    if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+    if (!copy_in(&value,a[3],sizeof value)) return Sys::fail(d::EFAULT_);
+    // True DF uses Linux PMTU discovery in DO mode. False permits IP
+    // fragmentation. Do not silently drop the option on a UDP socket.
+    value = value ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
+    return host(setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &value, sizeof value));
+  }
+  socklen_t len = sizeof value;
+  if (getsockopt(fd,IPPROTO_IP,IP_MTU_DISCOVER,&value,&len)<0)
+    return Sys::fail(d::err(errno));
+  value = (value == IP_PMTUDISC_DO);
+  return copy_socket_option(a,&value,sizeof value);
+}
+
+Sys necp_socket_option(int fd, int opt, const uint64_t* a, bool get);
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
   int domain;
@@ -848,6 +897,14 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       if (n) memset(gp<void>(a[3]), 0, n);
     }
     return Sys::ok();
+  }
+  if (domain == AF_INET || domain == AF_INET6) {
+    if (level == IPPROTO_TCP && (opt == 0x106 || opt == 0x200))
+      return darwin_tcp_info(fd,a,get,opt == 0x200);
+    if (level == IPPROTO_IP && opt == 28) return dont_fragment(fd,a,get);
+    if (level == 0xffff && (opt == 0x1137 || opt == 0x10000 || opt == 0x20000 ||
+        opt == 0x1111 || opt == 0x1109 || opt == 0x1086 || opt == 0x1107 || opt == 0x1108))
+      return necp_socket_option(fd,opt,a,get);
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
@@ -1065,6 +1122,182 @@ std::mutex g_necp_lock;
 std::vector<NecpDescriptor> g_necp;
 std::atomic<bool> g_has_necp{false};
 int g_route_source = -1;
+
+// Guest socket attributes, keyed by the Linux socket's unique cookie rather
+// than its fd number (dup aliases share the cookie, recycled fds don't).
+// The lock is also held over fork by necp_before_fork. This is per-process
+// compatibility metadata; the real Android routing, trust and credentials
+// remain in force. No account/domain contents or UUIDs are logged.
+struct SocketMeta {
+  uint64_t cookie = 0;
+  int idle = 0, wake = 0, apn = 0, traffic = 0;
+  uint8_t client[16]{};
+  std::array<std::string,5> attributes;
+};
+std::vector<SocketMeta> g_socket_meta;
+std::atomic<bool> g_has_socket_meta{false};
+constexpr size_t kMaxSocketMeta = 4096;
+constexpr uint8_t kAttributeTypes[] = {7,11,13,12,8}; // XNU domain, owner, context, tracker, account
+constexpr size_t kAttributeLength = 253;
+uint64_t socket_cookie(int fd) {
+  uint64_t cookie = 0;
+  socklen_t len = sizeof cookie;
+  // Linux UAPI SO_COOKIE=57, available on Android's kernels.
+  if (getsockopt(fd,SOL_SOCKET,57,&cookie,&len)<0 || len!=sizeof cookie) return 0;
+  return cookie;
+}
+SocketMeta* socket_meta_find(uint64_t cookie) {
+  for (auto& m : g_socket_meta) if (m.cookie == cookie) return &m;
+  return nullptr;
+}
+bool cookie_has_alias(uint64_t cookie,int skip) {
+  DIR* dir=opendir("/proc/self/fd");
+  // If the host refuses enumeration, retain metadata instead of losing a
+  // surviving alias. The bounded table still limits memory.
+  if (!dir) return true;
+  bool found=false;
+  while (dirent* e=readdir(dir)) {
+    char* end=nullptr;
+    long n=strtol(e->d_name,&end,10);
+    if (!*e->d_name || !end || *end || n<0 || n>INT32_MAX || n==skip || n==dirfd(dir)) continue;
+    if (socket_cookie(static_cast<int>(n))==cookie) { found=true; break; }
+  }
+  closedir(dir);
+  return found;
+}
+void socket_meta_closed(int fd) {
+  if (!g_has_socket_meta.load(std::memory_order_relaxed)) return;
+  const uint64_t cookie=socket_cookie(fd);
+  if (!cookie || !socket_meta_find(cookie)) return;
+  if (!cookie_has_alias(cookie,fd))
+    std::erase_if(g_socket_meta,[&](const auto& m){return m.cookie==cookie;});
+  g_has_socket_meta.store(!g_socket_meta.empty(),std::memory_order_relaxed);
+}
+SocketMeta* socket_meta_create(uint64_t cookie) {
+  if (auto* m=socket_meta_find(cookie)) return m;
+  if (g_socket_meta.size()>=kMaxSocketMeta) {
+    std::erase_if(g_socket_meta,[](const auto& m){return !cookie_has_alias(m.cookie,-1);});
+    if (g_socket_meta.size()>=kMaxSocketMeta) return nullptr;
+  }
+  auto& m=g_socket_meta.emplace_back();
+  m.cookie=cookie;
+  g_has_socket_meta.store(true,std::memory_order_relaxed);
+  return &m;
+}
+bool necp_client_exists(const uint8_t* id) {
+  if (std::all_of(id,id+16,[](uint8_t b){return b==0;})) return false;
+  for (auto& desc:g_necp) {
+    shm::Hold hold(desc.state->lock);
+    if (desc.state->find(id)) return true;
+  }
+  return false;
+}
+Sys necp_socket_option(int fd,int opt,const uint64_t* a,bool get) {
+  // Delegation changes an effective process identity in XNU. The host
+  // cannot enforce that privilege model, so retain an explicit denial.
+  // Never claim that a caller has successfully become another process.
+  if (opt==0x1107 || opt==0x1108) {
+    if (get) return Sys::fail(d::ENOPROTOOPT_);
+    uint8_t value[16]{};
+    const size_t size=opt==0x1107?4:16;
+    if (a[4]<size) return Sys::fail(d::EINVAL_);
+    if (!copy_in(value,a[3],size)) return Sys::fail(d::EFAULT_);
+    if (std::all_of(value,value+size,[](uint8_t b){return !b;})) return Sys::fail(d::EINVAL_);
+    return Sys::fail(d::EACCES_);
+  }
+  const uint64_t cookie=socket_cookie(fd);
+  if (!cookie) return Sys::fail(d::ENOTSUP_);
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  auto* m=socket_meta_find(cookie);
+  if (opt==0x1111) {
+    uint8_t value[16]{};
+    if (get) {
+      if (m) memcpy(value,m->client,sizeof value);
+      return copy_socket_option(a,value,sizeof value);
+    }
+    if (a[4]<sizeof value) return Sys::fail(d::EINVAL_);
+    if (!copy_in(value,a[3],sizeof value)) return Sys::fail(d::EFAULT_);
+    // XNU clears an old binding before attempting a new registration.
+    if (m) memset(m->client,0,sizeof m->client);
+    if (std::all_of(value,value+16,[](uint8_t b){return !b;})) return Sys::fail(d::EINVAL_);
+    if (!necp_client_exists(value)) return Sys::fail(d::ENOENT_);
+    if (!m) m=socket_meta_create(cookie);
+    if (!m) return Sys::fail(d::ENOMEM_);
+    memcpy(m->client,value,sizeof value);
+    return Sys::ok();
+  }
+  if (opt==0x1109) {
+    if (get) {
+      uint8_t out[5*(5+kAttributeLength)]{};
+      size_t n=0;
+      if (m) for (size_t i=0;i<5;++i) {
+        const auto& v=m->attributes[i];
+        if (v.empty()) continue;
+        const uint32_t len=static_cast<uint32_t>(v.size());
+        out[n]=kAttributeTypes[i]; memcpy(out+n+1,&len,4);
+        memcpy(out+n+5,v.data(),len); n+=5+len;
+      }
+      return copy_socket_option(a,out,n);
+    }
+    // XNU permits up to four TLVs of 253 bytes plus a packed 5-byte header.
+    if (!a[4]) return Sys::ok();
+    if (a[4]>4*(5+kAttributeLength)) return Sys::fail(d::EINVAL_);
+    uint8_t raw[4*(5+kAttributeLength)]{};
+    const size_t size=static_cast<size_t>(a[4]);
+    if (!copy_in(raw,a[3],size)) return Sys::fail(d::EFAULT_);
+    std::array<std::string,5> attrs;
+    bool seen[5]{};
+    size_t items=0;
+    for (size_t off=0;off<size;) {
+      if (size-off<5) return Sys::fail(d::EINVAL_);
+      uint32_t len; memcpy(&len,raw+off+1,4);
+      if (len>size-off-5 || len>kAttributeLength) return Sys::fail(d::EINVAL_);
+      for (size_t i=0;i<5;++i) if (raw[off]==kAttributeTypes[i] && !seen[i]) {
+        seen[i]=true;
+        // The kernel stores terminated strings; never export bytes after NUL.
+        const char* text=reinterpret_cast<const char*>(raw+off+5);
+        attrs[i].assign(text,strnlen(text,len));
+      }
+      off+=5+len; ++items;
+    }
+    if (!m) m=socket_meta_create(cookie);
+    if (!m) return Sys::fail(d::ENOMEM_);
+    // A lone DOMAIN_CONTEXT update preserves the other attributes.
+    if (items==1 && seen[2]) m->attributes[2]=std::move(attrs[2]);
+    else m->attributes=std::move(attrs);
+    return Sys::ok();
+  }
+  int value=0;
+  if (get) {
+    if (m) {
+      if (opt==0x1137) value=m->idle;
+      else if (opt==0x10000) value=m->wake ? 0x10000 : 0;
+      else if (opt==0x20000) value=m->apn ? 0x20000 : 0;
+      else if (opt==0x1086) value=m->traffic;
+    }
+    return copy_socket_option(a,&value,sizeof value);
+  }
+  if (a[4]<sizeof value) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&value,a[3],sizeof value)) return Sys::fail(d::EFAULT_);
+  if (opt==0x1086) {
+    // SO_TC_BE, BK_SYS, BK, RD, OAM, AV, RV, VI, VO, CTL. Host
+    // SO_PRIORITY is only a coarse queueing analogue, never a new network
+    // entitlement or a promise of carrier QoS.
+    if (value<0 || value>900 || value%100) return Sys::fail(d::EINVAL_);
+    const int priority=value==0?0:value<=200?1:std::min(6,value/100-1);
+    if (setsockopt(fd,SOL_SOCKET,SO_PRIORITY,&priority,sizeof priority)<0)
+      return Sys::fail(d::err(errno));
+  }
+  if (!m) m=socket_meta_create(cookie);
+  if (!m) return Sys::fail(d::ENOMEM_);
+  // Host Android owns radio wake and APN selection. Keep the requested
+  // local flags consistently; they never override Android power/network policy.
+  if (opt==0x1137) m->idle=value!=0;
+  else if (opt==0x10000) m->wake=value!=0;
+  else if (opt==0x20000) m->apn=value!=0;
+  else if (opt==0x1086) m->traffic=value;
+  return Sys::ok();
+}
 
 NecpDescriptor* necp_descriptor(int fd) {
   for (auto& desc : g_necp)
@@ -1484,8 +1717,9 @@ void necp_route_event() {
 
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
-  if (!g_has_necp) return;
+  if (!g_has_necp && !g_has_socket_meta) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
+  socket_meta_closed(fd);
   if (fd == g_route_source) {
     g_route_source = -1;
     start_route_watch();
