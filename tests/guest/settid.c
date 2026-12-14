@@ -26,7 +26,7 @@ static void check_process_sender(void) {
   assert(received.trailer.msgh_sender.val[0] == 0 && received.trailer.msgh_sender.val[1] == 0);
   assert(received.trailer.msgh_audit.val[1] == 0 && received.trailer.msgh_audit.val[2] == 0);
   assert(received.trailer.msgh_audit.val[5] == (unsigned)getpid());
-  assert(mach_port_destroy(mach_task_self(), port) == KERN_SUCCESS);
+  assert(mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1) == KERN_SUCCESS);
 }
 
 int main(void) {

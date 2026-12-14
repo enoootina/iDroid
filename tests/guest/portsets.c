@@ -121,7 +121,7 @@ static void machport_direct_receives(void) {
     assert(receive_on(port, 0) == -1);  // consumed exactly once, including INVALID_DATA
   }
   close(kq);
-  assert(mach_port_destroy(mach_task_self(), port) == KERN_SUCCESS);
+  assert(mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1) == KERN_SUCCESS);
 }
 
 // kevent_qos is a private ABI: keep its public XNU layout local to this test.
@@ -188,7 +188,8 @@ static void machport_data_receives(int stack) {
     check_canary((uint8_t*)&buffer.after, 0, sizeof buffer.after);
   }
   close(kq);
-  for (unsigned i = 0; i < 2; ++i) assert(mach_port_destroy(mach_task_self(), ports[i]) == KERN_SUCCESS);
+  for (unsigned i = 0; i < 2; ++i)
+    assert(mach_port_mod_refs(mach_task_self(), ports[i], MACH_PORT_RIGHT_RECEIVE, -1) == KERN_SUCCESS);
 }
 
 int main(void) {
