@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -232,15 +233,41 @@ static uint32_t find_acm() {
   return ports.size() == 1 ? ports[0] : 0;
 }
 
-static void check_acm_probe() {
+static void capture_error(const char* operation, int error) {
+  fprintf(stderr, "FAIL audit capture %s: errno=%d\n", operation, error);
+  ++failures;
+}
+
+static void check_acm_probe(const char* root) {
   // Runs in a fresh child before the parent's lazy registry load. The parent remains
   // the default-OFF case; the probe changes neither its registry nor registry.bin.
   acm_audit::enabled = true;
   iokit::init();
-  FILE* capture = tmpfile();
-  if (!capture || dup2(fileno(capture), kLogFd) < 0) {
-    ++failures;
-    if (capture) fclose(capture);
+  // Bionic tmpfile() defaults to /data/local/tmp when TMPDIR is unset, even on a
+  // Linux host. Use the writable private root this test has already created.
+  std::string capture_path = std::string(root) + "/acm-audit.XXXXXX";
+  const int capture_fd = mkstemp(capture_path.data());
+  if (capture_fd < 0) {
+    capture_error("mkstemp", errno);
+    return;
+  }
+  if (unlink(capture_path.c_str()) != 0) {
+    const int error = errno;
+    close(capture_fd);
+    capture_error("unlink", error);
+    return;
+  }
+  FILE* capture = fdopen(capture_fd, "w+");
+  if (!capture) {
+    const int error = errno;
+    close(capture_fd);
+    capture_error("fdopen", error);
+    return;
+  }
+  if (dup2(capture_fd, kLogFd) < 0) {
+    const int error = errno;
+    fclose(capture);
+    capture_error("dup2", error);
     return;
   }
   g_log_mask = static_cast<uint32_t>(Log::kMissing);
@@ -353,13 +380,24 @@ int main() {
 
   const pid_t child = fork();
   if (child == 0) {
-    check_acm_probe();
+    check_acm_probe(root);
     fflush(stdout);
     _exit(failures != 0);
   }
   int child_status = 0;
-  expect("audit probe child", child > 0 && waitpid(child, &child_status, 0) == child &&
-                             WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0, 1);
+  pid_t waited = -1;
+  if (child < 0) {
+    fprintf(stderr, "FAIL audit probe fork: errno=%d\n", errno);
+  } else {
+    do { waited = waitpid(child, &child_status, 0); } while (waited < 0 && errno == EINTR);
+    if (waited < 0) fprintf(stderr, "FAIL audit probe waitpid: errno=%d\n", errno);
+    else if (WIFSIGNALED(child_status))
+      fprintf(stderr, "FAIL audit probe child: signal=%d\n", WTERMSIG(child_status));
+    else if (WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0)
+      fprintf(stderr, "FAIL audit probe child: exit=%d\n", WEXITSTATUS(child_status));
+  }
+  expect("audit probe child", waited == child && child > 0 && WIFEXITED(child_status) &&
+                             WEXITSTATUS(child_status) == 0, 1);
   expect("ACM absent with default OFF", find_acm(), 0);
 
   std::string payload;
