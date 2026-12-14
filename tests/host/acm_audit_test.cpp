@@ -71,6 +71,11 @@ int main() {
   expect(m.command == 0x24 && m.inline_input == 8 && m.inline_output == 21 &&
          m.ool_output == 8192, "known candidate header, counts and lengths only");
 
+  Bytes nonzero_header = header;
+  nonzero_header[7] = 0x02;
+  expect(inspect(method(nonzero_header), false, m) && m.command == 0x24 && m.inline_input == 8,
+         "nonzero header byte retains known candidate opcode");
+
   // Every prefix must fail without retaining values decoded before the truncation.
   for (size_t n = 0; n < valid.size(); ++n) {
     m.command = 0x34;
@@ -100,8 +105,10 @@ int main() {
   unfamiliar[0] = 'X';
   expect(inspect(method(unfamiliar), false, m) && m.command == -1, "unknown marker stays unlabelled");
   unfamiliar = header;
-  unfamiliar[5] = 1;
-  expect(inspect(method(unfamiliar), false, m) && m.command == -1, "unknown header flags stay unlabelled");
+  unfamiliar[5] = 0xa5;
+  unfamiliar[6] = 0x5a;
+  expect(inspect(method(unfamiliar), false, m) && m.command == 0x24,
+         "opaque header padding does not hide known candidate opcode");
   unfamiliar = header;
   unfamiliar[4] = 0xff;
   expect(inspect(method(unfamiliar), false, m) && m.command == -1, "unknown opcode stays unlabelled");

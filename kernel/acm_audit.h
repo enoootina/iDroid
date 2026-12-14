@@ -5,6 +5,8 @@
 // io_connect_method / io_connect_async_method). Candidate ACM header/opcode names come
 // from MinimalAppleACMAbi.h in https://github.com/TongHuaQWQ/MinimalAppleACM,
 // blob 66099d480aaceb865564845070eb3540a0d43c87, for macOS 27.3 (26C5035r).
+// Header offsets 5..7 are opaque padding/subflags; a nonzero byte is present in
+// tests/minimal_acm_host_test.c in that repository, blob 417a20f309d151bfe0e0657cc028b152fa524f90.
 // These are comparison labels, not a claim that the guest iOS uses that command ABI.
 #pragma once
 
@@ -42,7 +44,7 @@ struct Metadata {
   uint32_t inline_output = 0;
   uint64_t ool_output = 0;
   uint32_t async_references = 0;
-  int command = -1;  // Only a known opcode behind the candidate's complete fixed header.
+  int command = -1;  // Only a known opcode behind the complete candidate header.
 };
 
 namespace detail {
@@ -104,11 +106,12 @@ inline bool inspect(const uint8_t* data, size_t size, bool async, Metadata& out)
   (void)output_address;
 
   // Only identify an inline command if its eight-byte candidate header is complete,
-  // its fixed marker/reserved bytes match, and its opcode is in the published table.
-  // Unknown header bytes and out-of-line data are deliberately never logged.
+  // its fixed marker matches, and its opcode is in the published table. Bytes 5..7
+  // are opaque padding/subflags: never interpreted, retained or logged. Out-of-line
+  // data is deliberately never inspected.
   if (m.selector == 0 && m.scalar_input == 0 && !input_address && !m.ool_input &&
       m.inline_input >= 8 && memcmp(input, "DRCS", 4) == 0 &&
-      input[5] == 0 && input[6] == 0 && input[7] == 0 && detail::known_command(input[4]))
+      detail::known_command(input[4]))
     m.command = input[4];
   out = m;
   return true;
