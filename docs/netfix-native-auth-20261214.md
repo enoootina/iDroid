@@ -1,0 +1,116 @@
+# Native Apple Account test checkpoint — 2026-12-14
+
+## Runtime and source provenance
+
+[Actions run 49364353810](https://github.com/enoootina/iDroid/actions/runs/49364353810)
+booted the real iOS userland through `/sbin/launchd` on Linux ARM64, using CPU
+rendering and the native iDroid panel. Settings, SpringBoard, and the original
+authentication services ran inside this system; the test did not use a website
+as a substitute for Settings.
+
+The runtime used pinned production
+[`1628020cfbb4b03aced63801fdbab3faf3dd5dfe`](https://github.com/enoootina/iDroid/commit/1628020cfbb4b03aced63801fdbab3faf3dd5dfe).
+The installed phone APK was built from
+[`f59659432b5c837c5cdd6b1d0910938aba45533a`](https://github.com/enoootina/iDroid/commit/f59659432b5c837c5cdd6b1d0910938aba45533a).
+Both commits have the identical source tree
+`47081caa41d530e7f1ed502f7cf16f162715474f`. This establishes source equivalence;
+this run did **not** execute or test that APK on the phone. Android, GPU, and
+phone-specific behavior remain separate verification targets.
+
+## Observed native result — baseline
+
+The actual UI path was **Settings → Apple Account → Sign in Manually → email →
+password → submit**. The round 11 screenshot, taken after submission and a
+three-second wait, showed **“Verification Failed” / “An unknown error occurred.”**
+No authenticated account or completed two-factor flow was demonstrated.
+
+The table references line numbers in the private `round-0011/boot-tail.log`.
+Times are bounds from adjacent `AUTH_TRACE` records: `CLOCK_MONOTONIC` milliseconds
+on the host, **not guest uptime or wall-clock timestamps**. Repeated key failures
+span the provisioning exchange, so their intervals overlap other rows.
+
+| Stage | Observed code or result | Log lines | Trace time, ms |
+| --- | --- | --- | --- |
+| ADI routing lookup and immediate retry | `ADIGetIDMSRouting`: `-45059`; `AKAnisetteError -8025`, underlying `AKUnderlyingADIErrors -45059` | 97324, 97334, 97425 | 1325402–1325403 |
+| Three key-generation failures | `SecKeyCreateRandomKey`: `NSOSStatusErrorDomain -26276`, underlying `CryptoTokenKit -2` | 99422, 99644, 102054 | 1325432–1325855 |
+| DeviceIdentity and attestation failures following those calls | `com.apple.MobileActivation.ErrorDomain -1`, wrapping the key-generation error | 99441, 99490; 99673, 99730; 102066, 102098 | 1325432–1325855 |
+| Start-provisioning response | HTTP `200` | 101755 | 1325631–1325635 |
+| ADI provisioning start | `ADIProvisioningStart` recorded | 101831 | 1325636–1325638 |
+| ADI provisioning end | `ADIProvisioningEnd`: `-43004` | 103735 | 1325876 |
+| Anisette provisioning failure | `AKAnisetteError -8004`, underlying `AKUnderlyingADIErrors -43004` | 103801, 103812, 103840 | 1325876–1325880 |
+| Request construction | Unable to append a header because of the same Anisette error | 103849 | 1325876–1325880 |
+| Terminal auth-mode completion | `AKAuthenticationError -7010`, underlying `AKAuthenticationServerError -22410`, in `AKAuthModeController fetchAuthModeWithContext:client:completion:` | 104840, 104846 | 1326047–1326069 |
+
+HTTP `200` belongs only to **start provisioning**. A separate final auth-mode
+HTTP status was not recorded. The terminal NSError agrees with the visible
+failure, but does not establish an incorrect password or successful password
+verification. The log directly connects failed Anisette provisioning to the
+header-construction failure; it does not yet prove that the CTK error is the
+sole cause of every later failure.
+
+## Targeted follow-up
+
+[Run 49369821366](https://github.com/enoootina/iDroid/actions/runs/49369821366)
+repeated the manual sign-in form transition on unchanged pinned production with
+`--only akd,adid,ctkd,securityd,mobileactivationd`. No email or password was entered.
+The following references are to its private `round-0004/boot-tail.log`.
+
+| Stage | Observed result | Log lines |
+| --- | --- | --- |
+| Context connection | CoreAuthentication lookup, then `connectToExistingContext` | 52169, 52187 |
+| IOKit lookup | `AppleCredentialManager` matching returns zero services | 52191, 52193 |
+| Context creation | LocalAuthentication `-10`, description `ACMContextCreate failed: -5` | 52214, 52226, 52238 |
+| Context export | `externalizedContext` returns `0`; `LAContext.externalizedContext` fails | 52243, 52249 |
+| Key generation | `SecKeyCreateRandomKey -26276`, underlying CTK `-2`, description `LAContext.externalizedContext failed` | 52316 |
+
+This reproduces the baseline pre-credential key failure and narrows CTK `-2` to
+the LA/ACM context path. The missing IOKit service match is more specific than a
+missing launchd daemon; the trace does not establish that a launchd job is absent.
+
+## Interpretation and remaining uncertainty
+
+Apple DTS identifies `CryptoTokenKit -2` as
+[`TKErrorCodeCommunicationError`](https://developer.apple.com/forums/thread/820659);
+the corresponding [Apple API documentation](https://developer.apple.com/documentation/cryptotokenkit/tkerror/code/communicationerror)
+describes a communication error. CTK bootstrap lookup returned a descriptor and
+the trace included an exchange with its service. The follow-up now exposes its
+inner LAContext failure. No explicit `AppleCredentialManager` implementation was
+found in reviewed `kernel`, `tools/fwprep`, or `guest` sources; compare registry
+publication (`tools/fwprep/registry.go:390–400`) and IOKit matching
+(`kernel/iokit.cpp:2322–2330`). This does not prove an inevitable hardware-identity
+block or a working attestation certificate.
+
+No authoritative public definition was established for the private ACM/ADI/AuthKit
+codes above. Their associations with `ACMContextCreate`, `ADIGetIDMSRouting`, `ADIProvisioningEnd`,
+and auth-mode completion come from these runs. Third-party issue reports are not
+an error-code specification or proof of this failure's cause.
+
+The repository retains the original `adid` and `ctkd` jobs on demand
+(`tools/fwprep/launchd.go:342–354`). Existing smoke checks compare original job
+definitions and perform service lookups; they do not prove ADI provisioning.
+No independent ADI provisioning implementation was found in the reviewed
+`kernel`, `tools/fwprep`, or `guest` sources. The firmware did attempt its own
+immediate retry and provisioning path, which ended with the errors above.
+
+Baseline noise includes Settings search/index errors and `NSCocoaErrorDomain
+4099` for unrelated policy/haptic services. Existing-account/keychain errors
+`-7023` and `-25300` also occurred before password submission. They are not
+independent evidence of rejected credentials. The key/Anisette chain was already
+reproduced in round 5 at the manual sign-in form, before credentials were entered.
+
+## Gates and cleanup
+
+- **Native sign-in (baseline): FAILED** at the observed auth-mode stage.
+- **Native sign-in (follow-up): EXTERNAL_CONTROL_NOT_VERIFIED**; no credentials submitted.
+- **Full guest/ABI gate: NOT_RUN** by these runtime workflows. A successful build,
+  panel capture, or Actions harness result does not mean sign-in succeeded.
+- **Baseline cleanup: PASS** after the sequence 12 stop request and final supervisor result.
+- **Follow-up cleanup: PASS** after the sequence 5 stop request and final supervisor
+  result; no `unfinished_sequence` remained.
+
+The follow-up added diagnostic evidence; sign-in remains unresolved and no new
+APK was produced.
+
+No account values, passwords, device identifiers, keys, raw payloads, logs, or
+screenshots are copied into this checkpoint. The original evidence remains
+private; transferred diagnostic results are encrypted.

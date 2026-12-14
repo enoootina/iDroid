@@ -289,13 +289,15 @@ def main():
                         help="keep this private runtime alive until WORK/runtime-stop or the deadline")
     parser.add_argument("--trace-auth", action="store_true",
                         help="retain AuthKit dependency stderr only in the private bounded log")
+    parser.add_argument("--audit-acm", action="store_true",
+                        help="enable the pinned diagnostic kernel's rejecting ACM interface")
     args = parser.parse_args()
     if not (60 <= args.timeout <= 3600 and 0 <= args.min_runtime <= args.timeout and 1024 <= args.panel_port < 65535):
         parser.error("invalid runtime bound or panel port")
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("IDROID_TARGET") != "local":
         parser.error("this probe requires disposable local-target GitHub Actions CI")
     if platform.system() != "Linux" or platform.machine() not in ("aarch64", "arm64"):
-        parser.error("the unchanged kernel requires Linux ARM64")
+        parser.error("the pinned kernel requires Linux ARM64")
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         parser.error("pidfd process cleanup is required")
     source, work, output = (getattr(args, name).resolve() for name in ("source", "work", "output"))
@@ -309,6 +311,7 @@ def main():
         parser.error("use a fresh report directory")
     report = {"schema": 1, "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "mode": "full-launchd-cpu", "captures": [], "network": host_network(),
+              "acm_audit_only": args.audit_acm,
               "verdicts": {"BOOT": "NOT_STARTED", "PANEL": "NOT_CAPTURED", "HOME_SIGNAL": "NOT_OBSERVED",
                            "SETTINGS_REQUEST": "NOT_RUN", "SETTINGS_PROCESS": "NOT_OBSERVED",
                            "UI_VISUAL": "NOT_VERIFIED", "SIGNIN": "NOT_RUN", "CLEANUP": "NOT_NEEDED"}}
@@ -354,6 +357,8 @@ def main():
             options = ["--log", "missing,load,trap", "--only",
                        "akd,adid,ctkd,securityd,mobileactivationd",
                        "--guest-env", "OS_ACTIVITY_DT_MODE=1"]
+        if args.audit_acm:
+            options.append("--audit-acm")
         proc = subprocess.Popen([str(kernel), "--root", str(root), "--panel-port", str(args.panel_port),
                                  *options, "/sbin/launchd"], cwd=work,
                                 env=child_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

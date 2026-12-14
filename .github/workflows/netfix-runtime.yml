@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Isolated diagnostic: boot the pinned production kernel and a fresh iOS userland
+# Isolated diagnostic: boot a pinned audit-only kernel and a fresh iOS userland
 # on Linux ARM64, then control its real panel through authenticated ciphertext.
 # Account data and interactive screenshots never appear in workflow inputs/logs.
 # Only unchanged DNS/installer binaries are reused from the older guest artifact;
@@ -22,7 +22,10 @@ permissions:
   actions: read
 
 env:
-  PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
+  # Legacy protocol field name: this is the exact diagnostic source, not a
+  # released production build. The baseline APK tree is verified separately.
+  PRODUCTION_SHA: 30ec67037ee87c204904e41f757d0cc40820cc6b
+  BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Commitment to a random controller key kept outside the repository. This is
   # neither the controller key nor any part of the user's account credentials.
@@ -49,7 +52,7 @@ jobs:
           path: harness
           persist-credentials: false
 
-      - name: Pinned production source
+      - name: Pinned ACM audit source
         uses: actions/checkout@v7
         with:
           repository: enoootina/iDroid
@@ -73,6 +76,7 @@ jobs:
           output = pathlib.Path(os.environ['RUNTIME_PUBLIC_DIR']).resolve()
           output.mkdir(parents=True, exist_ok=True)
           production = os.environ['PRODUCTION_SHA']
+          baseline = os.environ['BASELINE_PRODUCTION_SHA']
           guest_source = os.environ['GUEST_SOURCE_SHA']
           repo = 'enoootina/iDroid'
           # Independently reviewed PR 17 merge used by the phone APK gf596594.
@@ -86,28 +90,37 @@ jobs:
               return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + repo + '/' + path]))
 
           if git('rev-parse', 'HEAD') != production:
-              raise SystemExit('Production checkout is not the pinned revision')
+              raise SystemExit('Diagnostic checkout is not the pinned revision')
           production_tree = git('rev-parse', production + '^{tree}')
-          if production_tree != apk_tree:
-              raise SystemExit('Production tree does not match the reviewed phone APK source tree')
-          subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', guest_source, production], check=True)
-          changed = git('diff', '--name-only', guest_source, production).splitlines()
+          if git('rev-parse', baseline + '^{tree}') != apk_tree or production_tree == apk_tree:
+              raise SystemExit('Baseline/probe tree relationship differs from the reviewed change')
+          subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', baseline, production], check=True)
+          probe_changes = git('diff', '--name-only', baseline, production).splitlines()
+          probe_allowed = {'.github/workflows/netfix-acm-build.yml', 'docs/development.md', 'kernel/acm_audit.h', 'kernel/iokit.cpp', 'kernel/main.cpp', 'tests/host/acm_audit_test.cpp', 'tests/host/iokittest.cpp'}
+          if set(probe_changes) != probe_allowed:
+              raise SystemExit('Diagnostic source differs from the reviewed audit-only paths')
+          subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', guest_source, baseline], check=True)
+          changed = git('diff', '--name-only', guest_source, baseline).splitlines()
           allowed = {'scripts/test-guest.sh', 'tests/guest/portsets.c', 'tests/guest/settid.c'}
           if set(changed) != allowed:
               raise SystemExit('Guest artifact source comparison differs from the reviewed test-only changes')
 
           specs = [
-              {'name': 'android-arm64', 'id': 16785826924, 'run': 49343943727,
-               'source': production, 'job': 'build', 'size': 17745183,
-               'sha256': '6f6091fae190a93bd8fab27c96a866d1805bb9642e6646d23201423bd5ca3783',
+              {'name': 'acm-kernel', 'id': 16801929991, 'run': 49378566808,
+               'source': production, 'job': 'build', 'size': 5338197,
+               'workflow': '.github/workflows/netfix-acm-build.yml',
+               'sha256': 'c7b7199a9dfdb613c8a4dd3a2561815d36ae3d28893464af44811366f3f812fa',
                'files': {'android/ikernel': 'build/android/ikernel'}},
               {'name': 'guest', 'id': 16782264889, 'run': 49334798544,
                'source': guest_source, 'job': 'guest-build', 'size': 369369,
+               'workflow': '.github/workflows/test.yml',
                'sha256': '125f57ce3a7cae183adc7265f44dd0c5fc91297da7e6f4677bc3199b687f3562',
                'files': {'netfix-dns-bridge': 'build/guest/netfix-dns-bridge',
                          'netfix-installer': 'build/guest/netfix-installer'}},
           ]
           report = {'production_source': production, 'production_tree': production_tree,
+                    'runtime_kind': 'acm-audit-only', 'baseline_production_source': baseline,
+                    'phone_apk_source_equivalent': False, 'probe_source_diff': probe_changes,
                     'phone_apk_build': apk_build, 'phone_apk_source_tree': apk_tree,
                     'guest_source': guest_source, 'guest_source_diff': changed,
                     'harness_source': subprocess.check_output(
@@ -128,8 +141,10 @@ jobs:
                   if (run.get('head_sha') != spec['source'] or run.get('status') != 'completed'
                       or run.get('repository', {}).get('full_name') != repo
                       or run.get('head_repository', {}).get('full_name') != repo
-                      or run.get('path') != '.github/workflows/test.yml'):
+                      or run.get('path') != spec['workflow']):
                       raise SystemExit('Artifact workflow provenance mismatch: ' + spec['name'])
+                  if spec['name'] == 'acm-kernel' and run.get('conclusion') != 'success':
+                      raise SystemExit('Diagnostic kernel build and ARM64 IOKit checks must both succeed')
                   jobs = api('actions/runs/' + str(spec['run']) + '/jobs?per_page=100')['jobs']
                   if not any(j.get('name') == spec['job'] and j.get('conclusion') == 'success' for j in jobs):
                       raise SystemExit('Artifact producer job did not succeed: ' + spec['name'])
@@ -176,7 +191,8 @@ jobs:
           (output / 'artifact-provenance.json').write_text(json.dumps(report, indent=2) + '\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               summary.write('## Pinned iDroid runtime diagnostic\n\n')
-              summary.write('Production source: `' + production + '`.\n\n')
+              summary.write('ACM audit-only source: `' + production + '`. This is a diagnostic change from the phone APK, not the same source tree.\n\n')
+              summary.write('Verified production baseline: `' + baseline + '`. All ACM external methods reject requests; no authentication success is implemented.\n\n')
               summary.write('Guest source: `' + guest_source + '`; only unchanged DNS and installer binaries reused.\n\n')
               summary.write('ZIP digests, producer jobs and extracted binary hashes verified. Full guest/ABI gates are not run; interactive results require review and do not automatically prove sign-in.\n')
           PY
@@ -241,7 +257,7 @@ jobs:
           "$RUNTIME_PYTHON" harness/scripts/netfix-runtime-probe.py \
             --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
             --output "$RUNTIME_PRIVATE_DIR" --timeout 2400 --min-runtime 300 \
-            --panel-port 27042 --open-wifi-settings --hold --trace-auth
+            --panel-port 27042 --open-wifi-settings --hold --trace-auth --audit-acm
 
       # Background-step outputs are unavailable until wait. Readiness is a
       # private file written by the supervisor in this same job's workspace.
