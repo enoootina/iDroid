@@ -288,7 +288,7 @@ def main():
     parser.add_argument("--hold", action="store_true",
                         help="keep this private runtime alive until WORK/runtime-stop or the deadline")
     parser.add_argument("--trace-auth", action="store_true",
-                        help="retain AuthKit and Preferences stderr only in the private bounded log")
+                        help="retain AuthKit dependency stderr only in the private bounded log")
     args = parser.parse_args()
     if not (60 <= args.timeout <= 3600 and 0 <= args.min_runtime <= args.timeout and 1024 <= args.panel_port < 65535):
         parser.error("invalid runtime bound or panel port")
@@ -352,7 +352,7 @@ def main():
         options = ["--log", "missing,load"]
         if args.trace_auth:
             options = ["--log", "missing,load,trap", "--only",
-                       "Preferences,akd,appleaccountd,appleidsetupd,accountsd",
+                       "akd,adid,ctkd,securityd,mobileactivationd",
                        "--guest-env", "OS_ACTIVITY_DT_MODE=1"]
         proc = subprocess.Popen([str(kernel), "--root", str(root), "--panel-port", str(args.panel_port),
                                  *options, "/sbin/launchd"], cwd=work,
