@@ -1052,6 +1052,28 @@ struct DeallocList {
   }
 };
 
+// Validate the complete inline descriptor layout before consuming any
+// destination or reply right. A truncated complex message must not read
+// beyond its declared buffer or consume a send-once right.
+bool message_shape(const uint8_t* buf, uint32_t size, uint32_t bits) {
+  if (!buf || size < 24) return false;
+  if (!(bits & 0x80000000u)) return true;
+  if (size < 28) return false;
+  uint32_t count;
+  memcpy(&count, buf + 24, 4);
+  if (count > 1024) return false;
+  uint32_t off = 28;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (size - off < 12) return false;
+    const uint8_t type = buf[off + 11];
+    if (type > 4) return false;
+    const uint32_t width = desc_size(type);
+    if (width > size - off) return false;
+    off += width;
+  }
+  return true;
+}
+
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
                     Msg** out, DeallocList* deallocs = nullptr) {
   Msg* m = shm::make<Msg>();
@@ -2654,6 +2676,12 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
                      uint64_t reply_notifier) {
   IpcHold h;
   const uint32_t notifier = port_for_key(reply_notifier);
+  uint32_t checked_bits = 0;
+  if (msg && size >= 24) memcpy(&checked_bits, msg, 4);
+  if (!message_shape(msg, size, checked_bits)) {
+    drop_send(notifier);
+    return MACH_SEND_INVALID_DATA;
+  }
   uint32_t dest_id;
   uint8_t right;
   if (!copyin_destination(dest_name, dest_disposition, &dest_id, &right)) {
@@ -2687,6 +2715,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
+    if (!message_shape(buf, a.send_size, a.bits)) return MACH_SEND_INVALID_DATA;
     uint32_t remote_disp = a.bits & 0x1F;
     mig::Kobj kind = mig::Kobj::kNone;
     uint64_t kdata = 0;
@@ -2714,7 +2743,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         if (trace_auth)
           before_copy = !a.remote ? "null" : a.remote == kDead ? "dead-sentinel" :
               !re ? "missing-name" : re->dead_urefs ? "dead-name" :
-              !re->send_urefs && !re->recv && !re->sonce ? "no-rights" : "disposition-or-stale";
+              !port_alive(re->port, re->port_gen) ? "stale-generation" :
+              (remote_disp == 17 || remote_disp == 19) && !re->send_urefs ? "missing-send-right" :
+              remote_disp == 18 && !re->sonce ? "missing-send-once-right" :
+              (remote_disp == 16 || remote_disp == 20 || remote_disp == 21) && !re->recv ? "missing-receive-right" :
+              !re->send_urefs && !re->recv && !re->sonce ? "no-rights" : "invalid-disposition";
         if (!copyin_destination(a.remote, remote_disp, &dest_id, &right)) {
           Entry* de = entry(a.remote);
           invalid_reason = before_copy;
@@ -2826,8 +2859,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
     ReceiveIssue issue;
-    uint64_t result = receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size, &issue);
-    if (result == MACH_RCV_INVALID_NAME || result == MACH_RCV_PORT_DIED || result == MACH_RCV_TOO_LARGE) {
+    uint64_t result = receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.rcv_buf ? a.rcv_buf : a.buf), a.rcv_size, timeout, &out_size, &issue);
+    if (result == MACH_RCV_INVALID_NAME || result == MACH_RCV_PORT_DIED ||
+        result == MACH_RCV_PORT_CHANGED || result == MACH_RCV_TOO_LARGE) {
       if (const char* role = auth_trace::active()) {
         // Separate budget: a burst of normal trace events cannot hide the
         // actual receive-right or buffer failure. No credentials or port names.
@@ -2869,7 +2903,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   {
     IpcHold h;
     Entry* e = entry(name);
-    if (!e || e->port == kDead) return;
+    if (!e || (!e->recv && !e->pset) || !port_alive(e->port, e->port_gen)) return;
     g_hook = hook;
     Port& p = g->ports[e->port];
     p.hook_task = g_task;
@@ -2886,7 +2920,18 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
 void clear_ready_hook(uint32_t name) {
   IpcHold h;
   Entry* e = entry(name);
-  if (e && e->port != kDead) g->ports[e->port].hook_task = -1;
+  if (e && port_alive(e->port, e->port_gen)) {
+    Port& p = g->ports[e->port];
+    if (p.hook_task == g_task) p.hook_task = -1;
+  }
+}
+void clear_ready_hook_if(uint32_t name, uint64_t cookie) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (e && port_alive(e->port, e->port_gen)) {
+    Port& p = g->ports[e->port];
+    if (p.hook_task == g_task && p.hook_cookie == cookie) p.hook_task = -1;
+  }
 }
 
 uint32_t mk_timer_create() {

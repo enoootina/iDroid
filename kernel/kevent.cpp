@@ -87,6 +87,7 @@ struct Knote {
   uint32_t wait_token;        // a SYNC_WAIT knote: its waiter's token (0 once the slot is reused)
   uint32_t delivered;         // events handed out (diagnostics)
   uint32_t activations;       // activate() calls: tells one that came while g_lock was dropped
+  uint64_t mach_token;       // generation-tagged Mach readiness registration
   uint64_t aio_token;        // generation-tagged, kernel-created AIO registration
   std::atomic<bool>* aio_delivered;  // host-owned completion marker
   uint16_t kq_prev, kq_next;  // 1-based intrusive doubly-linked list on owning Kq (0 = null)
@@ -126,6 +127,7 @@ Knote g_knotes[kMaxKnotes];
 int g_knote_end;
 int g_free_knote_hint;
 uint64_t g_aio_generation;
+uint64_t g_mach_generation;
 Kq g_kqs[kMaxKqs];
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
@@ -285,8 +287,14 @@ void signal_kq(int kq) {
 void port_ready(uint64_t cookie) {
   // From the IPC watcher thread: do not call back into the IPC layer here.
   KevHold h;
-  int i = static_cast<int>(cookie);
-  if (log_on(Log::kTrap) && i >= 0 && i < kMaxKnotes) {
+  const unsigned slot = static_cast<unsigned>(cookie & 0xffffu);
+  if (!slot || slot > kMaxKnotes) return;
+  const int i = static_cast<int>(slot - 1);
+  // A queued callback can outlive deletion and reuse of a knote slot.
+  // Never let an old port activate an unrelated registration.
+  if (!g_knotes[i].used || g_knotes[i].dying ||
+      g_knotes[i].kev.filter != EVFILT_MACHPORT || g_knotes[i].mach_token != cookie) return;
+  if (log_on(Log::kTrap)) {
     Knote& k = g_knotes[i];
     Kq& q = g_kqs[k.kq];
     logf("  port ready: knote %d used %d ident %#llx filter %d enabled %d flags %#x kq %d wl %#llx servicing %d (port %#x) requested %d owner %#x",
@@ -676,7 +684,7 @@ void drop(int i) {
   k.dying = true;
   if (k.kev.filter == EVFILT_MACHPORT) {
     temp_unlock();
-    ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident));
+    ipc::clear_ready_hook_if(static_cast<uint32_t>(k.kev.ident), k.mach_token);
     g_lock.lock();
   }
   if (k.in_epoll) {
@@ -745,11 +753,21 @@ int apply(int kq, const Kev& c) {
     k.kev = c;
     k.enabled = !(c.flags & EV_DISABLE);
     switch (c.filter) {
-      case EVFILT_MACHPORT:
+      case EVFILT_MACHPORT: {
+        const uint64_t token = (++g_mach_generation << 16) | static_cast<uint64_t>(i + 1);
+        k.mach_token = token;
+        // Hold the knote through registration while the lock is dropped.
+        k.busy = true;
         temp_unlock();
-        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, static_cast<uint64_t>(i));
+        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, token);
         g_lock.lock();
+        k.busy = false;
+        if (g_busy_waiters > 0) {
+          g_busy_seq.fetch_add(1, std::memory_order_release);
+          queue_wake(&g_busy_seq, true);
+        }
         break;
+      }
       case EVFILT_TIMER:
         timer_set(k);
         break;

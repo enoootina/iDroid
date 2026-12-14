@@ -35,6 +35,7 @@ inline const char* role_for_path(std::string_view p) {
     {"transparencyd", "transparencyd"}, {"familycircled", "familycircled"},
     {"networkserviceproxy", "networkserviceproxy"}, {"amsengagementd", "amsengagementd"},
     {"syncdefaultsd", "syncdefaultsd"}, {"kvsd", "syncdefaultsd"},
+    {"bluetoothd", "bluetoothd"},
     {"com.apple.WebKit.Networking", "webkit-networking"},
     {"Networking", "webkit-networking"}, {"idroid-dns", "dns"}
   };

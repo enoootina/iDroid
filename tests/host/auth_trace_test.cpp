@@ -30,6 +30,7 @@ int main() {
   check(!role_for_path("/var/containers/Bundle/Application/123/akd") &&
         !role_for_path("/usr/libexec/akd-helper"),"exact-role");
   check(!role_for_path("/usr/libexec/unrelated"),"unknown-role");
+  check(role_for_path("/usr/sbin/bluetoothd") && !strcmp(role_for_path("/usr/sbin/bluetoothd"),"bluetoothd"),"bluetooth-system-role");
   const char* adid = role_for_path("/System/Library/PrivateFrameworks/Example.framework/Support/adid");
   check(adid && !strcmp(adid,"adid"),"adid-system-role");
   check(!role_for_path("/var/containers/Bundle/Application/123/adid"),"adid-excludes-app");

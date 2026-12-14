@@ -209,13 +209,21 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       // mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
       ipc::MsgArgs m{};
       m.options = static_cast<uint32_t>(a[1]);
-      m.bits = get<uint32_t>(a[0]);
       m.send_size = static_cast<uint32_t>(a[2]);
-      m.remote = get<uint32_t>(a[0] + 8);
-      m.local = get<uint32_t>(a[0] + 12);
-      m.voucher = get<uint32_t>(a[0] + 16);
-      m.id = get<uint32_t>(a[0] + 20);
+      // A receive-only call need not provide a readable send header.
+      // XNU's legacy overwrite trap uses argument 7 for the receive area.
+      if (m.options & 1) {
+        uint32_t header[6];
+        if (m.send_size < sizeof header || !copy_in(header, a[0], sizeof header))
+          return ipc::MACH_SEND_INVALID_DATA;
+        m.bits = header[0];
+        m.remote = header[2];
+        m.local = header[3];
+        m.voucher = header[4];
+        m.id = header[5];
+      }
       m.buf = a[0];
+      if (n == M_mach_msg_overwrite_trap) m.rcv_buf = a[7];
       m.rcv_size = static_cast<uint32_t>(a[3]);
       m.rcv_name = static_cast<uint32_t>(a[4]);
       m.timeout_ms = static_cast<uint32_t>(a[5]);

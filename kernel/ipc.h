@@ -137,6 +137,7 @@ struct MsgArgs {
   uint32_t rcv_size;
   uint32_t rcv_name;
   uint64_t timeout_ms;
+  uint64_t rcv_buf = 0;  // optional separate overwrite receive buffer
 };
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 
@@ -161,6 +162,8 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t si
 using ReadyHook = void (*)(uint64_t cookie);
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
 void clear_ready_hook(uint32_t name);
+// Remove only the registration identified by this cookie, not a newer one.
+void clear_ready_hook_if(uint32_t name, uint64_t cookie);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();

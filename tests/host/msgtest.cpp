@@ -332,6 +332,31 @@ static void destination_regressions() {
   ipc::port_destruct(notify, 0, 0);
 }
 
+static void message_buffer_regressions() {
+  trap::Ctx ctx{};
+  uint32_t target = ipc::port_allocate(1);
+  check(ipc::port_insert_right(target,target,21)==0,"create send-once right");
+  uint32_t packet[7]={0x80000000u|18u,28,target,0,0,0x4444,1};
+  ipc::MsgArgs a{};
+  a.options=1; a.bits=packet[0]; a.send_size=sizeof packet; a.remote=target;
+  a.id=packet[5]; a.buf=reinterpret_cast<uint64_t>(packet);
+  check(ipc::mach_msg(ctx,a)==ipc::MACH_SEND_INVALID_DATA,"truncated complex descriptor rejected");
+  uint32_t refs=0;
+  check(ipc::port_get_refs(ipc::current_task(),target,2,&refs)==0&&refs==1,
+        "malformed message preserves send-once destination");
+  packet[0]=18; packet[1]=24;
+  a.bits=18; a.send_size=24;
+  uint32_t received[16]{};
+  a.options=1|2|0x100; a.rcv_name=target; a.rcv_size=sizeof received;
+  a.timeout_ms=100; a.rcv_buf=reinterpret_cast<uint64_t>(received);
+  check(ipc::mach_msg(ctx,a)==ipc::MACH_MSG_SUCCESS&&received[5]==0x4444&&received[3]==target,
+        "combined send/receive uses separate overwrite buffer");
+  check(packet[0]==18&&packet[2]==target&&packet[5]==0x4444,"send header not overwritten");
+  check(ipc::port_get_refs(ipc::current_task(),target,2,&refs)==0&&refs==0,
+        "valid send consumes exactly one send-once right");
+  ipc::port_destruct(target,0,0);
+}
+
 static void semaphore_regression() {
   struct Wait { uint32_t sem; uint64_t result; } w{ipc::semaphore_create(0), 0};
   pthread_t th;
@@ -355,6 +380,7 @@ int main() {
   ipc::init(static_cast<int32_t>(getpid()));
   receive_regressions();
   destination_regressions();
+  message_buffer_regressions();
   semaphore_regression();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
