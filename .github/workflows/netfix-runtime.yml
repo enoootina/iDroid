@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Isolated diagnostic: boot the pinned production kernel and a fresh iOS userland
-# on Linux ARM64, then capture its real panel. No Xcode job, credentials or login.
+# on Linux ARM64, then control its real panel through authenticated ciphertext.
+# Account data and interactive screenshots never appear in workflow inputs/logs.
 # Only unchanged DNS/installer binaries are reused from the older guest artifact;
 # this workflow does not replace the current revision's guest or ABI test gates.
 name: NetFix runtime probe
@@ -9,7 +10,7 @@ name: NetFix runtime probe
 on:
   push:
     branches: [netfix-runtime-probe]
-    paths: ['.github/workflows/netfix-runtime.yml', 'scripts/netfix-runtime*']
+    paths: ['.github/workflows/netfix-runtime.yml', '.github/actions/netfix-runtime-round/**', 'scripts/netfix-runtime*']
   workflow_dispatch:
 
 concurrency:
@@ -23,18 +24,23 @@ permissions:
 env:
   PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
+  # Commitment to a random controller key kept outside the repository. This is
+  # neither the controller key nor any part of the user's account credentials.
+  RUNTIME_CONTROLLER_SHA256: f76acb958d3ae391f810cc01412f443b99f8ab3291135d73724a1b677891332c
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   runtime:
     if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-runtime-probe'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
       RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source
-      RUNTIME_OUTPUT_DIR: ${{ github.workspace }}/runtime-report
+      RUNTIME_PRIVATE_DIR: ${{ github.workspace }}/session-private
+      RUNTIME_PUBLIC_DIR: ${{ github.workspace }}/runtime-public
+      RUNTIME_PYTHON: /usr/bin/python3
     steps:
       - name: Runtime harness
         uses: actions/checkout@v7
@@ -64,7 +70,7 @@ jobs:
           import hashlib, json, os, pathlib, stat, subprocess, tempfile, zipfile
 
           source = pathlib.Path(os.environ['RUNTIME_SOURCE_DIR']).resolve()
-          output = pathlib.Path(os.environ['RUNTIME_OUTPUT_DIR']).resolve()
+          output = pathlib.Path(os.environ['RUNTIME_PUBLIC_DIR']).resolve()
           output.mkdir(parents=True, exist_ok=True)
           production = os.environ['PRODUCTION_SHA']
           guest_source = os.environ['GUEST_SOURCE_SHA']
@@ -106,7 +112,7 @@ jobs:
                     'guest_source': guest_source, 'guest_source_diff': changed,
                     'harness_source': subprocess.check_output(
                         ['git', '-C', 'harness', 'rev-parse', 'HEAD'], text=True).strip(),
-                    'full_guest_gate': 'NOT_RUN', 'signin': 'NOT_RUN', 'artifacts': []}
+                    'full_guest_gate': 'NOT_RUN', 'signin_result': 'NOT_EVALUATED', 'artifacts': []}
           with tempfile.TemporaryDirectory(prefix='netfix-artifacts-', dir=os.environ['RUNNER_TEMP']) as temp:
               for spec in specs:
                   metadata = api('actions/artifacts/' + str(spec['id']))
@@ -172,7 +178,7 @@ jobs:
               summary.write('## Pinned iDroid runtime diagnostic\n\n')
               summary.write('Production source: `' + production + '`.\n\n')
               summary.write('Guest source: `' + guest_source + '`; only unchanged DNS and installer binaries reused.\n\n')
-              summary.write('ZIP digests, producer jobs and extracted binary hashes verified. Full guest/ABI gates and account sign-in are not run.\n')
+              summary.write('ZIP digests, producer jobs and extracted binary hashes verified. Full guest/ABI gates are not run; interactive results require review and do not automatically prove sign-in.\n')
           PY
 
       - name: Native fwprep toolchain
@@ -211,38 +217,208 @@ jobs:
           test -f "$IDROID_LOCAL_DIR/root/sbin/launchd"
           df -h "$IDROID_LOCAL_DIR"
 
-      - name: Boot real iOS and capture its panel before account entry
-        timeout-minutes: 16
+      - name: Session cryptography
+        timeout-minutes: 3
+        run: |
+          if ! "$RUNTIME_PYTHON" -c 'from cryptography.hazmat.primitives.asymmetric import rsa; from cryptography.hazmat.primitives.ciphers.aead import AESGCM; from cryptography.hazmat.primitives.kdf.hkdf import HKDF'; then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends python3-cryptography
+          fi
+
+      - name: Initialize authenticated session
+        run: |
+          "$RUNTIME_PYTHON" harness/scripts/netfix-runtime-session.py init \
+            --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
+            --private "$RUNTIME_PRIVATE_DIR" --public "$RUNTIME_PUBLIC_DIR" \
+            --deadline 2400
+
+      - name: Keep the real iOS system running
+        id: guest_runtime
+        background: true
+        timeout-minutes: 42
         run: |
           ulimit -c 0
-          python3 harness/scripts/netfix-runtime-probe.py \
+          "$RUNTIME_PYTHON" harness/scripts/netfix-runtime-probe.py \
             --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
-            --output "$RUNTIME_OUTPUT_DIR" --timeout 900 --panel-port 27042 \
-            --open-wifi-settings
+            --output "$RUNTIME_PRIVATE_DIR" --timeout 2400 --min-runtime 300 \
+            --panel-port 27042 --open-wifi-settings --hold --trace-auth
 
-      - name: Publish bounded runtime evidence
-        if: always()
+      # Background-step outputs are unavailable until wait. Readiness is a
+      # private file written by the supervisor in this same job's workspace.
+      - name: Wait for the guest panel checkpoint
+        timeout-minutes: 16
+        run: |
+          "$RUNTIME_PYTHON" harness/scripts/netfix-runtime-session.py wait-ready \
+            --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
+            --private "$RUNTIME_PRIVATE_DIR" --public "$RUNTIME_PUBLIC_DIR" \
+            --timeout 900
+
+      - name: Publish session public key and provenance
         uses: actions/upload-artifact@v7
         with:
-          name: netfix-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          name: netfix-runtime-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap
           path: |
-            runtime-report/capture-*.png
-            runtime-report/runtime-report.json
-            runtime-report/runtime-report.txt
-            runtime-report/artifact-provenance.json
-          if-no-files-found: warn
-          retention-days: 7
+            runtime-public/session-manifest.json
+            runtime-public/session-public.pem
+            runtime-public/artifact-provenance.json
+          if-no-files-found: error
+          retention-days: 1
 
-      # Firmware, shared cache, data volume, raw private logs and binaries are
-      # never in the evidence allowlist or in an Actions cache.
-      - name: Remove disposable firmware and root
+      - name: Control round 1
+        id: round_01
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0001'
+      - name: Control round 2
+        id: round_02
+        if: steps.round_01.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0002'
+      - name: Control round 3
+        id: round_03
+        if: steps.round_02.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0003'
+      - name: Control round 4
+        id: round_04
+        if: steps.round_03.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0004'
+      - name: Control round 5
+        id: round_05
+        if: steps.round_04.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0005'
+      - name: Control round 6
+        id: round_06
+        if: steps.round_05.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0006'
+      - name: Control round 7
+        id: round_07
+        if: steps.round_06.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0007'
+      - name: Control round 8
+        id: round_08
+        if: steps.round_07.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0008'
+      - name: Control round 9
+        id: round_09
+        if: steps.round_08.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0009'
+      - name: Control round 10
+        id: round_10
+        if: steps.round_09.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0010'
+      - name: Control round 11
+        id: round_11
+        if: steps.round_10.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0011'
+      - name: Control round 12
+        id: round_12
+        if: steps.round_11.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0012'
+      - name: Control round 13
+        id: round_13
+        if: steps.round_12.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0013'
+      - name: Control round 14
+        id: round_14
+        if: steps.round_13.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0014'
+      - name: Control round 15
+        id: round_15
+        if: steps.round_14.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0015'
+      - name: Control round 16
+        id: round_16
+        if: steps.round_15.outputs.continue == 'true'
+        timeout-minutes: 7
+        uses: ./harness/.github/actions/netfix-runtime-round
+        with:
+          sequence: '0016'
+
+      - name: Request graceful guest shutdown
+        if: always()
+        run: |
+          mkdir -p "$IDROID_LOCAL_DIR"
+          touch "$IDROID_LOCAL_DIR/runtime-stop"
+
+      - name: Wait for guest cleanup
+        wait: guest_runtime
+
+      - name: Seal final private diagnostic result
+        id: final_result
+        if: always()
+        run: |
+          "$RUNTIME_PYTHON" harness/scripts/netfix-runtime-session.py final \
+            --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
+            --private "$RUNTIME_PRIVATE_DIR" --public "$RUNTIME_PUBLIC_DIR"
+
+      - name: Publish encrypted final result
+        if: always() && steps.final_result.outputs.has_result == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: netfix-runtime-${{ github.run_id }}-${{ github.run_attempt }}-final
+          path: runtime-public/result-final.enc
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      # Only the bootstrap public key/manifest and authenticated ciphertext are
+      # uploaded. No firmware, private captures, credentials or keys are cached.
+      - name: Remove private session state and disposable firmware
         if: always()
         run: |
           python3 - <<'PY'
           import os, pathlib, shutil
+          workspace = pathlib.Path(os.environ['GITHUB_WORKSPACE']).resolve()
           work = pathlib.Path(os.environ['IDROID_LOCAL_DIR']).resolve()
-          expected = pathlib.Path(os.environ['GITHUB_WORKSPACE']).resolve() / 'work/runtime'
-          if work != expected:
-              raise SystemExit('Unexpected runtime cleanup path')
-          shutil.rmtree(work, ignore_errors=True)
+          private = pathlib.Path(os.environ['RUNTIME_PRIVATE_DIR']).resolve()
+          if work != workspace / 'work/runtime' or private != workspace / 'session-private':
+              raise SystemExit('Unexpected private cleanup path')
+          session = os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']
+          if not all(part.isdecimal() for part in session.split('-')):
+              raise SystemExit('Invalid session cleanup identifier')
+          keys = pathlib.Path(os.environ['RUNNER_TEMP']).resolve() / 'netfix-runtime-session' / session
+          for directory in (keys, private, work):
+              shutil.rmtree(directory, ignore_errors=True)
           PY

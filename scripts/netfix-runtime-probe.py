@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Capture a disposable, credential-free full iDroid boot on Linux ARM64 CI.
+"""Capture a disposable full iDroid boot on Linux ARM64 CI.
 
 The workflow prepares a fresh firmware root and verified guest artifacts. Only
 capture-*.png and runtime-report.{json,txt} are public outputs. Raw output stays
 in a private, bounded log under --work. A frame or a running Preferences process
-does not certify what the UI displays, and this probe never attempts sign-in.
+does not certify what the UI displays, and this probe never evaluates sign-in.
+With --hold, a separate authenticated controller may drive the private panel;
+its captures and logs must remain private and be transferred only encrypted.
 """
 
 import argparse
@@ -63,33 +65,45 @@ class BoundedLog(threading.Thread):
         self.parts = collections.deque()
         self.failed = False
 
+    def flush_private(self):
+        # A concurrent controller can collect an atomic bounded tail without
+        # seeing a partial write. The containing directory is owner-only.
+        temporary = self.path.with_suffix(".tmp")
+        with temporary.open("wb") as stream:
+            for part in self.parts:
+                stream.write(part)
+        temporary.chmod(0o600)
+        temporary.replace(self.path)
+
     def run(self):
         try:
             fd = self.stream.fileno()
             os.set_blocking(fd, False)
+            flushed = 0
+            next_flush = time.monotonic() + 5
             while not self.stop_event.is_set():
-                if not select.select([fd], [], [], 0.25)[0]:
-                    continue
-                data = os.read(fd, 65536)
-                if not data:
-                    break
-                self.total += len(data)
-                self.kept += len(data)
-                self.parts.append(data)
-                while self.kept > self.limit:
-                    first = self.parts.popleft()
-                    discard = min(len(first), self.kept - self.limit)
-                    self.kept -= discard
-                    if discard < len(first):
-                        self.parts.appendleft(first[discard:])
+                if select.select([fd], [], [], 0.25)[0]:
+                    data = os.read(fd, 65536)
+                    if not data:
+                        break
+                    self.total += len(data)
+                    self.kept += len(data)
+                    self.parts.append(data)
+                    while self.kept > self.limit:
+                        first = self.parts.popleft()
+                        discard = min(len(first), self.kept - self.limit)
+                        self.kept -= discard
+                        if discard < len(first):
+                            self.parts.appendleft(first[discard:])
+                if self.total != flushed and time.monotonic() >= next_flush:
+                    self.flush_private()
+                    flushed = self.total
+                    next_flush = time.monotonic() + 5
         except OSError:
             self.failed = True
         finally:
             try:
-                with self.path.open("wb") as stream:
-                    for part in self.parts:
-                        stream.write(part)
-                self.path.chmod(0o600)
+                self.flush_private()
             except OSError:
                 self.failed = True
 
@@ -258,7 +272,7 @@ def publish(output, report):
     temporary.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     temporary.replace(path)
     lines = [f"NETFIX_RUNTIME_{key} {value}" for key, value in report["verdicts"].items()]
-    lines += ["UI images require human review; no credentials were entered.",
+    lines += ["UI images require human review; this capture probe does not evaluate authentication.",
               "Boot output is private and is excluded from this artifact."]
     (output / "runtime-report.txt").write_text("\n".join(lines) + "\n")
 
@@ -271,8 +285,12 @@ def main():
     parser.add_argument("--min-runtime", type=int, default=300)
     parser.add_argument("--panel-port", type=int, default=27042)
     parser.add_argument("--open-wifi-settings", action="store_true")
+    parser.add_argument("--hold", action="store_true",
+                        help="keep this private runtime alive until WORK/runtime-stop or the deadline")
+    parser.add_argument("--trace-auth", action="store_true",
+                        help="retain AuthKit and Preferences stderr only in the private bounded log")
     args = parser.parse_args()
-    if not (60 <= args.timeout <= 1800 and 0 <= args.min_runtime <= args.timeout and 1024 <= args.panel_port < 65535):
+    if not (60 <= args.timeout <= 3600 and 0 <= args.min_runtime <= args.timeout and 1024 <= args.panel_port < 65535):
         parser.error("invalid runtime bound or panel port")
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("IDROID_TARGET") != "local":
         parser.error("this probe requires disposable local-target GitHub Actions CI")
@@ -294,6 +312,8 @@ def main():
               "verdicts": {"BOOT": "NOT_STARTED", "PANEL": "NOT_CAPTURED", "HOME_SIGNAL": "NOT_OBSERVED",
                            "SETTINGS_REQUEST": "NOT_RUN", "SETTINGS_PROCESS": "NOT_OBSERVED",
                            "UI_VISUAL": "NOT_VERIFIED", "SIGNIN": "NOT_RUN", "CLEANUP": "NOT_NEEDED"}}
+    if args.hold:
+        report["verdicts"]["SIGNIN"] = "EXTERNAL_CONTROL_NOT_VERIFIED"
     proc = panel = boot_log = kernel = None
     started = time.monotonic()
     status = 1
@@ -329,8 +349,13 @@ def main():
         with socket.socket() as check:
             check.bind(("127.0.0.1", args.panel_port))
         resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+        options = ["--log", "missing,load"]
+        if args.trace_auth:
+            options = ["--log", "missing,load,trap", "--only",
+                       "Preferences,akd,appleaccountd,appleidsetupd,accountsd",
+                       "--guest-env", "OS_ACTIVITY_DT_MODE=1"]
         proc = subprocess.Popen([str(kernel), "--root", str(root), "--panel-port", str(args.panel_port),
-                                 "--log", "missing,load", "/sbin/launchd"], cwd=work,
+                                 *options, "/sbin/launchd"], cwd=work,
                                 env=child_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, start_new_session=True, bufsize=0)
         started = time.monotonic()
@@ -361,6 +386,9 @@ def main():
 
         while time.monotonic() - started < args.timeout:
             now = time.monotonic()
+            if args.hold and (work / "runtime-stop").exists():
+                report["stop_reason"] = "controller-stop"
+                break
             found = kernel_processes(kernel)
             counts = {name: sum(value == name for value in found.values()) for name in PROCESS_NAMES}
             report["processes"] = counts
@@ -403,7 +431,7 @@ def main():
                 print(f"NETFIX_RUNTIME heartbeat seconds={int(now - started)} frames={count} home={int(home_at is not None)} settings={counts['Preferences']}", flush=True)
                 publish(output, report)
                 next_heartbeat = now + 30
-            if ready and connected and frame and on and now - started >= args.min_runtime:
+            if not args.hold and ready and connected and frame and on and now - started >= args.min_runtime:
                 if not args.open_wifi_settings or (settings_capture and counts["Preferences"]):
                     report["stop_reason"] = "capture-checkpoint"
                     break

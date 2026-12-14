@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix encrypted runtime round
+description: Receive one bounded authenticated panel command and publish only ciphertext.
+inputs:
+  sequence:
+    description: Expected four-digit command sequence, from 0001 through 0016.
+    required: true
+outputs:
+  continue:
+    description: Whether another command round can run before the session deadline.
+    value: ${{ steps.command.outputs.continue }}
+runs:
+  using: composite
+  steps:
+    - name: Poll and execute the authenticated command
+      id: command
+      shell: bash
+      env:
+        # The controller alone reads the public repository mailbox. The live
+        # guest was started with its own environment, without this API token.
+        GH_TOKEN: ${{ github.token }}
+        RUNTIME_SEQUENCE: ${{ inputs.sequence }}
+      run: |
+        ulimit -c 0
+        "$RUNTIME_PYTHON" "$GITHUB_WORKSPACE/harness/scripts/netfix-runtime-session.py" round \
+          --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
+          --private "$RUNTIME_PRIVATE_DIR" --public "$RUNTIME_PUBLIC_DIR" \
+          --sequence "$RUNTIME_SEQUENCE" --poll-seconds 15 --timeout 300
+    - name: Publish the encrypted reply
+      if: always() && steps.command.outputs.has_result == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: netfix-runtime-${{ github.run_id }}-${{ github.run_attempt }}-round-${{ inputs.sequence }}
+        path: ${{ env.RUNTIME_PUBLIC_DIR }}/result-${{ inputs.sequence }}.enc
+        compression-level: 0
+        if-no-files-found: error
+        retention-days: 1
