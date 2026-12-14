@@ -94,6 +94,24 @@ using namespace idroid::gen;
 
 // The guest's memory is the host's here, at an address in the guest range.
 static uint8_t* gmem;
+// Host harness for copy_in/out: real guest-memory bounds, no wider memory
+// access. The production implementation remains in trap.cpp.
+namespace idroid::trap {
+bool copy_in(void* out, uint64_t address, size_t size) {
+  const uint64_t lo = reinterpret_cast<uint64_t>(gmem);
+  if (!gmem || address < lo || address - lo > (1u << 20) ||
+      size > (1u << 20) - (address - lo)) return false;
+  memcpy(out, reinterpret_cast<const void*>(address), size);
+  return true;
+}
+bool copy_out(uint64_t address, const void* src, size_t size) {
+  const uint64_t lo = reinterpret_cast<uint64_t>(gmem);
+  if (!gmem || address < lo || address - lo > (1u << 20) ||
+      size > (1u << 20) - (address - lo)) return false;
+  memcpy(reinterpret_cast<void*>(address), src, size);
+  return true;
+}
+}
 static uint64_t G(size_t off) { return reinterpret_cast<uint64_t>(gmem + off); }
 template <typename T>
 static T* P(size_t off) { return reinterpret_cast<T*>(gmem + off); }
@@ -232,6 +250,23 @@ int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
   necp_monitor();
+
+  int linger_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (linger_fd >= 0) {
+    *P<linger>(kData) = {1, 200};
+    auto set = call(B_setsockopt, {uint64_t(linger_fd), 0xffff, 0x80, G(kData), sizeof(linger)});
+    *P<uint32_t>(kLen) = sizeof(linger);
+    auto get = call(B_getsockopt, {uint64_t(linger_fd), 0xffff, 0x80, G(kPeer), G(kLen)});
+    check("Darwin SO_LINGER round trip", !set.err && !get.err &&
+          P<linger>(kPeer)->l_onoff && P<linger>(kPeer)->l_linger == 200);
+    *P<uint32_t>(kLen) = sizeof(linger);
+    get = call(B_getsockopt, {uint64_t(linger_fd), 0xffff, 0x1080, G(kPeer), G(kLen)});
+    check("SO_LINGER_SEC real seconds", !get.err && P<linger>(kPeer)->l_linger == 2);
+    *P<uint32_t>(kLen) = sizeof(linger) - 1;
+    get = call(B_getsockopt, {uint64_t(linger_fd), 0xffff, 0x80, G(kPeer), G(kLen)});
+    check("SO_LINGER short buffer", get.err == 22);
+    close(linger_fd);
+  } else check("SO_LINGER test socket", false);
 
   // NECP COPY_INTERFACE: verify the XNU ABI byte offsets, not a local
   // struct whose layout could duplicate the kernel bug. A legacy 40-byte

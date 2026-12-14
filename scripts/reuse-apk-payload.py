@@ -73,6 +73,7 @@ ALLOWED_CHANGES = {
     "kernel/mig.cpp",
     "tests/guest/bootfixes.c",
     "tests/guest/network.c",
+    "tests/host/socktest.cpp",
     "docs/netfix-stability-round5.md",
     "gpu/patches/metal2vulkan/0037-Own-inputs-use-two-subpasses-for-single-colour-passe.patch",
     "gpu/patches/metal2vulkan/0038-An-unsigned-integer-narrower-than-its-container-conv.patch",
