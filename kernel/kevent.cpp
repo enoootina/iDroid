@@ -33,7 +33,7 @@ namespace {
 namespace d = idroid::darwin;
 
 enum : int16_t {
-  EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_VNODE = -4, EVFILT_PROC = -5, EVFILT_SIGNAL = -6,
+  EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_AIO = -3, EVFILT_VNODE = -4, EVFILT_PROC = -5, EVFILT_SIGNAL = -6,
   EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_FS = -9, EVFILT_USER = -10, EVFILT_VM = -12,
   EVFILT_SOCK = -13, EVFILT_MEMORYSTATUS = -14, EVFILT_EXCEPT = -15, EVFILT_WORKLOOP = -17,
 };
@@ -87,6 +87,8 @@ struct Knote {
   uint32_t wait_token;        // a SYNC_WAIT knote: its waiter's token (0 once the slot is reused)
   uint32_t delivered;         // events handed out (diagnostics)
   uint32_t activations;       // activate() calls: tells one that came while g_lock was dropped
+  uint64_t aio_token;        // generation-tagged, kernel-created AIO registration
+  std::atomic<bool>* aio_delivered;  // host-owned completion marker
   uint16_t kq_prev, kq_next;  // 1-based intrusive doubly-linked list on owning Kq (0 = null)
 };
 
@@ -123,6 +125,7 @@ Knote g_knotes[kMaxKnotes];
 // table is megabytes; a process has tens to hundreds of knotes.
 int g_knote_end;
 int g_free_knote_hint;
+uint64_t g_aio_generation;
 Kq g_kqs[kMaxKqs];
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
@@ -698,6 +701,8 @@ void record(char what, int kq, const Kev& k, int err = 0) {
 
 // Applies one change; returns 0 or a Darwin errno.
 int apply(int kq, const Kev& c) {
+  // XNU only permits the kernel to register EVFILT_AIO.
+  if (c.filter == EVFILT_AIO && (c.flags & EV_ADD)) return d::EPERM_;
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
@@ -864,6 +869,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   out->flags = static_cast<uint16_t>(k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC));
   out->data = 0;
   switch (k.kev.filter) {
+    case EVFILT_AIO:
+      // Actual errno and return value are in ext[0:1].
+      if (k.aio_delivered) k.aio_delivered->store(true, std::memory_order_release);
+      k.active = false;
+      break;
     case EVFILT_TIMER:
       out->data = k.fired;
       k.fired = 0;
@@ -1440,7 +1450,14 @@ void fd_closed(int fd) {
   // A later socket may reuse this kqueue's fd. Don't signal the socket or
   // close it in a forked child. -1 is reserved for workloops and workqueues.
   int queue = kq_from_fd(fd);
-  if (queue >= 0) g_kqs[queue].fd = -2;
+  if (queue >= 0) {
+    for (uint16_t cur = g_kqs[queue].knote_head; cur;) {
+      const int i = cur - 1;
+      cur = g_knotes[i].kq_next;
+      if (g_knotes[i].kev.filter == EVFILT_AIO) drop(i);
+    }
+    g_kqs[queue].fd = -2;
+  }
   set_sock_connecting(fd, false);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
@@ -1513,6 +1530,46 @@ bool watch_network(int fd) {
   ev.events = EPOLLIN;
   ev.data.u64 = kNetworkEvent;
   return epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) == 0;
+}
+
+int aio_register(int fd, uint64_t ident, uint64_t udata,
+                 std::atomic<bool>* delivered, uint64_t* token) {
+  KevHold h;
+  const int q = kq_from_fd(fd);
+  if (q < 0) return d::EBADF_;
+  if (find(q, ident, EVFILT_AIO, 0, false) >= 0) return d::EAGAIN_;
+  const int i = free_knote();
+  if (i < 0) return d::ENOMEM_;
+  Knote& k = g_knotes[i];
+  k = {};
+  attach_knote(i, q);
+  k.enabled = true;
+  k.kev.ident = ident;
+  k.kev.udata = udata;
+  k.kev.filter = EVFILT_AIO;
+  k.kev.flags = EV_ADD | EV_ENABLE | EV_CLEAR | EV_ONESHOT;
+  k.aio_token = (++g_aio_generation << 16) | static_cast<uint64_t>(i + 1);
+  k.aio_delivered = delivered;
+  *token = k.aio_token;
+  return 0;
+}
+void aio_complete(uint64_t token, int error, int64_t result) {
+  KevHold h;
+  const unsigned slot = token & 0xffffu;
+  if (!slot || slot > kMaxKnotes) return;
+  Knote& k = g_knotes[slot - 1];
+  if (!k.used || k.aio_token != token || k.dying || g_kqs[k.kq].fd < 0) return;
+  k.kev.fflags = 1;  // XNU: completed or cancelled
+  k.kev.ext[0] = static_cast<uint64_t>(error);
+  k.kev.ext[1] = static_cast<uint64_t>(result);
+  activate(static_cast<int>(slot - 1));
+}
+void aio_remove(uint64_t token) {
+  KevHold h;
+  const unsigned slot = token & 0xffffu;
+  if (!slot || slot > kMaxKnotes) return;
+  Knote& k = g_knotes[slot - 1];
+  if (k.used && k.aio_token == token && !k.dying) drop(static_cast<int>(slot - 1));
 }
 
 trap::Sys kqueue_create() {

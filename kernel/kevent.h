@@ -5,12 +5,18 @@
 // kqueue, whose events are delivered to workqueue threads (WQ_FLAG_THREAD_KEVENT).
 #pragma once
 #include <cstdint>
+#include <atomic>
 
 #include "trap.h"
 
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+// Kernel-only AIO registration. A generation prevents completion after
+// close/reuse from activating another request's knote.
+int aio_register(int fd, uint64_t ident, uint64_t udata, std::atomic<bool>* delivered, uint64_t* token);
+void aio_complete(uint64_t token, int error, int64_t result);
+void aio_remove(uint64_t token);
 // Register the NECP source on the existing epoll thread.
 bool watch_network(int fd);
 void socket_connecting(int fd);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "proc.h"
+#include "bsd_aio.h"
 #include "auth_trace.h"
 #include "memory_pressure_policy.h"
 
@@ -60,8 +61,10 @@ pid_t fork_guest() {
   torch::before_fork();
   hostlink::torch_before_fork();
   trap::necp_before_fork();
+  trap::aio_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  trap::aio_after_fork(child == 0);
   trap::necp_after_fork();
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
@@ -300,6 +303,8 @@ int task_of_pid(int32_t pid) {
 }
 
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
+  // AIO buffers belong to the old image; no worker may touch them after exec.
+  trap::aio_reset_exec();
   // Copy everything that may live in the old image first.
   char path_buf[1024];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -449,6 +454,9 @@ bool protected_daemon(const char* path) {
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
       "akd",                  "appleaccountd",       "appleidsetupd",
+      "accountsd",            "cloudd",              "adid",
+      "cdpd",                 "ctkd",                "identityservicesd",
+      "followupd",             "amsaccountsd",       "transparencyd",
       "idroid-dns",           "cameracaptured",
   };
   for (std::string_view k : kCore)
@@ -855,6 +863,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     trap::necp_reset(trap::NecpReset::Spawn);
   }
+  // SETEXEC changes the descriptor table of this process in place.
+  if (setexec) trap::aio_reset_exec();
   // File actions.
   bool keep[1025] = {};
   if (fa) {
@@ -1002,6 +1012,8 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* added[17];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);
+  // Stop AIO before resetting the old kqueues and guest mappings.
+  trap::aio_reset_exec();
   // Other threads of the old image end with it (exec keeps only the calling thread).
   threads::kill_others();
   threads::reset_after_fork();
