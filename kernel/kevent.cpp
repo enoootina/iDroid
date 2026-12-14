@@ -914,7 +914,10 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         uint32_t cap = static_cast<uint32_t>(k.kev.ext[1]);
         uint64_t opts = k.kev.fflags | 0x4 /*LARGE*/;
         if (!cap && data_top) {
-          cap = static_cast<uint32_t>(*data_top - data_bottom);
+          const uint64_t available = *data_top >= data_bottom ? *data_top - data_bottom : 0;
+          cap = static_cast<uint32_t>(available > UINT32_MAX ? UINT32_MAX : available);
+          // Keep the final aligned stack copy inside the caller's data area.
+          if (stack_data) cap &= ~7u;
           buf = data_bottom;  // filled from the bottom, then moved to the top
         }
         uint32_t got = 0;
@@ -925,7 +928,9 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
           return false;
         }
         if (r == 0 && stack_data && !k.kev.ext[1] && data_top) {
-          uint32_t full = got + 68;
+          // Use the trailer selected by the real receive options.
+          // Copying a fixed 68 bytes could read past a valid small buffer.
+          const uint32_t full = got + ipc::receive_trailer_size(opts);
           uint64_t dst = (*data_top - full) & ~7ull;
           memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
           buf = dst;

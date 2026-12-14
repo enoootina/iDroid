@@ -1012,8 +1012,7 @@ bool copyin_destination(uint32_t name, uint32_t disposition, uint32_t* id, uint8
 }
 
 uint32_t trailer_size(uint64_t options) {
-  static const uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
-  return kSizes[(options >> 24) & 7];
+  return receive_trailer_size(options);
 }
 
 uint32_t desc_size(uint8_t type) { return type == 0 ? 12 : 16; }

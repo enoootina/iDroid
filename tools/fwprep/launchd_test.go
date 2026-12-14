@@ -590,7 +590,7 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 // A previously prepared root must restore the real store jobs and remove the
 // persistent disables. Store jobs retain MachServices but start on demand.
 func TestNetFixStoreAndIntentJobsMigration(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v11-netfix-auth1\n", "p1-2-v11-netfix-store1\n", "p1-2-v12-netfix-idle1\n", "p1-2-v12-netfix-push1\n", "p1-2-v12-netfix-cdp1\n", "p1-2-v12-netfix-adid1\n", "p1-2-v12-netfix-auth-deps2\n", "p1-2-v12-netfix-stability3\n"} {
+	for _, stamp := range []string{"p1-2-v11-netfix-auth1\n", "p1-2-v11-netfix-store1\n", "p1-2-v12-netfix-idle1\n", "p1-2-v12-netfix-push1\n", "p1-2-v12-netfix-cdp1\n", "p1-2-v12-netfix-adid1\n", "p1-2-v12-netfix-auth-deps2\n", "p1-2-v12-netfix-stability3\n", "p1-2-v12-netfix-cloud-deps5\n"} {
 		t.Run(stamp[:len(stamp)-1], func(t *testing.T) { testNetFixStoreAndIntentJobsMigration(t, stamp) })
 	}
 }
@@ -606,7 +606,8 @@ func testNetFixStoreAndIntentJobsMigration(t *testing.T, stamp string) {
 	}
 	labels := []string{"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored", "com.apple.jetpackassetd",
 		"com.apple.siriactionsd", "com.apple.linkd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
-		"com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd", "com.apple.duetexpertd", "com.apple.mobileassetd", "com.apple.cloudd", "com.apple.amsengagementd"}
+		"com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd", "com.apple.duetexpertd", "com.apple.mobileassetd", "com.apple.cloudd", "com.apple.amsengagementd",
+		"com.apple.familycircled", "com.apple.transparencyd", "com.apple.networkserviceproxy"}
 	jobs, expected := map[string]any{}, map[string]any{}
 	disabled := map[string]any{"com.apple.bookassetd": true, "com.apple.devicecheckd": true, "com.example.userDisabled": true}
 	for _, label := range labels {
@@ -623,6 +624,12 @@ func testNetFixStoreAndIntentJobsMigration(t *testing.T, stamp string) {
 			services["com.apple.cloudd"] = true
 		case "com.apple.amsengagementd":
 			services["com.apple.xpc.amsengagementd"] = true
+		case "com.apple.familycircled":
+			services["com.apple.familycircle.agent"] = true
+		case "com.apple.transparencyd":
+			services["com.apple.transparencyd"] = true
+		case "com.apple.networkserviceproxy":
+			services["com.apple.networkserviceproxy.fetch-token"] = true
 		}
 		jobs[key] = map[string]any{
 			"Label": label, "RunAtLoad": true, "KeepAlive": true,

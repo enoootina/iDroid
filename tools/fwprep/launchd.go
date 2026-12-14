@@ -17,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-cloud-deps5\n"
+const launchdPruneVersion = "p1-2-v12-netfix-service-deps6\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -151,7 +151,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.callverificationd",
 	"com.apple.voicemail.vmd",
 	"com.apple.imagent",
-	"com.apple.transparencyd",
 	"com.apple.StatusKitAgent",
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
@@ -186,7 +185,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.UsageTrackingAgent",
 	"com.apple.FamilyControlsAgent",
 	"com.apple.ManagedSettingsAgent",
-	"com.apple.familycircled",
 	"com.apple.askpermissiond",
 	"com.apple.dmd",
 	"com.apple.deviceconfigurationd",
@@ -208,7 +206,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.powerexperienced",
 	"com.apple.remoted",
 	"com.apple.centaurid",
-	"com.apple.networkserviceproxy",
 	"com.apple.symptomsd",
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
@@ -304,6 +301,11 @@ var launchdReenabledLabels = []string{
 	// Keep original MachServices and executables, started only on demand.
 	"com.apple.cloudd",
 	"com.apple.amsengagementd",
+	// Actual missing account/privacy/network dependencies from Round 5.
+	// Keep the genuine executable and MachServices, including its checks.
+	"com.apple.familycircled",
+	"com.apple.transparencyd",
+	"com.apple.networkserviceproxy",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",

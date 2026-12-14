@@ -10,6 +10,10 @@
 #include "trap.h"
 
 namespace idroid::ipc {
+inline constexpr uint32_t receive_trailer_size(uint64_t options) {
+  constexpr uint32_t sizes[] = {8, 12, 20, 52, 60, 68, 68, 68};
+  return sizes[(options >> 24) & 7];
+}
 
 // Fixed names of this task's kernel-object ports (as XNU hands them out at exec).
 inline constexpr uint32_t kTaskName = 0x103;
