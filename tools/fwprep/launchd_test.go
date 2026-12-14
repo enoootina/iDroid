@@ -528,7 +528,7 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 	}
 	labels := []string{"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd"}
 	jobs := map[string]any{}
-	disabled := map[string]any{"com.apple.cloudd": true, "com.example.userDisabled": true}
+	disabled := map[string]any{"com.apple.bookassetd": true, "com.example.userDisabled": true}
 	for _, label := range labels {
 		key := "/System/Library/LaunchDaemons/" + label + ".plist"
 		jobs[key] = map[string]any{
@@ -580,7 +580,7 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 			t.Errorf("%s remains disabled", label)
 		}
 	}
-	for _, label := range []string{"com.apple.cloudd", "com.example.userDisabled"} {
+	for _, label := range []string{"com.apple.bookassetd", "com.example.userDisabled"} {
 		if overrides[label] != true {
 			t.Errorf("unrelated override changed: %s", label)
 		}
