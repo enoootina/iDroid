@@ -269,7 +269,8 @@ def main():
                 "com.apple.amsaccountsd", "com.apple.appstored",
                 "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
                 "com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
-                "com.apple.cloudd", "com.apple.amsengagementd"}
+                "com.apple.cloudd", "com.apple.amsengagementd",
+                "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy"}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -284,6 +285,9 @@ def main():
         "com.apple.followupd": "com.apple.corefollowup.agent",
         "com.apple.cloudd": "com.apple.cloudd",
         "com.apple.amsengagementd": "com.apple.xpc.amsengagementd",
+        "com.apple.transparencyd": "com.apple.transparencyd",
+        "com.apple.familycircled": "com.apple.familycircle.agent",
+        "com.apple.networkserviceproxy": "com.apple.networkserviceproxy.fetch-token",
     }
     by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
     for label, name in account_services.items():
@@ -333,7 +337,8 @@ def main():
         raise SystemExit("NETFIX ADID job differs from on-demand original")
     print("NETFIX_ADID_CONFIG PASS", flush=True)
     for label in ("com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
-                  "com.apple.cloudd", "com.apple.amsengagementd"):
+                  "com.apple.cloudd", "com.apple.amsengagementd",
+                  "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy"):
         originals = [j for j in original_jobs.values()
                      if isinstance(j, dict) and j.get("Label") == label]
         if len(originals) != 1:
@@ -481,9 +486,9 @@ def main():
         probe_account_events = deque(maxlen=32)
         runtime_catalog_count = 0
         auth_trace_pattern = re.compile(
-            r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) "
+            r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|transparencyd|familycircled|networkserviceproxy|amsengagementd|webkit-networking|dns|probe) "
             r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
-            r"target=(?:none|other|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) capped=[01]")
+            r"target=(?:none|other|setsockopt|getsockopt|transparency|family|networkproxy|engagement|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|transparencyd|familycircled|networkserviceproxy|amsengagementd|webkit-networking|dns|probe) capped=[01]")
         auth_trace_probe_stages = set()
         push_pids = set()
         push_peers = set()

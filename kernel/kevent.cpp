@@ -924,7 +924,9 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         uint32_t cap = static_cast<uint32_t>(k.kev.ext[1]);
         uint64_t opts = k.kev.fflags | 0x4 /*LARGE*/;
         if (!cap && data_top) {
-          const uint64_t available = *data_top >= data_bottom ? *data_top - data_bottom : 0;
+          const uint64_t top = stack_data ? (*data_top & ~7ull) : *data_top;
+          const uint64_t bottom = stack_data && data_bottom <= UINT64_MAX - 7 ? ((data_bottom + 7) & ~7ull) : data_bottom;
+          const uint64_t available = top >= bottom ? top - bottom : 0;
           cap = static_cast<uint32_t>(available > UINT32_MAX ? UINT32_MAX : available);
           // Keep the final aligned stack copy inside the caller's data area.
           if (stack_data) cap &= ~7u;

@@ -8,6 +8,7 @@
 #include <sys/event.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 
 static int wait_for(struct aiocb* cb, ssize_t count) {
   const struct aiocb* list[] = {cb};

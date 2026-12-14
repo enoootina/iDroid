@@ -37,6 +37,14 @@ int main() {
   auto d = dependency(request,sizeof request);
   check(d && !strcmp(d,"authkit"),"fixed-dependency");
   check(!dependency("DO_NOT_EXPORT@example.com",25),"no-freeform");
+  for (const char* role : {"transparencyd", "familycircled", "networkserviceproxy", "amsengagementd"}) {
+    std::string path=std::string("/usr/libexec/")+role;
+    auto found=role_for_path(path);
+    check(found && !strcmp(found,role),"extra-service-role");
+  }
+  const char service[]="com.apple.networkserviceproxy.fetch-token";
+  auto extra=dependency(service,sizeof service);
+  check(extra && !strcmp(extra,"networkproxy"),"proxy-dependency");
   std::string large(4096,'x');
   large += "com.apple.cdp";
   check(!dependency(large.data(),large.size()),"bounded-input");

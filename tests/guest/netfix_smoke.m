@@ -968,6 +968,10 @@ int main(int argc,char **argv) {
         int cloud=account_service("com.apple.cloudd");
         int engagement=account_service("com.apple.xpc.amsengagementd");
         printf("NETFIX_CLOUD_DEPENDENCIES_LOOKUP cloudd=%d engagement=%d\n",cloud,engagement);
+        int transparency=account_service("com.apple.transparencyd");
+        int family=account_service("com.apple.familycircle.agent");
+        int proxy=account_service("com.apple.networkserviceproxy.fetch-token");
+        printf("NETFIX_EXTRA_DEPENDENCIES_LOOKUP transparency=%d family=%d proxy=%d\n",transparency,family,proxy);
         int services=ak && aa && setup && push && adid;
         int web=https(@"https://www.icloud.com/",NO);
         puts("NETFIX phase=auth-deep-diagnostics");
