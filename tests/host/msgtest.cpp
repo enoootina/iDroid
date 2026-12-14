@@ -357,6 +357,21 @@ static void message_buffer_regressions() {
   ipc::port_destruct(target,0,0);
 }
 
+static void right_delta_regressions() {
+  uint32_t p=ipc::port_allocate(1), refs=0;
+  check(ipc::port_mod_refs(p,0,1)==17,"mod_refs cannot create a missing send right");
+  check(ipc::port_mod_refs(p,1,1)==18,"receive reference cannot be duplicated by delta");
+  check(ipc::port_insert_right(p,p,20)==0,"make an actual send right");
+  check(ipc::port_mod_refs(p,0,1)==0,"increment an existing send right");
+  check(ipc::port_mod_refs(p,0,-3)==18,"live send reference underflow rejected");
+  check(ipc::port_get_refs(ipc::current_task(),p,0,&refs)==0&&refs==2,"failed delta preserves references");
+  check(ipc::port_mod_refs(p,1,-1)==0,"destroy receive right");
+  check(ipc::port_mod_refs(p,0,-1)==17,"send delta is not a dead-name delta");
+  check(ipc::port_mod_refs(p,4,-3)==18,"dead-name underflow rejected");
+  check(ipc::port_get_refs(ipc::current_task(),p,4,&refs)==0&&refs==2,"dead-name references remain intact");
+  check(ipc::port_mod_refs(p,4,-2)==0,"drop both dead-name references");
+}
+
 static void semaphore_regression() {
   struct Wait { uint32_t sem; uint64_t result; } w{ipc::semaphore_create(0), 0};
   pthread_t th;
@@ -381,6 +396,7 @@ int main() {
   receive_regressions();
   destination_regressions();
   message_buffer_regressions();
+  right_delta_regressions();
   semaphore_regression();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 

@@ -17,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-socket-deps7\n"
+const launchdPruneVersion = "p1-2-v12-netfix-ipc-deps8\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -115,7 +115,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ap.adprivacyd",
 
 	// Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
 	"com.apple.suggestd",
@@ -151,7 +150,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.callverificationd",
 	"com.apple.voicemail.vmd",
 	"com.apple.imagent",
-	"com.apple.StatusKitAgent",
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
@@ -214,7 +212,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
-	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -308,6 +305,11 @@ var launchdReenabledLabels = []string{
 	// Actual com.apple.kvsd lookups in db377d5/6a9d19e. Restore the
 	// original key-value sync job on demand; never change its account state.
 	"com.apple.syncdefaultsd",
+	// Settings repeatedly requests these pruned UI dependencies. IDS also
+	// asks for StatusKit. Restore only authentic on-demand definitions.
+	"com.apple.biomed",
+	"com.apple.spotlight.IndexAgent",
+	"com.apple.StatusKitAgent",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -713,6 +715,7 @@ func reportNetFixAccountJobs(root string) {
 		"com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd", "com.apple.cloudd",
 		"com.apple.amsengagementd", "com.apple.familycircled", "com.apple.transparencyd",
 		"com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
+		"com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.StatusKitAgent",
 		"com.apple.chronod", "com.apple.dasd", "com.apple.assistantd",
 		"com.apple.siriactionsd", "com.apple.linkd",
 	} {

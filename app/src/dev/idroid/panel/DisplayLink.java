@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import android.os.Build;
+import android.view.Display;
 import android.view.Surface;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -76,6 +78,13 @@ final class DisplayLink {
         if (view == owner) setFrameRate(hz);
     }
 
+    static synchronized void fling(PanelView view, boolean start) {
+        if (!LOADED || view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display display = start ? view.getDisplay() : null;
+        setFling(display == null ? 0 : FlingPolicy.waitNanos(display.getRefreshRate()));
+    }
+
+    private static native void setFling(long waitNanos);
     private static native void setSurface(Surface surface);
 
     private static native void setFrameRate(float hz);

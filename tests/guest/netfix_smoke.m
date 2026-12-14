@@ -974,6 +974,10 @@ int main(int argc,char **argv) {
         printf("NETFIX_EXTRA_DEPENDENCIES_LOOKUP transparency=%d family=%d proxy=%d\n",transparency,family,proxy);
         int kv=account_service("com.apple.kvsd");
         printf("NETFIX_KV_SYNC_LOOKUP %s\n",kv?"PASS":"UNVERIFIED");
+        int biome=account_service("com.apple.biome.access.user");
+        int spotlight=account_service("com.apple.spotlight.IndexAgent");
+        int statuskit=account_service("com.apple.StatusKit.publish");
+        printf("NETFIX_UI_DEPENDENCIES_LOOKUP biome=%d spotlight=%d statuskit=%d\n",biome,spotlight,statuskit);
         int services=ak && aa && setup && push && adid;
         int web=https(@"https://www.icloud.com/",NO);
         puts("NETFIX phase=auth-deep-diagnostics");

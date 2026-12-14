@@ -419,7 +419,7 @@ void owner_unlink(uint32_t id) {
 uint32_t alloc_name(uint32_t want = 0) { return alloc_name_in(g_task, want); }
 
 bool port_alive(uint32_t id, uint32_t gen) {
-  if (!id || id == kDead) return false;
+  if (!id || id >= kMaxPorts) return false;
   const Port& p = g->ports[id];
   return p.used && p.alive && p.gen == gen;
 }
@@ -1367,7 +1367,8 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
 uint32_t ready_port(uint32_t name, bool* bad) {
   *bad = false;
   Entry* e = entry(name);
-  if (!e) { *bad = true; return 0; }
+  if (!e || (!e->recv && !e->pset) || !port_alive(e->port,e->port_gen) ||
+      g->ports[e->port].recv_task != g_task) { *bad = true; return 0; }
   if (e->pset) {
     Port& s = g->ports[e->port];
     for (uint32_t i = 0; i < s.nmembers; ++i)
@@ -2331,13 +2332,16 @@ int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
   Entry* e = entry(name);
   if (!e) return 15;
   switch (right) {
-    case 0:  // SEND
-      if (e->dead_urefs) {
-        e->dead_urefs = static_cast<uint32_t>(static_cast<int32_t>(e->dead_urefs) + delta);
-        if (!e->dead_urefs) free_name(name);
-        return 0;
-      }
-      if (delta < 0 && static_cast<uint32_t>(-delta) > e->send_urefs) return 18;
+    case 0: {  // SEND
+      // XNU ipc_right_delta: the name must already hold a send right.
+      // mod_refs is not MAKE_SEND, and a dead name is a different right.
+      if (e->dead_urefs || !e->send_urefs || !port_alive(e->port,e->port_gen)) return 17;
+      constexpr int64_t max_refs=65535;
+      if (delta < -max_refs || delta > max_refs) return 18;
+      if (e->send_urefs >= max_refs && delta != -max_refs) return 0;
+      if (int64_t(e->send_urefs)+delta < 0) return 18;
+      if (int64_t(e->send_urefs)+delta > max_refs)
+        delta=static_cast<int32_t>(max_refs-e->send_urefs);
       if (fixed_kobj(g->ports[e->port])) {
         int32_t v = static_cast<int32_t>(e->send_urefs) + delta;
         e->send_urefs = v < 1 ? 1 : static_cast<uint32_t>(v);
@@ -2354,16 +2358,20 @@ int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
       }
       if (!e->send_urefs && !e->recv && !e->sonce && !e->pset) free_name(name);
       return 0;
+    }
     case 1:  // RECEIVE
+      if (!e->recv) return 17;
+      if (delta != 0 && delta != -1) return 18;
       if (delta < 0) {
-        if (!e->recv) return 17;
         e->recv = false;
         kill_port(e->port);
         if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name(name);
       }
       return 0;
     case 2:  // SEND_ONCE
-      if (delta < 0 && e->sonce) {
+      if (!e->sonce || e->dead_urefs) return 17;
+      if (delta != 0 && delta != -1) return 18;
+      if (delta < 0) {
         uint32_t id = e->port;
         uint32_t gen = e->port_gen;
         e->sonce--;
@@ -2372,17 +2380,24 @@ int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
       }
       return 0;
     case 3:  // PORT_SET
-      if (delta < 0 && e->pset) {
+      if (!e->pset) return 17;
+      if (delta != 0 && delta != -1) return 18;
+      if (delta < 0) {
         destroy_set(e->port);
         free_name(name);
       }
       return 0;
-    case 4:  // DEAD_NAME
-      if (e->dead_urefs) {
-        e->dead_urefs = static_cast<uint32_t>(static_cast<int32_t>(e->dead_urefs) + delta);
-        if (!e->dead_urefs) free_name(name);
-      }
+    case 4: {  // DEAD_NAME
+      if (!e->dead_urefs) return 17;
+      constexpr int64_t max_refs=65535;
+      if (delta < -max_refs || delta > max_refs) return 18;
+      if (e->dead_urefs >= max_refs && delta != -max_refs) return 0;
+      int64_t next=int64_t(e->dead_urefs)+delta;
+      if (next < 0) return 18;
+      e->dead_urefs=static_cast<uint32_t>(next>max_refs?max_refs:next);
+      if (!e->dead_urefs) free_name(name);
       return 0;
+    }
     default:
       return 4;
   }

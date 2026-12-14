@@ -270,7 +270,8 @@ def main():
                 "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
                 "com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
                 "com.apple.cloudd", "com.apple.amsengagementd",
-                "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy", "com.apple.syncdefaultsd"}
+                "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
+                "com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.StatusKitAgent"}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -289,6 +290,9 @@ def main():
         "com.apple.familycircled": "com.apple.familycircle.agent",
         "com.apple.networkserviceproxy": "com.apple.networkserviceproxy.fetch-token",
         "com.apple.syncdefaultsd": "com.apple.kvsd",
+        "com.apple.biomed": "com.apple.biome.access.user",
+        "com.apple.spotlight.IndexAgent": "com.apple.spotlight.IndexAgent",
+        "com.apple.StatusKitAgent": "com.apple.StatusKit.publish",
     }
     by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
     for label, name in account_services.items():
@@ -339,7 +343,8 @@ def main():
     print("NETFIX_ADID_CONFIG PASS", flush=True)
     for label in ("com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
                   "com.apple.cloudd", "com.apple.amsengagementd",
-                  "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy", "com.apple.syncdefaultsd"):
+                  "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
+                  "com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.StatusKitAgent"):
         originals = [j for j in original_jobs.values()
                      if isinstance(j, dict) and j.get("Label") == label]
         if len(originals) != 1:
