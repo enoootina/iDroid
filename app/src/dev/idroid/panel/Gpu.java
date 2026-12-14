@@ -380,6 +380,16 @@ final class Gpu {
         // is on, and lets them back to the guest's rate when saver goes off. While
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
         float allowed = allowedRate(c, false);
+        // Keep the normal display rate unless Android already reports severe
+        // thermal throttling at boot. The guest cadence is fixed until reboot.
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            android.os.PowerManager pm = c.getSystemService(android.os.PowerManager.class);
+            if (pm != null && pm.getCurrentThermalStatus() >=
+                    android.os.PowerManager.THERMAL_STATUS_SEVERE && allowed > 60) {
+                allowed = 60;
+                android.util.Log.i("iDroid", "Guest refresh limited to 60 Hz: severe host thermal status");
+            }
+        }
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
     }

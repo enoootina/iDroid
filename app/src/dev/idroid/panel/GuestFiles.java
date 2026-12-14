@@ -185,7 +185,8 @@ final class GuestFiles {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
                 return;
             }
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath(),
+                    "-recover-poster=" + (Device.current(c) == Device.PHONE))
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();

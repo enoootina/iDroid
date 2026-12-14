@@ -33,7 +33,7 @@ namespace {
 namespace d = idroid::darwin;
 
 enum : int16_t {
-  EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_VNODE = -4, EVFILT_PROC = -5, EVFILT_SIGNAL = -6,
+  EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_AIO = -3, EVFILT_VNODE = -4, EVFILT_PROC = -5, EVFILT_SIGNAL = -6,
   EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_FS = -9, EVFILT_USER = -10, EVFILT_VM = -12,
   EVFILT_SOCK = -13, EVFILT_MEMORYSTATUS = -14, EVFILT_EXCEPT = -15, EVFILT_WORKLOOP = -17,
 };
@@ -76,7 +76,7 @@ struct Knote {
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
   uint64_t deferred_stream;  // cookie of a fresh Internet stream, not yet connected/listening
-  bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
+  uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
@@ -87,6 +87,9 @@ struct Knote {
   uint32_t wait_token;        // a SYNC_WAIT knote: its waiter's token (0 once the slot is reused)
   uint32_t delivered;         // events handed out (diagnostics)
   uint32_t activations;       // activate() calls: tells one that came while g_lock was dropped
+  uint64_t mach_token;       // generation-tagged Mach readiness registration
+  uint64_t aio_token;        // generation-tagged, kernel-created AIO registration
+  std::atomic<bool>* aio_delivered;  // host-owned completion marker
   uint16_t kq_prev, kq_next;  // 1-based intrusive doubly-linked list on owning Kq (0 = null)
 };
 
@@ -123,6 +126,8 @@ Knote g_knotes[kMaxKnotes];
 // table is megabytes; a process has tens to hundreds of knotes.
 int g_knote_end;
 int g_free_knote_hint;
+uint64_t g_aio_generation;
+uint64_t g_mach_generation;
 Kq g_kqs[kMaxKqs];
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
@@ -282,8 +287,14 @@ void signal_kq(int kq) {
 void port_ready(uint64_t cookie) {
   // From the IPC watcher thread: do not call back into the IPC layer here.
   KevHold h;
-  int i = static_cast<int>(cookie);
-  if (log_on(Log::kTrap) && i >= 0 && i < kMaxKnotes) {
+  const unsigned slot = static_cast<unsigned>(cookie & 0xffffu);
+  if (!slot || slot > kMaxKnotes) return;
+  const int i = static_cast<int>(slot - 1);
+  // A queued callback can outlive deletion and reuse of a knote slot.
+  // Never let an old port activate an unrelated registration.
+  if (!g_knotes[i].used || g_knotes[i].dying ||
+      g_knotes[i].kev.filter != EVFILT_MACHPORT || g_knotes[i].mach_token != cookie) return;
+  if (log_on(Log::kTrap)) {
     Knote& k = g_knotes[i];
     Kq& q = g_kqs[k.kq];
     logf("  port ready: knote %d used %d ident %#llx filter %d enabled %d flags %#x kq %d wl %#llx servicing %d (port %#x) requested %d owner %#x",
@@ -302,18 +313,27 @@ void set_sock_connecting(int fd, bool v) {
 
 bool is_sock_connecting(int fd) {
   if (fd < 0) return false;
-  if (fd < kSockBits) return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
+  if (fd < kSockBits && (g_sock_connecting[fd >> 6] & (1ull << (fd & 63)))) return true;
+  // An accepted, inherited or duplicated connected socket needs no local connect.
   sockaddr_storage ss{};
   socklen_t len = sizeof ss;
   return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
 }
 
+// Backport tiann/iDroid #1350 (TangYuanqing, 21b3c049ec): a peer FIN closes
+// only the read side. These are Darwin's private EVFILT_SOCK state flags.
+constexpr uint32_t kReadClosed = 0x2, kWriteClosed = 0x4, kConnected = 0x800, kDisconnected = 0x1000;
+
 uint32_t epoll_events(const Knote& k) {
   if (k.kev.filter == EVFILT_READ) return EPOLLIN | EPOLLRDHUP;
   if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
   if (k.kev.filter == EVFILT_SOCK) {
-    if (!k.sock_connected) return EPOLLOUT;
-    return (k.kev.fflags & 0x1000) ? EPOLLRDHUP : 0;
+    if (k.sock_state & kDisconnected) return 0;
+    uint32_t events = (k.sock_state & kConnected) ? 0 : EPOLLOUT;
+    if (k.kev.fflags & ~k.sock_state & kReadClosed) events |= EPOLLRDHUP;
+    if (events) return events;
+    // RDHUP remains set after FIN. Watch for a full close without spinning.
+    return (k.kev.fflags & (kDisconnected | kWriteClosed)) ? EPOLLHUP : 0;
   }
   return 0;
 }
@@ -363,17 +383,18 @@ void* epoll_main(void*) {
         if (!(events & (ready | EPOLLERR | EPOLLHUP))) continue;
         k.in_epoll = false;
         if (k.kev.filter == EVFILT_SOCK) {
-          if (!k.sock_connected) {
-            bool failed = (events & (EPOLLERR | EPOLLHUP)) != 0;
-            k.fired = failed ? 0x1000 : 0x800;  // disconnected / connected
-            if (!failed) k.sock_connected = true;
-            if (!(k.kev.fflags & k.fired)) {
-              if (!failed && (k.kev.fflags & 0x1000)) k.in_epoll = true;
-              continue;
-            }
-          } else {
-            k.fired = 0x1000;  // disconnected
-            if (!(k.kev.fflags & k.fired)) continue;
+          // A response and FIN may arrive together; queued bytes remain readable
+          // and the other half can still write. Never consume the guest's SO_ERROR.
+          uint32_t previous = k.sock_state;
+          if (events & (EPOLLERR | EPOLLHUP)) k.sock_state = kDisconnected | kReadClosed | kWriteClosed;
+          else {
+            k.sock_state |= kConnected;
+            if (events & EPOLLRDHUP) k.sock_state |= kReadClosed;
+          }
+          // A newly asserted flag delivers all requested current levels.
+          if (!(k.sock_state & ~previous & k.kev.fflags)) {
+            k.in_epoll = epoll_events(k) != 0;
+            continue;
           }
         } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
           k.kev.flags |= EV_EOF;
@@ -673,7 +694,7 @@ void drop(int i) {
   k.dying = true;
   if (k.kev.filter == EVFILT_MACHPORT) {
     temp_unlock();
-    ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident));
+    ipc::clear_ready_hook_if(static_cast<uint32_t>(k.kev.ident), k.mach_token);
     g_lock.lock();
   }
   if (k.in_epoll) {
@@ -698,6 +719,8 @@ void record(char what, int kq, const Kev& k, int err = 0) {
 
 // Applies one change; returns 0 or a Darwin errno.
 int apply(int kq, const Kev& c) {
+  // XNU only permits the kernel to register EVFILT_AIO.
+  if (c.filter == EVFILT_AIO && (c.flags & EV_ADD)) return d::EPERM_;
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
@@ -740,11 +763,21 @@ int apply(int kq, const Kev& c) {
     k.kev = c;
     k.enabled = !(c.flags & EV_DISABLE);
     switch (c.filter) {
-      case EVFILT_MACHPORT:
+      case EVFILT_MACHPORT: {
+        const uint64_t token = (++g_mach_generation << 16) | static_cast<uint64_t>(i + 1);
+        k.mach_token = token;
+        // Hold the knote through registration while the lock is dropped.
+        k.busy = true;
         temp_unlock();
-        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, static_cast<uint64_t>(i));
+        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, token);
         g_lock.lock();
+        k.busy = false;
+        if (g_busy_waiters > 0) {
+          g_busy_seq.fetch_add(1, std::memory_order_release);
+          queue_wake(&g_busy_seq, true);
+        }
         break;
+      }
       case EVFILT_TIMER:
         timer_set(k);
         break;
@@ -792,7 +825,18 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_ADD) {
     k.kev.udata = c.udata;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
-    if (c.filter == EVFILT_SOCK) k.kev.fflags = c.fflags;
+    if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
+      // Re-enabling an unchanged watch must not replay FIN. Adding a subscription
+      // to an already asserted level must deliver it without another epoll edge.
+      uint32_t added = c.fflags & ~k.kev.fflags;
+      k.kev.fflags = c.fflags;
+      if (!(k.sock_state & c.fflags)) k.active = false;
+      if (added & k.sock_state) k.active = true;
+      if (k.in_epoll) {
+        k.in_epoll = !k.active && epoll_events(k) != 0;
+        update_epoll(static_cast<int>(c.ident));
+      }
+    }
     if (c.filter == EVFILT_MACHPORT) {
       k.kev.fflags = c.fflags;
       k.kev.ext[0] = c.ext[0];
@@ -817,10 +861,10 @@ int apply(int kq, const Kev& c) {
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
-  if (c.flags & EV_ENABLE) {
+  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
     k.enabled = true;
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
-        (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
+        (k.kev.filter == EVFILT_SOCK && !k.active && is_sock_connecting(static_cast<int>(k.kev.ident))))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
@@ -858,19 +902,25 @@ int send_space(int fd) {
 }
 
 // Called with g_lock held; may drop it to receive a message.
-bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool stack_data) {
+bool produce(int i, Kev* out, uint64_t* data_top, uint64_t& data_bottom, bool stack_data) {
   Knote& k = g_knotes[i];
   *out = k.kev;
   out->flags = static_cast<uint16_t>(k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC));
   out->data = 0;
   switch (k.kev.filter) {
+    case EVFILT_AIO:
+      // Actual errno and return value are in ext[0:1].
+      if (k.aio_delivered) k.aio_delivered->store(true, std::memory_order_release);
+      k.active = false;
+      break;
     case EVFILT_TIMER:
       out->data = k.fired;
       k.fired = 0;
       k.active = false;
       break;
     case EVFILT_SOCK:
-      out->fflags = k.fired;
+      out->fflags = k.sock_state & k.kev.fflags;
+      out->data = (k.sock_state & kDisconnected) ? 2 : 1;
       k.active = false;
       break;
     case EVFILT_USER:
@@ -894,6 +944,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       break;
     }
     case EVFILT_MACHPORT: {
+      out->ext[3] = 0;  // no auxiliary Mach message data is delivered
       uint32_t name = static_cast<uint32_t>(k.kev.ident);
       uint32_t size = 0, member = name;
       // g_lock is dropped to look at the port. A message that arrives meanwhile activates
@@ -912,31 +963,45 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       if (k.kev.fflags & MACH_RCV_MSG) {
         uint64_t buf = k.kev.ext[0];
         uint32_t cap = static_cast<uint32_t>(k.kev.ext[1]);
-        uint64_t opts = k.kev.fflags | 0x4 /*LARGE*/;
-        if (!cap && data_top) {
-          cap = static_cast<uint32_t>(*data_top - data_bottom);
-          buf = data_bottom;  // filled from the bottom, then moved to the top
+        uint64_t opts = k.kev.fflags;
+        if (!cap) {
+          opts |= 0x4 | 0x8;  // automatic buffer: LARGE | LARGE_IDENTITY
+          if (data_top) {
+            const uint64_t available = *data_top >= data_bottom ? *data_top - data_bottom : 0;
+            cap = static_cast<uint32_t>(available > UINT32_MAX ? UINT32_MAX : available);
+            buf = data_bottom;  // filled from the bottom, then moved to the top for stack data
+          }
         }
         uint32_t got = 0;
-        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got);
+        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, true);
         if (r == 0x10004003) {  // MACH_RCV_TIMED_OUT: another receiver took it; no event
           g_lock.lock();
           k.active = k.activations != seen;
           return false;
         }
-        if (r == 0 && stack_data && !k.kev.ext[1] && data_top) {
-          uint32_t full = got + 68;
-          uint64_t dst = (*data_top - full) & ~7ull;
-          memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
-          buf = dst;
-          *data_top = dst;
+        const bool copied = r == 0 || (r == 0x10004004 && !(opts & 0x4));
+        const uint32_t full = copied ? got + ipc::receive_trailer_size(opts) : 0;
+        if (r == 0 && !k.kev.ext[1] && data_top) {
+          // Use the trailer selected by the real receive options.
+          // Copying a fixed 68 bytes could read past a valid small buffer.
+          if (stack_data) {
+            uint64_t dst = *data_top - full;
+            memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
+            buf = dst;
+            *data_top = dst;
+          } else {
+            // The next event must receive beyond this message and its trailer.
+            data_bottom += full;
+          }
         }
         if (r) ILOG(kMissing, "machport knote %#x: receive %#llx (cap %u got %u, stack %d, ext %#llx/%#llx)", name,
                     (unsigned long long)r, cap, got, stack_data, (unsigned long long)k.kev.ext[0], (unsigned long long)k.kev.ext[1]);
         out->fflags = static_cast<uint32_t>(r);
-        out->ext[0] = r == 0 ? buf : 0;
-        out->ext[1] = r == 0 || r == 0x10004004 ? got : 0;
-        out->data = r == 0x10004004 ? member : 0;  // MACH_RCV_LARGE_IDENTITY
+        out->ext[0] = r == 0 ? buf : k.kev.ext[0];
+        // A preserved LARGE probe reports the queued message size. A copied
+        // message or minimal error reply includes the selected trailer.
+        out->ext[1] = copied ? full : r == 0x10004004 ? got : 0;
+        out->data = r == 0x10004004 && (opts & 0x8) ? member : 0;  // LARGE_IDENTITY
       } else {
         // Readiness only: the name of the port with a message; fflags carries receive
         // results, none here (the registration's fflags stay in the knote).
@@ -1003,7 +1068,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   return true;
 }
 
-int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
+int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t& data_bottom, bool stack_data,
             int manager = -1) {
   int cands[128];
   int nc = 0;
@@ -1435,7 +1500,14 @@ void fd_closed(int fd) {
   // A later socket may reuse this kqueue's fd. Don't signal the socket or
   // close it in a forked child. -1 is reserved for workloops and workqueues.
   int queue = kq_from_fd(fd);
-  if (queue >= 0) g_kqs[queue].fd = -2;
+  if (queue >= 0) {
+    for (uint16_t cur = g_kqs[queue].knote_head; cur;) {
+      const int i = cur - 1;
+      cur = g_knotes[i].kq_next;
+      if (g_knotes[i].kev.filter == EVFILT_AIO) drop(i);
+    }
+    g_kqs[queue].fd = -2;
+  }
   set_sock_connecting(fd, false);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
@@ -1508,6 +1580,46 @@ bool watch_network(int fd) {
   ev.events = EPOLLIN;
   ev.data.u64 = kNetworkEvent;
   return epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) == 0;
+}
+
+int aio_register(int fd, uint64_t ident, uint64_t udata,
+                 std::atomic<bool>* delivered, uint64_t* token) {
+  KevHold h;
+  const int q = kq_from_fd(fd);
+  if (q < 0) return d::EBADF_;
+  if (find(q, ident, EVFILT_AIO, 0, false) >= 0) return d::EAGAIN_;
+  const int i = free_knote();
+  if (i < 0) return d::ENOMEM_;
+  Knote& k = g_knotes[i];
+  k = {};
+  attach_knote(i, q);
+  k.enabled = true;
+  k.kev.ident = ident;
+  k.kev.udata = udata;
+  k.kev.filter = EVFILT_AIO;
+  k.kev.flags = EV_ADD | EV_ENABLE | EV_CLEAR | EV_ONESHOT;
+  k.aio_token = (++g_aio_generation << 16) | static_cast<uint64_t>(i + 1);
+  k.aio_delivered = delivered;
+  *token = k.aio_token;
+  return 0;
+}
+void aio_complete(uint64_t token, int error, int64_t result) {
+  KevHold h;
+  const unsigned slot = token & 0xffffu;
+  if (!slot || slot > kMaxKnotes) return;
+  Knote& k = g_knotes[slot - 1];
+  if (!k.used || k.aio_token != token || k.dying || g_kqs[k.kq].fd < 0) return;
+  k.kev.fflags = 1;  // XNU: completed or cancelled
+  k.kev.ext[0] = static_cast<uint64_t>(error);
+  k.kev.ext[1] = static_cast<uint64_t>(result);
+  activate(static_cast<int>(slot - 1));
+}
+void aio_remove(uint64_t token) {
+  KevHold h;
+  const unsigned slot = token & 0xffffu;
+  if (!slot || slot > kMaxKnotes) return;
+  Knote& k = g_knotes[slot - 1];
+  if (k.used && k.aio_token == token && !k.dying) drop(static_cast<int>(slot - 1));
 }
 
 trap::Sys kqueue_create() {

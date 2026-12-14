@@ -27,7 +27,7 @@ namespace d = idroid::darwin;
 
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
-  bool has_default = false;
+  bool has_default = false, has_mask = false;
   int flags() const { return addr ? 0x8863 : 0x8822; }
 };
 
@@ -104,6 +104,7 @@ NetIfInfo net_if_info() {
     while (fread(entry, sizeof entry, 1, f) == 1) {
       if (entry[0] != info.addr) continue;
       info.mask = entry[1];
+      info.has_mask = true;
       info.gateway = entry[2];
       info.has_default = entry[3] != 0;
       fclose(f);
@@ -126,7 +127,9 @@ NetIfInfo net_if_info() {
     }
     freeifaddrs(list);
   }
-  if (!found) return {};
+  // getsockname established the real source address even if Android
+  // withholds interface enumeration. Never invent a missing prefix.
+  info.has_mask = found;
   info.gateway = gateway_to(dest, info.addr, info.has_default);
   return info;
 }
@@ -159,7 +162,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   out.reserve(512);
   auto append_if = [&](uint16_t index, const char* ifname, uint8_t iftype, int32_t flags,
                        uint32_t mtu, const uint8_t* mac, uint8_t mac_len, bool has_ipv4,
-                       uint32_t ip_be, uint32_t mask_be, bool has_brd) {
+                       uint32_t ip_be, uint32_t mask_be, bool has_mask, bool has_brd) {
     if (idx_filter && idx_filter != index) return;
     // Darwin arm64 ABI: if_msghdr (112B) or if_msghdr2 (160B) followed by 24B sockaddr_dl.
     const bool v2 = (op == 6);
@@ -200,7 +203,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
       // RTM_NEWADDR: ifa_msghdr then its sockaddrs in RTA bit order.
       // configd reads the destination on loopback as well as the broadcast
       // address on Ethernet. Both occupy the RTA_BRD slot in RTM_NEWADDR.
-      constexpr size_t amsg_len = 20 + 3 * 16;
+      const size_t amsg_len = 20 + (has_mask ? 3 : 1) * 16;
       size_t abase = out.size();
       out.resize(abase + amsg_len, 0);
       uint8_t* a = out.data() + abase;
@@ -208,21 +211,25 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
       memcpy(a + 0, &alen16, 2);
       a[2] = 5;     // RTM_VERSION
       a[3] = 0x0c;  // RTM_NEWADDR
-      int32_t aaddrs = 0x04 | 0x20 | 0x80;  // RTA_NETMASK | RTA_IFA | RTA_BRD
+      int32_t aaddrs = has_mask ? (0x04 | 0x20 | 0x80) : 0x20;  // omit unknown mask/broadcast
       memcpy(a + 4, &aaddrs, 4);
       int32_t aflags = 0;
       memcpy(a + 8, &aflags, 4);
       memcpy(a + 12, &index, 2);
-      put_sin(a + 20, mask_be);
-      put_sin(a + 36, ip_be);
-      put_sin(a + 52, has_brd ? ip_be | ~mask_be : ip_be);
+      if (has_mask) {
+        put_sin(a + 20, mask_be);
+        put_sin(a + 36, ip_be);
+        put_sin(a + 52, has_brd ? ip_be | ~mask_be : ip_be);
+      } else {
+        put_sin(a + 20, ip_be);
+      }
     }
   };
 
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
-            htonl(0x7f000001u), htonl(0xff000000u), false);
+            htonl(0x7f000001u), htonl(0xff000000u), true, false);
   append_if(4, "en0", 0x06 /* IFT_ETHER */, info.flags(), 1500, kEn0Mac, 6,
-            info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
+            info.addr != 0, info.addr, info.mask, info.has_mask, info.mask != UINT32_MAX);
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
@@ -317,7 +324,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
 
 }  // namespace
 
-bool net_ipv4_route() { return ipv4_source(htonl(0xc0000201)) != 0; }
+uint32_t net_ipv4_source() { return ipv4_source(htonl(0xc0000201)); }
 
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (n == 6 && name[1] == 17 && name[2] == 0) {  // PF_ROUTE
@@ -469,8 +476,9 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc0206921u:  // SIOCGIFADDR
     case 0xc0206923u:  // SIOCGIFBRDADDR
     case 0xc0206925u: {  // SIOCGIFNETMASK
-      NetIfInfo info = lo ? NetIfInfo{htonl(0x7f000001), htonl(0xff000000), 0} : net_if_info();
-      if (!info.addr || (lo && cmd == 0xc0206923u)) {
+      NetIfInfo info = lo ? NetIfInfo{htonl(0x7f000001), htonl(0xff000000), 0, false, true} : net_if_info();
+      if (!info.addr || (cmd != 0xc0206921u && !info.has_mask) ||
+          (lo && cmd == 0xc0206923u)) {
         *out = Sys::fail(d::EADDRNOTAVAIL_);
         return true;
       }

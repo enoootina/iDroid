@@ -57,6 +57,7 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
+uint64_t mapped_bytes();  // marked guest bytes, excluding unused reservation and nesting area
 
 // Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
 // used and returns it; 0 if none. align is a power of two >= kPage.

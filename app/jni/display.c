@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
+#include "../../kernel/display_address.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -94,7 +95,9 @@ static APerformanceHintManager* (*g_hint_mgr)(void);
 static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
 static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
 static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
+static void (*g_hint_close)(APerformanceHintSession*);
 static APerformanceHintSession* g_hint_session;
+static int64_t g_hint_retry_ns;  // listener thread only
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
 static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
 
@@ -104,7 +107,19 @@ static int64_t mono_ns(void) {
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-static void hint_init_for_tid(int32_t tid) {
+static void hint_close_session(void) {
+  if (g_hint_session) g_hint_close(g_hint_session);
+  g_hint_session = NULL;
+  g_hint_applied_ns = 0;
+}
+
+static void hint_failed(int error) {
+  LOGI("display link: ADPF session failed (%d), retrying after 30 seconds", error);
+  hint_close_session();
+  g_hint_retry_ns = mono_ns() + 30000000000LL;
+}
+
+static void hint_init_for_tid(int32_t tid, int64_t target) {
   static int looked;
   if (!looked) {
     looked = 1;
@@ -115,13 +130,22 @@ static void hint_init_for_tid(int32_t tid) {
         dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
     g_hint_report_work = (int (*)(APerformanceHintSession*, int64_t))
         dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
+    g_hint_close = (void (*)(APerformanceHintSession*))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession");
   }
-  if (!g_hint_mgr || !g_hint_create || g_hint_session) return;
+  if (!g_hint_mgr || !g_hint_create || !g_hint_close || !g_hint_update_target ||
+      !g_hint_report_work || g_hint_session || target <= 0 ||
+      mono_ns() < g_hint_retry_ns) return;
   APerformanceHintManager* mgr = g_hint_mgr();
-  if (!mgr) return;
-  int64_t target = g_rate > 10.0f ? (int64_t)(1000000000.0 / g_rate) : g_hint_target_ns;
-  g_hint_target_ns = target;
+  if (!mgr) {
+    g_hint_retry_ns = mono_ns() + 30000000000LL;
+    return;
+  }
   g_hint_session = g_hint_create(mgr, &tid, 1, target);
+  if (!g_hint_session) {
+    g_hint_retry_ns = mono_ns() + 30000000000LL;
+    return;
+  }
   if (g_hint_session) {
     g_hint_applied_ns = target;
     LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
@@ -320,6 +344,59 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   free(shown);
 }
 
+// Adapt upstream tiann/iDroid #1315 (77526ed): after a single-finger
+// fling, allow at most half a refresh for the previous transaction to
+// commit. Keep the existing buffer-release protocol, never drop the last
+// frame and do not delay an active touch.
+static pthread_mutex_t g_pace = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_committed = PTHREAD_COND_INITIALIZER;
+static int64_t g_fling_end, g_wait_ns;
+static uintptr_t g_ticket, g_pending;
+static void (*g_on_commit)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
+
+static void fling(int64_t wait_ns) {
+  pthread_mutex_lock(&g_pace);
+  g_wait_ns = wait_ns > 0 && wait_ns <= 8333334LL ? wait_ns : 0;
+  g_fling_end = g_wait_ns ? mono_ns() + 1250000000LL : 0;
+  g_pending = 0;
+  pthread_cond_signal(&g_committed);
+  pthread_mutex_unlock(&g_pace);
+}
+static void on_commit(void* context, ASurfaceTransactionStats* stats) {
+  (void)stats;
+  pthread_mutex_lock(&g_pace);
+  if (g_pending == (uintptr_t)context) {
+    g_pending = 0;
+    pthread_cond_signal(&g_committed);
+  }
+  pthread_mutex_unlock(&g_pace);
+}
+static int superseded(int fd) {
+  pthread_mutex_lock(&g_pace);
+  if (!g_fling_end) {
+    pthread_mutex_unlock(&g_pace);
+    return 0;
+  }
+  const int64_t now = mono_ns();
+  if (g_pending && now < g_fling_end) {
+    int64_t limit = now + g_wait_ns;
+    if (limit > g_fling_end) limit = g_fling_end;
+    struct timespec until = {limit / 1000000000LL, limit % 1000000000LL};
+    while (g_pending) {
+      if (pthread_cond_timedwait_monotonic_np(&g_committed, &g_pace, &until) != 0) {
+        g_pending = 0;
+        break;
+      }
+    }
+  }
+  if (mono_ns() >= g_fling_end) g_fling_end = 0;
+  int pacing = g_fling_end != 0;
+  pthread_mutex_unlock(&g_pace);
+  struct DisplayPacket next;
+  return pacing && recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) == sizeof next &&
+         next.magic == kDisplayFrame;
+}
+
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
   int visible = g_shown && g_on_screen && g_alpha > 0;
@@ -334,6 +411,11 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
   if (!g_layer) return;
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   if (buffer) {
+    pthread_mutex_lock(&g_pace);
+    uintptr_t ticket = g_on_commit && g_fling_end && mono_ns() < g_fling_end ? ++g_ticket : 0;
+    g_pending = ticket;
+    pthread_mutex_unlock(&g_pace);
+    if (ticket) g_on_commit(t, (void*)ticket, on_commit);
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
@@ -398,6 +480,7 @@ static void serve(int fd) {
   send_showing();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
+  unsigned paced_skips = 0;
   for (;;) {
     struct DisplayPacket p;
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
@@ -455,13 +538,16 @@ static void serve(int fd) {
         if (fence >= 0) close(fence);
         break;
       }
+      const int skip = superseded(fd);
       int64_t t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
-      if (b && g_layer) {
+      const int delivered = b && g_layer && !skip;
+      if (skip && b && g_layer) ++paced_skips;
+      if (delivered) {
         ++g_frames;
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
@@ -481,12 +567,22 @@ static void serve(int fd) {
       pthread_mutex_lock(&g_lock);
       want = g_hint_target_ns;
       pthread_mutex_unlock(&g_lock);
-      if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
-          g_hint_update_target(g_hint_session, want) == 0)
-        g_hint_applied_ns = want;
-      if (g_hint_session && g_hint_report_work) {
-        int64_t dt = mono_ns() - t0;
-        if (dt > 0) g_hint_report_work(g_hint_session, dt);
+      // Report actual display work only. A failed native session must not
+      // keep calling a dead HAL every frame; recreate it with backoff.
+      if (delivered) {
+        hint_init_for_tid((int32_t)syscall(SYS_gettid), want);
+        if (g_hint_session && want != g_hint_applied_ns) {
+          int rc = g_hint_update_target(g_hint_session, want);
+          if (rc) hint_failed(rc);
+          else g_hint_applied_ns = want;
+        }
+        if (g_hint_session) {
+          int64_t dt = mono_ns() - t0;
+          if (dt > 0) {
+            int rc = g_hint_report_work(g_hint_session, dt);
+            if (rc) hint_failed(rc);
+          }
+        }
       }
       if (resized) tell_frame_size();
     } else {
@@ -501,6 +597,8 @@ static void serve(int fd) {
   // Wake workers holding a duplicate of this socket before we close the connection.
   shutdown(fd, SHUT_RDWR);
   pthread_mutex_unlock(&g_client_lock);
+  fling(0);
+  LOGI("display link: fling coalesced %u frames", paced_skips);
   if (g_layer && g_on_screen) {
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
@@ -584,15 +682,15 @@ static void* listen_main(void* arg) {
   (void)arg;
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
-  pthread_mutex_lock(&g_lock);
-  hint_init_for_tid((int32_t)syscall(SYS_gettid));
-  pthread_mutex_unlock(&g_lock);
-  struct sockaddr_un sa = {0};
-  sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
+  // Create the performance hint session lazily on the first real frame.
+  struct sockaddr_un sa;
+  const socklen_t length = idroid_display_address(&sa);
+  if (!length) {
+    LOGI("display link: invalid UID-scoped address");
+    return NULL;
+  }
   int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
+  if (ls < 0 || bind(ls, (struct sockaddr*)&sa, length) != 0 ||
       listen(ls, 1) != 0) {
     LOGI("display link: cannot listen: %s", strerror(errno));
     if (ls >= 0) close(ls);
@@ -604,7 +702,12 @@ static void* listen_main(void* arg) {
       if (errno == EINTR) continue;
       break;
     }
+    if (!idroid_display_same_uid(fd)) {
+      close(fd);
+      continue;
+    }
     serve(fd);
+    hint_close_session();
   }
   close(ls);
   return NULL;
@@ -646,8 +749,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   }
   g_rate_set = 0;  // a new layer has no rate yet
   g_on_screen = 0;
+  fling(0);
   send_showing();
   if (!g_started) {
+    g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
     g_started = 1;
     pthread_t t;
     pthread_attr_t attr;
@@ -657,6 +762,12 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     pthread_attr_destroy(&attr);
   }
   pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFling(JNIEnv* env, jclass cls, jlong wait_ns) {
+  (void)env;
+  (void)cls;
+  if (g_on_commit) fling(wait_ns);
 }
 
 // How many pictures a second the host sends at most.
@@ -685,6 +796,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   pthread_mutex_lock(&g_lock);
   g_left = left, g_top = top, g_width = width, g_height = height;
   g_shown = on;
+  if (!on) fling(0);
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     if (g_on_screen && g_width > 0 && g_height > 0) {

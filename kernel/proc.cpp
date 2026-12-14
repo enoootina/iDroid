@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "proc.h"
+#include "bsd_aio.h"
 #include "auth_trace.h"
+#include "memory_pressure_policy.h"
 
 #include "battery.h"
 #include "gpu.h"
@@ -59,8 +61,10 @@ pid_t fork_guest() {
   torch::before_fork();
   hostlink::torch_before_fork();
   trap::necp_before_fork();
+  trap::aio_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  trap::aio_after_fork(child == 0);
   trap::necp_after_fork();
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
@@ -299,6 +303,8 @@ int task_of_pid(int32_t pid) {
 }
 
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
+  // AIO buffers belong to the old image; no worker may touch them after exec.
+  trap::aio_reset_exec();
   // Copy everything that may live in the old image first.
   char path_buf[1024];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -415,8 +421,8 @@ void on_exit(int status) {
 // and until now the first thing to die under Android pressure was the panel app whole
 // (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
 // MemAvailable and under pressure kills restartable guest processes: on-demand extensions
-// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
-// and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
+// (recognizable widget extensions) below 12%, and other extensions/non-core
+// system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
@@ -447,6 +453,10 @@ bool protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
+      "akd",                  "appleaccountd",       "appleidsetupd",
+      "accountsd",            "cloudd",              "adid",
+      "cdpd",                 "ctkd",                "identityservicesd",
+      "followupd",             "amsaccountsd",       "transparencyd",
       "idroid-dns",           "cameracaptured",
   };
   for (std::string_view k : kCore)
@@ -497,8 +507,8 @@ void shed_under_pressure() {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const std::string_view gp(p.path);
       int tier;
-      if (gp.find(".appex/") != std::string_view::npos)
-        tier = 0;  // on-demand extension: shed first, restarted when asked again
+      if (memory_pressure::extension_victim(gp, severe))
+        tier = 0;  // recognizable widget, or an emergency extension
       else if (severe && !protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
                (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
@@ -522,7 +532,7 @@ void shed_under_pressure() {
     uint64_t hash;
     int64_t at_ns;
   } shed[kCooldownCap];
-  const int budget = severe ? 16 : 8;
+  const int budget = memory_pressure::budget(severe);
   int killed = 0;
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
@@ -853,6 +863,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     trap::necp_reset(trap::NecpReset::Spawn);
   }
+  // SETEXEC changes the descriptor table of this process in place.
+  if (setexec) trap::aio_reset_exec();
   // File actions.
   bool keep[1025] = {};
   if (fa) {
@@ -1000,6 +1012,8 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* added[17];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);
+  // Stop AIO before resetting the old kqueues and guest mappings.
+  trap::aio_reset_exec();
   // Other threads of the old image end with it (exec keeps only the calling thread).
   threads::kill_others();
   threads::reset_after_fork();
@@ -1022,6 +1036,7 @@ static thread_local Cred t_cred;
 static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
+const Cred& process_cred() { return self().cred; }
 
 bool assumed_identity() { return assumed(); }
 

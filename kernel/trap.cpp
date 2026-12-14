@@ -34,6 +34,9 @@ void trace_auth_bsd(int n, const uint64_t* a, const Sys& r) {
     case B_socket:
       if (r.err) auth_trace::event(S::SocketError, n, r.err, static_cast<int32_t>(a[0]));
       break;
+    case B_setsockopt:
+      if (r.err) auth_trace::event(S::SocketError, static_cast<uint32_t>(a[2]), r.err, static_cast<int32_t>(a[1]), "setsockopt");
+      break;
     case B_getsockopt:
       if (a[1] == 0xffff && a[2] == 0x1007) {
         int32_t error = 0;
@@ -42,6 +45,8 @@ void trace_auth_bsd(int n, const uint64_t* a, const Sys& r) {
         else if (copy_in(&len, a[4], sizeof len) && len >= sizeof error &&
                  copy_in(&error, a[3], sizeof error))
           auth_trace::event(S::SocketError, n, static_cast<uint32_t>(error), static_cast<int32_t>(a[0]));
+      } else if (r.err) {
+        auth_trace::event(S::SocketError, static_cast<uint32_t>(a[2]), r.err, static_cast<int32_t>(a[1]), "getsockopt");
       }
       break;
     case B_necp_open: case B_necp_session_open:
@@ -94,6 +99,7 @@ void dispatch(ucontext_t* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
   Ctx c{uc, current_thread()};
+  if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
   uint64_t* x = c.x();
   uint64_t num = x[16];
   // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.

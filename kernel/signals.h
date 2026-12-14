@@ -35,6 +35,7 @@ struct ThreadHost {
   int32_t stopped;
   ucontext_t* stopped_uc;
   int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
+  uint32_t traps;  // appended: preserve all existing assembly offsets
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);

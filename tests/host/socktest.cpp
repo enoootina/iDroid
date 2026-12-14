@@ -31,7 +31,7 @@
 #include "../../kernel/vm.h"
 
 static std::string test_root = "/";
-static bool route_up;
+static uint32_t route_addr;
 static int route_source = -1;
 
 namespace idroid {
@@ -86,7 +86,7 @@ bool is_writable_fd(int) { return false; }
 
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
-bool net_ipv4_route() { return route_up; }
+uint32_t net_ipv4_source() { return route_addr; }
 }
 
 using namespace idroid;
@@ -94,6 +94,24 @@ using namespace idroid::gen;
 
 // The guest's memory is the host's here, at an address in the guest range.
 static uint8_t* gmem;
+// Host harness for copy_in/out: real guest-memory bounds, no wider memory
+// access. The production implementation remains in trap.cpp.
+namespace idroid::trap {
+bool copy_in(void* out, uint64_t address, size_t size) {
+  const uint64_t lo = reinterpret_cast<uint64_t>(gmem);
+  if (!gmem || address < lo || address - lo > (1u << 20) ||
+      size > (1u << 20) - (address - lo)) return false;
+  memcpy(out, reinterpret_cast<const void*>(address), size);
+  return true;
+}
+bool copy_out(uint64_t address, const void* src, size_t size) {
+  const uint64_t lo = reinterpret_cast<uint64_t>(gmem);
+  if (!gmem || address < lo || address - lo > (1u << 20) ||
+      size > (1u << 20) - (address - lo)) return false;
+  memcpy(reinterpret_cast<void*>(address), src, size);
+  return true;
+}
+}
 static uint64_t G(size_t off) { return reinterpret_cast<uint64_t>(gmem + off); }
 template <typename T>
 static T* P(size_t off) { return reinterpret_cast<T*>(gmem + off); }
@@ -150,13 +168,13 @@ static bool readable(int fd, int ms = 0) {
 
 // Publish the same rename as Android's NetworkLink. Stand in for epoll_main
 // by dispatching the actual inotify event; no guest NECP call is involved.
-static bool publish_route(bool up) {
+static bool publish_route(bool up, uint32_t source = htonl(0x0a000001)) {
   std::string file = test_root + "/../network-v4";
   std::string tmp = file + ".tmp";
   int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd < 0) return false;
   close(fd);
-  route_up = up;
+  route_addr = up ? source : 0;
   if (rename(tmp.c_str(), file.c_str())) return false;
   if (route_source < 0) return true;  // initial publication
   if (!readable(route_source, 1000)) return false;
@@ -192,10 +210,27 @@ static void necp_monitor() {
   check("NECP all clients get the new route", consume(first, true) && readable(first) &&
         consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
   check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
+  // A VPN or network handoff can change the source address without losing the
+  // IPv4 route. The unread result must reach every client, even though its path
+  // flags still report a satisfied IPv4 route.
+  check("NECP source change wakes idle monitors", publish_route(true, htonl(0x0a000002)) &&
+        readable(first) && readable(second));
+  check("NECP all clients get the changed source route", consume(first, true) && readable(first) &&
+        consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
+  check("NECP unchanged source stays quiet", publish_route(true, htonl(0x0a000002)) &&
+        !readable(first) && !readable(second));
+  // The periodic probe must also catch a change if the panel did not publish it.
+  route_addr = htonl(0x0a000003);
+  trap::necp_route_tick();
+  check("NECP source change without panel update", readable(first) && readable(second) &&
+        consume(first, true) && consume(first, true) && consume(second, true) &&
+        !readable(first) && !readable(second));
+  trap::necp_route_tick();
+  check("NECP repeated source probe stays quiet", !readable(first) && !readable(second));
   int alias = dup(first);
   if (alias >= 0) trap::necp_duplicated(first, alias);
   // No rename: the panel has stopped with an old network-v4 file in place.
-  route_up = false;
+  route_addr = 0;
   trap::necp_route_tick();
   check("NECP stale panel file", readable(first) && readable(second) && consume(second, false));
   trap::necp_before_fork();
@@ -232,6 +267,24 @@ int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
   necp_monitor();
+  // New socket options are exercised below against real host descriptors.
+
+  int linger_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (linger_fd >= 0) {
+    *P<linger>(kData) = {1, 200};
+    auto set = call(B_setsockopt, {uint64_t(linger_fd), 0xffff, 0x80, G(kData), sizeof(linger)});
+    *P<uint32_t>(kLen) = sizeof(linger);
+    auto get = call(B_getsockopt, {uint64_t(linger_fd), 0xffff, 0x80, G(kPeer), G(kLen)});
+    check("Darwin SO_LINGER round trip", !set.err && !get.err &&
+          P<linger>(kPeer)->l_onoff && P<linger>(kPeer)->l_linger == 200);
+    *P<uint32_t>(kLen) = sizeof(linger);
+    get = call(B_getsockopt, {uint64_t(linger_fd), 0xffff, 0x1080, G(kPeer), G(kLen)});
+    check("SO_LINGER_SEC real seconds", !get.err && P<linger>(kPeer)->l_linger == 2);
+    *P<uint32_t>(kLen) = sizeof(linger) - 1;
+    get = call(B_getsockopt, {uint64_t(linger_fd), 0xffff, 0x80, G(kPeer), G(kLen)});
+    check("SO_LINGER short buffer", get.err == 22);
+    close(linger_fd);
+  } else check("SO_LINGER test socket", false);
 
   // NECP COPY_INTERFACE: verify the XNU ABI byte offsets, not a local
   // struct whose layout could duplicate the kernel bug. A legacy 40-byte
@@ -290,6 +343,63 @@ int main() {
   int server = static_cast<int>(r.v0);
   check("accept", r.err == 0 && server >= 0);
 
+  // Both Darwin TCP records must describe this actual established socket,
+  // not a zero-filled Linux record copied with the wrong offsets.
+  for (int opt : {0x106,0x200}) {
+    const uint32_t size=opt==0x106?112:440;
+    memset(gmem+4096,0xa5,size+16);
+    *P<uint32_t>(kLen)=size;
+    auto q=call(B_getsockopt,{uint64_t(client),6,uint64_t(opt),G(4096),G(kLen)});
+    check("Darwin TCP info state and MSS",!q.err && *P<uint32_t>(kLen)==size &&
+          *P<uint8_t>(4096)==4 && *P<uint32_t>(4096+(opt==0x106?16:12))>0 &&
+          *P<uint32_t>(4096+size)==0xa5a5a5a5u);
+    *P<uint32_t>(kLen)=4;
+    memset(gmem+4096,0xa5,16);
+    q=call(B_getsockopt,{uint64_t(client),6,uint64_t(opt),G(4096),G(kLen)});
+    check("Darwin TCP info truncated prefix",!q.err && *P<uint32_t>(kLen)==4 &&
+          *P<uint8_t>(4096)==4 && *P<uint32_t>(4100)==0xa5a5a5a5u);
+  }
+  for (int opt : {0x1137,0x10000,0x20000,0x1086,28}) {
+    const int level=opt==28?0:0xffff;
+    *P<int>(kData)=opt==0x1086?200:1;
+    auto set=call(B_setsockopt,{uint64_t(client),uint64_t(level),uint64_t(opt),G(kData),4});
+    *P<uint32_t>(kLen)=4;
+    auto get=call(B_getsockopt,{uint64_t(client),uint64_t(level),uint64_t(opt),G(kPeer),G(kLen)});
+    const int expected=opt==0x1086?200:opt==0x10000||opt==0x20000?opt:1;
+    check("socket flag or traffic class round trip",!set.err&&!get.err&&*P<int>(kPeer)==expected);
+  }
+  // An actual NECP client UUID can be associated with an actual socket.
+  const int nf=static_cast<int>(call(B_necp_open,{}).v0);
+  uint8_t params[9]={250,4,0,0,0,0,0,0,0};
+  memcpy(gmem+8192,params,9);
+  auto nr=call(B_necp_client_action,{uint64_t(nf),1,G(8208),16,G(8192),9});
+  auto bind_uuid=call(B_setsockopt,{uint64_t(client),0xffff,0x1111,G(8208),16});
+  *P<uint32_t>(kLen)=16;
+  auto read_uuid=call(B_getsockopt,{uint64_t(client),0xffff,0x1111,G(8240),G(kLen)});
+  check("NECP client association round trip",!nr.err&&!bind_uuid.err&&!read_uuid.err&&
+       !memcmp(gmem+8208,gmem+8240,16));
+  uint8_t attrs[]={7,3,0,0,0,'a','b','c',8,3,0,0,0,'d','e','f'};
+  memcpy(gmem+8300,attrs,sizeof attrs);
+  auto setattrs=call(B_setsockopt,{uint64_t(client),0xffff,0x1109,G(8300),sizeof attrs});
+  *P<uint32_t>(kLen)=64;
+  auto getattrs=call(B_getsockopt,{uint64_t(client),0xffff,0x1109,G(8400),G(kLen)});
+  check("NECP attributes real round trip",!setattrs.err&&!getattrs.err&&
+       *P<uint32_t>(kLen)==sizeof attrs&&!memcmp(gmem+8400,attrs,sizeof attrs));
+  gmem[8301]=0xff;
+  setattrs=call(B_setsockopt,{uint64_t(client),0xffff,0x1109,G(8300),sizeof attrs});
+  check("NECP malformed TLV refused",setattrs.err==22);
+  memset(gmem+8300,0,16);
+  check("NECP null UUID refused",call(B_setsockopt,{uint64_t(client),0xffff,0x1111,G(8300),16}).err==22);
+  gmem[8300]=1;
+  check("NECP unknown UUID refused",call(B_setsockopt,{uint64_t(client),0xffff,0x1111,G(8300),16}).err==2);
+  check("no unverified delegated identity",call(B_setsockopt,{uint64_t(client),0xffff,0x1108,G(8300),16}).err==13);
+  int alias=dup(client);
+  trap::necp_duplicated(client,alias);
+  *P<uint32_t>(kLen)=4;
+  auto alias_get=call(B_getsockopt,{uint64_t(alias),0xffff,0x1137,G(kPeer),G(kLen)});
+  check("socket metadata follows dup",alias>=0&&!alias_get.err&&*P<int>(kPeer)==1);
+  trap::net_fd_closed(alias); close(alias);
+  trap::net_fd_closed(nf); close(nf);
   // The urgent byte arrives first, then a normal one. A recv that asks for the urgent
   // byte must get it, not the normal byte that follows it in the stream.
   const char urgent = 'A', normal = 'B';

@@ -5,8 +5,11 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <vector>
 
 static int failures, logs;
+static std::string last_line;
 namespace idroid {
 void logf(const char* format, ...) {
   char line[512]{};
@@ -15,6 +18,7 @@ void logf(const char* format, ...) {
   vsnprintf(line, sizeof line, format, a);
   va_end(a);
   ++logs;
+  last_line=line;
   if (strstr(line, "DO_NOT_EXPORT") || strstr(line, "@example.com")) ++failures;
 }
 }
@@ -30,6 +34,7 @@ int main() {
   check(!role_for_path("/var/containers/Bundle/Application/123/akd") &&
         !role_for_path("/usr/libexec/akd-helper"),"exact-role");
   check(!role_for_path("/usr/libexec/unrelated"),"unknown-role");
+  check(role_for_path("/usr/sbin/bluetoothd") && !strcmp(role_for_path("/usr/sbin/bluetoothd"),"bluetoothd"),"bluetooth-system-role");
   const char* adid = role_for_path("/System/Library/PrivateFrameworks/Example.framework/Support/adid");
   check(adid && !strcmp(adid,"adid"),"adid-system-role");
   check(!role_for_path("/var/containers/Bundle/Application/123/adid"),"adid-excludes-app");
@@ -37,6 +42,16 @@ int main() {
   auto d = dependency(request,sizeof request);
   check(d && !strcmp(d,"authkit"),"fixed-dependency");
   check(!dependency("DO_NOT_EXPORT@example.com",25),"no-freeform");
+  for (const char* role : {"transparencyd", "familycircled", "networkserviceproxy", "amsengagementd"}) {
+    std::string path=std::string("/usr/libexec/")+role;
+    auto found=role_for_path(path);
+    check(found && !strcmp(found,role),"extra-service-role");
+  }
+  const char proxy_service[]="com.apple.networkserviceproxy.fetch-token";
+  auto extra=dependency(proxy_service,sizeof proxy_service);
+  check(extra && !strcmp(extra,"networkproxy"),"proxy-dependency");
+  const char kv_service[]="com.apple.kvsd";
+  check(dependency(kv_service,sizeof kv_service) && !strcmp(dependency(kv_service,sizeof kv_service),"kv-sync"),"kv-sync-dependency");
   std::string large(4096,'x');
   large += "com.apple.cdp";
   check(!dependency(large.data(),large.size()),"bounded-input");
@@ -96,12 +111,48 @@ int main() {
   auth_lookup::response(1,7,536870912u,nullptr,0,1);
   check(logs==before+1 && auth_lookup::previous.service==service &&
         auth_lookup::pending.reply==0,"lookup207-correlated-reply");
+  // Use explicit monotonic timestamps: the test must not sleep or become
+  // flaky if CI happens to straddle a rate-limit window.
+  constexpr uint64_t began=2*kWindowMs;
   before=logs;
-  for(unsigned i=0;i<kLimit+20;++i) event(Stage::Connect,98,36,4);
-  check(logs-before==int(kLimit),"bounded-per-stage");
+  for(unsigned i=0;i<kLimit+20;++i) event_at(began,Stage::Connect,98,36,4);
+  check(logs-before==int(kLimit) && last_line.ends_with("capped=1"),"bounded-per-stage");
   before=logs;
-  event(Stage::Bootstrap,404,0,1,d);
+  event_at(began+kWindowMs-1,Stage::Connect,98,36,4);
+  check(logs==before,"full-window-stays-bounded");
+  event_at(began+kWindowMs,Stage::Connect,98,36,4);
+  check(logs==before+1 && last_line.ends_with("capped=0"),"later-attempt-visible");
+  before=logs;
+  for(unsigned i=0;i<kLimit+20;++i) event_at(began,Stage::IpcProbe,0,0x10004004u);
+  check(logs-before==int(kLimit) && last_line.find("stage=ipc-probe ")!=std::string::npos,
+        "queued-size-probes-bounded");
+  before=logs;
+  event_at(began,Stage::IpcError,1200,0x10000003u);
+  check(logs==before+1 && last_line.find("stage=ipc-error ")!=std::string::npos,
+        "size-probes-preserve-failure-budget");
+  before=logs;
+  event_at(began,Stage::Bootstrap,404,0,1,d);
   check(logs==before+1,"independent-stages");
+  WindowBudget delayed;
+  check(delayed.take(began,2)==1 && delayed.take(began+1,2)==2 &&
+        !delayed.take(began+kWindowMs-1,2),"window-exact-limit");
+  check(delayed.take(began+kWindowMs,2)==1 && delayed.take(began,2)==2 &&
+        !delayed.take(began+kWindowMs,2),"stale-sample-cannot-refill");
+  check(!delayed.take(0,2) && !delayed.take(0,2),"failed-clock-cannot-refill");
+  delayed.reset();
+  check(delayed.take(began,2)==1,"new-process-budget");
+  WindowBudget concurrent;
+  for(unsigned window=0;window<2;++window) {
+    std::atomic<unsigned> admitted{0};
+    std::vector<std::thread> writers;
+    for(unsigned t=0;t<8;++t) writers.emplace_back([&] {
+      for(unsigned i=0;i<kLimit;++i)
+        if(concurrent.take(began+window*kWindowMs,kLimit))
+          admitted.fetch_add(1,std::memory_order_relaxed);
+    });
+    for(auto& writer:writers) writer.join();
+    check(admitted==kLimit,window?"concurrent-window-renewal":"concurrent-window-limit");
+  }
   start("/usr/libexec/unrelated",11);
   before=logs;
   event(Stage::Connect,98,0,4);

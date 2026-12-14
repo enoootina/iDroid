@@ -549,14 +549,20 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
   if (media) {
     // The Android support sampler uses the existing reserved debug signal
     // for this daemon alone. Log only execution locations, never arguments,
-    // general-purpose registers, frame contents or account data.
+    // general-purpose register values, frame contents or account data.
+    // For an in-flight call, record only its syscall selector.
     if (!g) {
       logf("NETFIX MEDIA_PC pid=%d tid=%d state=host", proc::self_pid(), self);
     } else {
       const auto& m = g->uc_mcontext;
-      logf("NETFIX MEDIA_PC pid=%d tid=%d state=%s pc=%#llx lr=%#llx",
-           proc::self_pid(), self, g == uc ? "guest" : "call",
-           (unsigned long long)m.pc, (unsigned long long)(m.regs[30] & 0xffffffffffull));
+      if (g != uc)
+        logf("NETFIX MEDIA_PC pid=%d tid=%d state=call pc=%#llx lr=%#llx trap=%lld",
+             proc::self_pid(), self, (unsigned long long)m.pc,
+             (unsigned long long)(m.regs[30] & 0xffffffffffull), (long long)m.regs[16]);
+      else
+        logf("NETFIX MEDIA_PC pid=%d tid=%d state=guest pc=%#llx lr=%#llx",
+             proc::self_pid(), self, (unsigned long long)m.pc,
+             (unsigned long long)(m.regs[30] & 0xffffffffffull));
     }
   } else if (!g) {
     logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());

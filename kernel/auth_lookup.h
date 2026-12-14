@@ -18,7 +18,7 @@ struct Service {
   bool configured;
 };
 inline std::vector<Service> catalog;
-inline std::atomic<unsigned> lookup_count{0}, fail_count{0};
+inline auth_trace::WindowBudget lookup_count, fail_count;
 
 inline bool name_char(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -163,6 +163,9 @@ inline bool budget(std::atomic<unsigned>& counter, unsigned max) {
   while (n < max)
     if (counter.compare_exchange_weak(n, n+1, std::memory_order_relaxed)) return true;
   return false;
+}
+inline bool budget(auth_trace::WindowBudget& counter, unsigned max) {
+  return counter.take(auth_trace::monotonic_ms(), max) != 0;
 }
 inline void request(uint32_t id, uint32_t reply, const Service* s, bool token_only = false) {
   auto role = auth_trace::active();

@@ -24,7 +24,9 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.VelocityTracker;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
@@ -344,6 +346,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        endFling();
         DisplayLink.surface(this, null);
         synchronized (lock) {
             surfaceReady = false;
@@ -440,6 +443,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Every touch iOS has of this view ends, cancelled where it last was; the side button held by one, too. */
     void cancelTouches() {
+        endFling();
         if (link == null) return;
         long now = SystemClock.uptimeMillis() * 1000000L;  // the clock of a touch's own time
         for (int f = 0; f < MAX_FINGERS; f++) {
@@ -498,11 +502,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // rectangle was made for makes it again (the first picture comes after the surface's
             // first layout; the app coming back to the front makes one too).
             if (byFrame) layoutByFrameSize();
-            synchronized (lock) {
-                if (!surfaceReady) return;
-                Canvas c = getHolder().lockHardwareCanvas();
-                if (c == null) return;
-                try {
+            // SurfaceFlinger can block while obtaining or posting a Canvas.
+            // Neither operation may hold the panel state monitor: layout, touch
+            // and lifecycle readers need it even when the producer is stalled.
+            Canvas c;
+            try {
+                c = getHolder().lockHardwareCanvas();
+            } catch (IllegalStateException | IllegalArgumentException e) {
+                return; // the surface was replaced or destroyed
+            }
+            if (c == null) return;
+            try {
+                synchronized (lock) {
+                    if (!surfaceReady) return;
                     c.drawColor(Color.BLACK);
                     c.save();
                     boolean turned = canPose();  // under the GPU's layer the panel lies flat
@@ -523,10 +535,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
                     }
                     c.restore();
-                } finally {
-                    getHolder().unlockCanvasAndPost(c);
+                    alpha = shown(SystemClock.uptimeMillis());
                 }
-                alpha = shown(SystemClock.uptimeMillis());
+            } finally {
+                getHolder().unlockCanvasAndPost(c);
             }
             // A failure shows nothing of the GPU's own layer, whatever the link says it has
             // ready: the reason is the screen.
@@ -774,17 +786,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
-        boolean resized = false;
-        synchronized (lock) {
-            if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
-                frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                resized = true;
+        // Serialize bitmap updates with drawing/posting, without making
+        // readers of the panel state wait for Canvas acquisition or posting.
+        synchronized (drawLock) {
+            boolean resized = false;
+            synchronized (lock) {
+                if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
+                    frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    resized = true;
+                }
+                frame.copyPixelsFromBuffer(pixels);
+                ++linkFrames;
+                DisplayLink.notePanelFrame();
             }
-            frame.copyPixelsFromBuffer(pixels);
-            ++linkFrames;
+            if (resized) layoutScreen(getWidth(), getHeight());
+            draw();
         }
-        if (resized) layoutScreen(getWidth(), getHeight());
-        draw();
     }
 
     @Override
@@ -897,6 +914,45 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- touches ----
 
+    private VelocityTracker flingVelocity;
+    private float flingStartX, flingStartY;
+    private long flingLastMove;
+
+    private void endFling() {
+        DisplayLink.fling(this, false);
+        if (flingVelocity != null) flingVelocity.recycle();
+        flingVelocity = null;
+    }
+
+    private void trackFling(MotionEvent e) {
+        if (mac || watch || !DisplayLink.LOADED || Build.VERSION.SDK_INT < 31) return;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            endFling();
+            flingVelocity = VelocityTracker.obtain();
+            flingStartX = e.getX();
+            flingStartY = e.getY();
+            flingLastMove = -1;
+        } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN) {
+            endFling();
+        }
+        if (flingVelocity == null) return;
+        flingVelocity.addMovement(e);
+        if (action == MotionEvent.ACTION_MOVE) {
+            flingLastMove = e.getEventTime();
+        } else if (action == MotionEvent.ACTION_UP) {
+            ViewConfiguration config = ViewConfiguration.get(getContext());
+            flingVelocity.computeCurrentVelocity(1000);
+            double speed = Math.hypot(flingVelocity.getXVelocity(), flingVelocity.getYVelocity());
+            if (FlingPolicy.shouldPace(flingLastMove, e.getEventTime(), speed,
+                    Math.hypot(e.getX()-flingStartX,e.getY()-flingStartY),
+                    config.getScaledMinimumFlingVelocity(), config.getScaledTouchSlop()))
+                DisplayLink.fling(this, true);
+            flingVelocity.recycle();
+            flingVelocity = null;
+        }
+    }
+
     private int fingerOf(int pointerId, boolean assign) {
         for (int f = 0; f < MAX_FINGERS; ++f)
             if (pointerOfFinger[f] == pointerId) return f;
@@ -980,6 +1036,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     boolean backStart(float touchX, float touchY) {
         if (!showsIos()) return false;
         if (backFinger >= 0) return true;  // the last one is still ending
+        endFling();
         int f = fingerOf(SYNTHETIC, true);
         if (f < 0) return true;  // every finger down
         backFinger = f;
@@ -1131,7 +1188,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return true;
         }
-        if (zoomButton != null && zoomTouch(e)) return true;
+        if (zoomButton != null && zoomTouch(e)) { endFling(); return true; }
+        trackFling(e);
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {

@@ -12,6 +12,24 @@ import subprocess
 import sys
 import time
 
+def complete_lines(text):
+    """Keep only newline-terminated records from a possibly growing log."""
+    return text.split("\n")[:-1]
+
+
+def terminal_pass(lines, marker):
+    """Require one unambiguous verdict; a late PASS cannot erase a timeout."""
+    verdicts = [line for line in lines if line.startswith(marker + " ")]
+    return verdicts == [marker + " PASS"]
+
+
+def smoke_passed(lines):
+    # Keep these independent checks even when the guest's aggregate passes.
+    # A previous probe omitted Keychain and WebKit from its aggregate result.
+    return all(terminal_pass(lines, marker) for marker in (
+        "NETFIX_RESULT", "NETFIX_WEBKIT_PROBE", "NETFIX_KEYCHAIN"))
+
+
 def host_network():
     # The same public destinations, same HEAD method, ordinary TLS validation.
     # No proxy overrides on the guest; host explicitly tests direct egress.
@@ -264,10 +282,27 @@ def main():
     doc = plistlib.loads(original)
     jobs = doc["LaunchDaemons"]
     labels = {job.get("Label") for job in jobs.values() if isinstance(job, dict)}
+    original_jobs = plistlib.loads(cache.with_name("launchd.plist.orig").read_bytes())["LaunchDaemons"]
+    # A launchd Label is not a Mach service name. The phone's previous build
+    # kept a similarly named job while the requested service remained pruned.
+    index_service = "com.apple.spotlight.IndexAgent"
+    index_owners = [(key, job) for key, job in original_jobs.items()
+                    if isinstance(job, dict) and isinstance(job.get("MachServices"), dict)
+                    and index_service in job["MachServices"]]
+    if len(index_owners) != 1:
+        raise SystemExit("NETFIX missing or ambiguous original IndexAgent owner")
+    index_key, index_original = index_owners[0]
+    index_owner = index_original.get("Label")
+    if not isinstance(index_owner, str) or not re.fullmatch(r"com\.apple\.[A-Za-z0-9._-]{1,150}", index_owner):
+        raise SystemExit("NETFIX invalid original IndexAgent owner")
     required = {"dev.idroid.dns", "com.apple.configd", "com.apple.akd",
                 "com.apple.appleaccountd", "com.apple.appleidsetupd",
                 "com.apple.amsaccountsd", "com.apple.appstored",
-                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid"}
+                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
+                "com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
+                "com.apple.cloudd", "com.apple.amsengagementd",
+                "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
+                "com.apple.biomed", "com.apple.StatusKitAgent", index_owner}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -277,18 +312,34 @@ def main():
         "com.apple.appleidsetupd": "com.apple.appleidsetup.xpc",
         "com.apple.apsd": "com.apple.apsd",
         "com.apple.adid": "com.apple.adid",
+        "com.apple.ctkd": "com.apple.ctkd.token-client",
+        "com.apple.identityservicesd": "com.apple.identityservicesd.embedded.auth",
+        "com.apple.followupd": "com.apple.corefollowup.agent",
+        "com.apple.cloudd": "com.apple.cloudd",
+        "com.apple.amsengagementd": "com.apple.xpc.amsengagementd",
+        "com.apple.transparencyd": "com.apple.transparencyd",
+        "com.apple.familycircled": "com.apple.familycircle.agent",
+        "com.apple.networkserviceproxy": "com.apple.networkserviceproxy.fetch-token",
+        "com.apple.syncdefaultsd": "com.apple.kvsd",
+        "com.apple.biomed": "com.apple.biome.access.user",
+        "com.apple.StatusKitAgent": "com.apple.StatusKit.publish",
     }
     by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
     for label, name in account_services.items():
         if name not in by_label[label].get("MachServices", {}):
             raise SystemExit("NETFIX missing firmware service: " + name)
+    expected_index = {k: v for k, v in index_original.items()
+                      if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+    if jobs.get(index_key) != expected_index:
+        raise SystemExit("NETFIX IndexAgent owner differs from on-demand original")
+    print(f"NETFIX_INDEX_SERVICE_CONFIG PASS owner={index_owner}", flush=True)
+    account_service_names = set(account_services.values()) | {index_service}
     catalog = dict(line.split("\t", 1) for line in
                    (root.parent / "netfix-auth-services.tsv").read_text().splitlines())
-    if not all(catalog.get(n) == "configured" for n in account_services.values()):
+    if not all(catalog.get(n) == "configured" for n in account_service_names):
         raise SystemExit("NETFIX diagnostic catalog missing actual account services")
     # Check the restored real job against the original firmware. A fabricated
     # service or an eagerly relaunched job would not validate the hypothesis.
-    original_jobs = plistlib.loads(cache.with_name("launchd.plist.orig").read_bytes())["LaunchDaemons"]
     original_push = [j for j in original_jobs.values()
                      if isinstance(j, dict) and j.get("Label") == "com.apple.apsd"]
     if len(original_push) != 1:
@@ -325,6 +376,19 @@ def main():
     if by_label["com.apple.adid"] != expected_adid:
         raise SystemExit("NETFIX ADID job differs from on-demand original")
     print("NETFIX_ADID_CONFIG PASS", flush=True)
+    for label in ("com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
+                  "com.apple.cloudd", "com.apple.amsengagementd",
+                  "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
+                  "com.apple.biomed", "com.apple.StatusKitAgent"):
+        originals = [j for j in original_jobs.values()
+                     if isinstance(j, dict) and j.get("Label") == label]
+        if len(originals) != 1:
+            raise SystemExit("NETFIX original account dependency unavailable: " + label)
+        expected = {k: v for k, v in originals[0].items()
+                    if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+        if by_label[label] != expected:
+            raise SystemExit("NETFIX account dependency differs from on-demand original: " + label)
+    print("NETFIX_ACCOUNT_DEPENDENCIES_CONFIG PASS", flush=True)
     disabled_file = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
     disabled = plistlib.loads(disabled_file.read_bytes())
     blocked = sorted(label for label in required if disabled.get(label) is True)
@@ -399,20 +463,20 @@ def main():
                 if time.monotonic() >= next_heartbeat:
                     print("NETFIX heartbeat probe_output=" + str(output.is_file()), flush=True)
                     next_heartbeat = time.monotonic() + 30
+                # Sample exit before reading: once exit is observed, include the
+                # records already written instead of stopping on an older snapshot.
+                exit_code = proc.poll()
                 if output.is_file():
-                    lines = output.read_text(errors="replace").splitlines()
-                    # The last line can be partial while the guest is writing.
-                    complete = [line for line in output.read_text(errors="replace").splitlines(keepends=True)
-                                if line.endswith("\n") and line.startswith("NETFIX")]
+                    lines = complete_lines(output.read_text(errors="replace"))
+                    complete = [line for line in lines if line.startswith("NETFIX")]
                     for line in complete[seen:]:
-                        print(line.rstrip(), flush=True)
+                        print(line, flush=True)
                     seen = len(complete)
                     if any(line.startswith("NETFIX_RESULT ") for line in lines):
-                        status = 0 if ("NETFIX_RESULT PASS" in lines and
-                                       "NETFIX_WEBKIT_PROBE PASS" in lines) else 1
+                        status = 0 if smoke_passed(lines) else 1
                         break
-                if proc.poll() is not None:
-                    print("NETFIX boot process exited", proc.returncode)
+                if exit_code is not None:
+                    print("NETFIX boot process exited", exit_code)
                     break
                 time.sleep(2)
     finally:
@@ -424,7 +488,7 @@ def main():
             proc.wait(timeout=10)
         cache.write_bytes(original)
         # Only the probe's public-host status lines are kept; no raw guest logs or firmware.
-        lines = output.read_text(errors="replace").splitlines() if output.is_file() else []
+        lines = complete_lines(output.read_text(errors="replace")) if output.is_file() else []
         results = [line for line in lines if line.startswith("NETFIX")]
         if not any(line.startswith("NETFIX_RESULT ") for line in results):
             results.append("NETFIX_RESULT INCOMPLETE (boot or probe timeout)")
@@ -453,15 +517,19 @@ def main():
         events = []
         auth_trace_events = deque(maxlen=400)
         auth_lookup_events = deque(maxlen=160)
+        auth_rcv_events = deque(maxlen=160)
+        protect_failures = deque(maxlen=120)
+        logd_crash_pids = set()
+        logd_protect_crashes = 0
         auth_lookup_roles = set()
         probe_lookup_requests = set()
         probe_lookup_replies = set()
         probe_account_events = deque(maxlen=32)
         runtime_catalog_count = 0
         auth_trace_pattern = re.compile(
-            r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) "
-            r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
-            r"target=(?:none|other|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|webkit-networking|dns|probe) capped=[01]")
+            r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|transparencyd|familycircled|networkserviceproxy|amsengagementd|syncdefaultsd|bluetoothd|webkit-networking|dns|probe) "
+            r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|ipc-probe|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
+            r"target=(?:none|other|kv-sync|setsockopt|getsockopt|transparency|family|networkproxy|engagement|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|transparencyd|familycircled|networkserviceproxy|amsengagementd|syncdefaultsd|bluetoothd|webkit-networking|dns|probe) capped=[01]")
         auth_trace_probe_stages = set()
         push_pids = set()
         push_peers = set()
@@ -482,6 +550,15 @@ def main():
             with trace.open(errors="replace") as stream:
                 for line in stream:
                     safe_line = line.strip()
+                    if re.fullmatch(r"NETFIX AUTH_RCV_FAIL role=[a-z-]+ pid=\d+ status=\d+ reason=(?:null-name|dead-sentinel|missing-name|dead-name|no-receive-right|port-died-during-wait|receive-right-lost|receive-right-moved|port-died|large-queued|large-discarded) capacity=\d+ message_size=\d+ trailer=\d+ large=[01](?: kind=(?:none|timer|kobject|port) message_id=\d+ sender_pid=-?\d+ via_set=[01])?", safe_line):
+                        auth_rcv_events.append(safe_line)
+                    if re.fullmatch(r"NETFIX MPROTECT_FAIL pid=\d+ size=\d+ prot=-?\d+ host_errno=\d+ guest_errno=\d+ mappings=-?\d+ limit=-?\d+", safe_line):
+                        protect_failures.append(safe_line)
+                    logd_crash = re.match(r"^ikernel: guest (?:breakpoint \(brk\)|illegal instruction|fault) \(/usr/libexec/logd pid (\d+)\):", safe_line)
+                    if logd_crash:
+                        logd_crash_pids.add(logd_crash[1])
+                    if re.match(r"^libsystem_malloc\.dylib's message: logd\(\d+,", safe_line) and "can't mvm_protect" in safe_line:
+                        logd_protect_crashes += 1
                     catalog_match = re.fullmatch(r"NETFIX AUTH_CATALOG_RUNTIME count=(\d+)", safe_line)
                     if catalog_match:
                         runtime_catalog_count = int(catalog_match[1])
@@ -494,7 +571,7 @@ def main():
                             if fields["stage"] == "request" and fields["state"] == "configured":
                                 auth_lookup_roles.add(fields["role"])
                             if fields["role"] == "probe" and fields["state"] == "configured":
-                                if service in account_services.values():
+                                if service in account_service_names:
                                     probe_account_events.append(safe_line)
                                 if fields["stage"] == "request":
                                     probe_lookup_requests.add(service)
@@ -504,7 +581,7 @@ def main():
                                         adid_probe_reply = True
                             if service == "com.apple.adid":
                                 adid_events.append(safe_line)
-                    elif re.fullmatch(r"NETFIX AUTH_PORT_FAIL role=[a-z-]+ pid=\d+ id=\d+ reason=(?:null|dead-sentinel|missing-name|dead-name|no-rights|disposition-or-stale) previous_service=(?:com\.apple\.[A-Za-z0-9._-]{1,150}|unresolved)",safe_line):
+                    elif re.fullmatch(r"NETFIX AUTH_PORT_FAIL role=[a-z-]+ pid=\d+ id=\d+ reason=(?:null|dead-sentinel|missing-name|dead-name|no-rights|disposition-or-stale|stale-generation|missing-send-right|missing-send-once-right|missing-receive-right|invalid-disposition) previous_service=(?:com\.apple\.[A-Za-z0-9._-]{1,150}|unresolved)",safe_line):
                         prior = safe_line.rsplit("=",1)[1]
                         if prior == "unresolved" or prior in catalog:
                             auth_lookup_events.append(safe_line)
@@ -713,10 +790,21 @@ def main():
             status = 1
         results.extend(auth_trace_events)
         results.extend(auth_lookup_events)
+        results.extend(auth_rcv_events)
+        results.extend(protect_failures)
+        guard_ok = any(re.fullmatch(r"NETFIX_GUARD_PROBE PASS page=16384 errno=0 operations=4096", x) for x in results)
+        results.append(f"NETFIX_GUARD_GATE {'PASS' if guard_ok else 'FAIL'}")
+        results.append(f"NETFIX_LOGD_CRASHES count={len(logd_crash_pids)} protect_crashes={logd_protect_crashes}")
+        # A short credential-free probe cannot prove long-term logd stability.
+        # Keep readback independently visible, never substitute it for sign-in.
+        if not any(x.startswith("NETFIX_LOG_STORE ") for x in results):
+            results.append("NETFIX_LOG_STORE NOT_OBSERVED")
+        if not guard_ok or logd_crash_pids or logd_protect_crashes:
+            status = 1
         # Keep the actual known-service probe evidence even if the global
         # tail has been filled by other daemons.
         results.extend(probe_account_events)
-        live_lookups = probe_lookup_requests & probe_lookup_replies & set(account_services.values())
+        live_lookups = probe_lookup_requests & probe_lookup_replies & account_service_names
         lookup_ok = bool(live_lookups) and runtime_catalog_count == len(catalog)
         results.append(f"NETFIX_AUTH_LOOKUP_GATE {'PASS' if lookup_ok else 'FAIL'} roles={len(auth_lookup_roles)} records={len(auth_lookup_events)} probe_matches={len(live_lookups)} catalog={runtime_catalog_count}/{len(catalog)}")
         if not lookup_ok:
@@ -774,7 +862,12 @@ def main():
                 results.append("NETFIX_JSC_CONTROL INCOMPLETE (crash or timeout)")
         else:
             results.append("NETFIX_JSC_CONTROL INCOMPLETE (no output)")
-        results.append("NETFIX_WEBKIT_GATE " + ("PASS" if "NETFIX_WEBKIT_PROBE PASS" in results else "FAIL"))
+        webkit_ok = terminal_pass(results, "NETFIX_WEBKIT_PROBE")
+        keychain_ok = terminal_pass(results, "NETFIX_KEYCHAIN")
+        results.append("NETFIX_WEBKIT_GATE " + ("PASS" if webkit_ok else "FAIL"))
+        results.append("NETFIX_KEYCHAIN_GATE " + ("PASS" if keychain_ok else "FAIL"))
+        if not smoke_passed(results):
+            status = 1
         report.write_text("\n".join(host_results + results) + "\n")
         print(report.read_text(), end="")
     return status

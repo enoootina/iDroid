@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
 // The display link's relay (kernel/display_link.h): carries the link's packets, with the file
 // descriptors they hold, between a host that cannot connect to the app's socket and the app.
@@ -19,6 +22,7 @@
 #include <unistd.h>
 
 #include "../kernel/display_link.h"
+#include "../kernel/display_address.h"
 
 enum { kMaxFds = 64 };
 
@@ -89,15 +93,18 @@ int main(int argc, char** argv) {
     return 2;
   }
   int host = atoi(argv[1]);
-  struct sockaddr_un sa = {0};
-  sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
-  const socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+  struct sockaddr_un sa;
+  const socklen_t length = idroid_display_address(&sa);
+  if (!length) return 4;
   for (;;) {  // until the app is there, for as long as the host is
     int app = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (app < 0) return 1;
     if (connect(app, (struct sockaddr*)&sa, length) == 0) {
+      if (!idroid_display_same_uid(app)) {
+        fprintf(stderr, "display relay: unexpected peer UID\n");
+        close(app);
+        return 4;
+      }
       struct pollfd p[2] = {{host, POLLIN, 0}, {app, POLLIN, 0}};
       int up = 1;
       while (up) {

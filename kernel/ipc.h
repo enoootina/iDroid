@@ -10,6 +10,10 @@
 #include "trap.h"
 
 namespace idroid::ipc {
+inline constexpr uint32_t receive_trailer_size(uint64_t options) {
+  constexpr uint32_t sizes[] = {8, 12, 20, 52, 60, 68, 68, 68};
+  return sizes[(options >> 24) & 7];
+}
 
 // Fixed names of this task's kernel-object ports (as XNU hands them out at exec).
 inline constexpr uint32_t kTaskName = 0x103;
@@ -50,6 +54,8 @@ uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
 // timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+int semaphore_waiters(uint32_t name);  // deterministic host regression synchronization
+int receive_waiters(uint32_t name);    // deterministic host receive regression synchronization
 
 // Mach eventlinks: a pair of ends, a send right to each in the caller's space.
 void eventlink_create(uint32_t names[2]);
@@ -88,6 +94,8 @@ enum : uint32_t {
   MACH_RCV_TIMED_OUT = 0x10004003,
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
+  MACH_RCV_PORT_CHANGED = 0x10004006,
+  MACH_RCV_INVALID_DATA = 0x10004008,
   MACH_RCV_PORT_DIED = 0x10004009,
 };
 
@@ -129,6 +137,7 @@ struct MsgArgs {
   uint32_t rcv_size;
   uint32_t rcv_name;
   uint64_t timeout_ms;
+  uint64_t rcv_buf = 0;  // optional separate overwrite receive buffer
 };
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 
@@ -146,13 +155,17 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
-// Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size);
+// Linear kevent copyout requires the complete trailer, and reports size probes
+// through the event instead of modifying buf. Scalar receives may clip error trailers.
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
+                      uint32_t* out_size, bool linear_copyout = false);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
 void clear_ready_hook(uint32_t name);
+// Remove only the registration identified by this cookie, not a newer one.
+void clear_ready_hook_if(uint32_t name, uint64_t cookie);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();

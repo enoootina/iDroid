@@ -634,6 +634,21 @@ int main(void) {
     bad += !ok;
   }
 
+  {
+    mach_task_basic_info_data_t basic = {0};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    int ok = task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&basic, &count) == KERN_SUCCESS &&
+        count == MACH_TASK_BASIC_INFO_COUNT && basic.resident_size > 0 &&
+        basic.virtual_size >= basic.resident_size && basic.resident_size_max >= basic.resident_size;
+    task_vm_info_data_t vm = {0};
+    count = TASK_VM_INFO_COUNT;
+    ok &= task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS &&
+        count >= TASK_VM_INFO_REV0_COUNT && vm.resident_size > 0 &&
+        vm.resident_size_peak >= vm.resident_size && vm.page_size == 16384 &&
+        vm.virtual_size >= vm.resident_size;
+    printf("task memory ABI: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
   printf(bad ? "FAILED\n" : "done\n");
   return bad ? 1 : 0;
 }

@@ -9,11 +9,14 @@ updated result, the client, read: r=0 errno=0 readable=0
 updated result final, the client, read: r=0 errno=0 readable=0
 result, the client, read: well-formed=1 first=7 names the client=1 policy=1 interface index iff satisfied=1 interface iff satisfied=1 interface is the routed one=1 readable=0
 result, wildcard, read: r=-1 errno=2 readable=0
+route statistics: r=0 errno=0 guard=1 readable=0
+route statistics short: r=-1 errno=22
 add a second: r=0 different=1 readable=1
 result, the second: well-formed=1 first=7 names the client=1 policy=1 interface index iff satisfied=1 interface iff satisfied=1 interface is the routed one=1 readable=0
 updated result, wildcard, both read: r=-1 errno=2 readable=0
 remove the second: r=0 errno=0
 result, the removed one: r=-1 errno=2 readable=0
+route statistics removed: r=-1 errno=2
 readable with an unread third: 1
 readable once it is removed: r=0 readable=0
 result, an 8-byte id: r=-1 errno=34

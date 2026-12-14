@@ -29,7 +29,10 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "idle-diagnostics.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
+    // The catalog contains only static firmware service names and their configured/pruned
+    // state. Including the same file the kernel read lets a report verify service ownership
+    // migrations instead of treating a present job label as proof of a registered service.
+    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "idle-diagnostics.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log", "netfix-auth-services.tsv"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",

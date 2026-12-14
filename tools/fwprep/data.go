@@ -118,7 +118,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root))
+	return disableRootDaemons(root, filepath.Join(v, "db/com.apple.xpc.launchd"))
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -277,7 +277,7 @@ func makeDisk(root, ikernel string) error {
 // enabled makes launchd hold their MachServices while respawning them every 10 s, stalling
 // clients such as appstored (45 s SystemAppMigrator timeout) and generating crash loops
 // during boot. Labels the system has disabled itself are kept.
-func disableDaemons(dir string, watch bool) error {
+func disableDaemons(dir string, watch bool, serviceOwners ...string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -297,7 +297,17 @@ func disableDaemons(dir string, watch bool) error {
 		delete(disabled, label)
 	}
 	for _, label := range disabledLabels(watch) {
-		disabled[label] = true
+		restored := false
+		for _, owner := range serviceOwners {
+			restored = restored || label == owner
+		}
+		if restored {
+			// Only undo an override our own pruning policy forced. If the
+			// original owner was never pruned here, keep a user's disable.
+			delete(disabled, label)
+		} else {
+			disabled[label] = true
+		}
 	}
 	b, err := plist.MarshalIndent(disabled, plist.XMLFormat, "\t")
 	if err != nil {

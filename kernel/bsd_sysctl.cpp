@@ -19,6 +19,7 @@
 #include "trap.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
@@ -83,7 +84,14 @@ const Entry kEntries[] = {
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
-    {"kern.hv_vmm_present", {0}, [] { return i32(0); }},
+    // Backport tiann/iDroid #1128 (Sasavn, cc7bb9268d): without a Bluetooth
+    // chip, bluetoothd exits(1) and launchd keeps restarting it. Its VM path
+    // keeps the service alive without starting a nonexistent controller.
+    // Deliberate compatibility exception for this exact iOS/iPadOS daemon;
+    // every other process and watchOS/macOS guest keeps the ordinary answer.
+    {"kern.hv_vmm_present", {0}, [] {
+      return i32(identity::ios() && strcmp(g_exe_path, "/usr/sbin/bluetoothd") == 0);
+    }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},

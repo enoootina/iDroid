@@ -4,6 +4,9 @@
 #import <Security/Security.h>
 #import <WebKit/WebKit.h>
 #import <UIKit/UIKit.h>
+#import <OSLog/OSLog.h>
+#include <os/log.h>
+#include <sys/mman.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -252,8 +255,10 @@ static int public_get(NSString *url) {
 // A unique synthetic item in this disposable CI guest, in its own access
 // group from netfix_smoke.entitlements. Never read or modify Apple Account
 // items, grant privileged entitlements, or bypass keychain access controls.
-static void keychain_probe(void) {
+static int keychain_probe(void) {
     dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block BOOL ok=NO;
+    __block BOOL missingEntitlement=NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
         NSDictionary *query=@{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService:@"dev.netfix.ci.synthetic",
@@ -274,14 +279,19 @@ static void keychain_probe(void) {
             OSStatus c=SecItemDelete((__bridge CFDictionaryRef)query);
             printf("NETFIX keychain stage=read status=%d matched=%d\n",(int)b,equal);
             printf("NETFIX keychain stage=delete status=%d\n",(int)c);
-            printf("NETFIX_KEYCHAIN %s\n",equal && c==errSecSuccess?"PASS":"FAIL");
-        } else if(a==errSecMissingEntitlement) {
-            puts("NETFIX_KEYCHAIN FAIL (own-group entitlement rejected)");
-        } else puts("NETFIX_KEYCHAIN FAIL");
+            ok=equal && c==errSecSuccess;
+        } else missingEntitlement=a==errSecMissingEntitlement;
         dispatch_semaphore_signal(done);
     });
-    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC)))
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,25*NSEC_PER_SEC))) {
         puts("NETFIX_KEYCHAIN UNVERIFIED (timeout)");
+        return 0;
+    }
+    // Print one terminal verdict here. A late worker may still report its
+    // numeric stages, but cannot turn an already-timed-out probe into PASS.
+    if(missingEntitlement) puts("NETFIX_KEYCHAIN FAIL (own-group entitlement rejected)");
+    else printf("NETFIX_KEYCHAIN %s\n",ok?"PASS":"FAIL");
+    return ok;
 }
 
 // Credential-free browser diagnostics. No account data, no authentication
@@ -789,6 +799,95 @@ static int jsc_control(void) {
     return !ok;
 }
 
+// Exercise the real BSD mprotect path used by libmalloc's mvm_protect.
+// The protection is actually changed; it is never bypassed or simulated.
+static int guard_protection_probe(void) {
+    const size_t page = (size_t)getpagesize();
+    const unsigned pages = 1024;
+    if(page != 16384) {
+        printf("NETFIX_GUARD_PROBE FAIL page=%zu errno=0 operations=0\n",page);
+        return 0;
+    }
+    const size_t length = page * pages;
+    unsigned char *mem = mmap(NULL,length,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    if(mem==MAP_FAILED) {
+        printf("NETFIX_GUARD_PROBE FAIL page=%zu errno=%d operations=0\n",page,errno);
+        return 0;
+    }
+    unsigned operations=0;
+    int error=0;
+    for(unsigned i=0;i<pages;i++) mem[i*page]=(unsigned char)(i^0x5a);
+    for(unsigned round=0;round<4&&!error;round++) {
+        for(unsigned i=round%2;i<pages;i+=2) {
+            if(mprotect(mem+i*page,page,PROT_NONE)) { error=errno; break; }
+            ++operations;
+        }
+        // Restore the original protections and check that all bytes survived.
+        // On any failure stop, release the mapping, and report a failure.
+        if(!error) {
+            for(unsigned i=round%2;i<pages;i+=2) {
+                if(mprotect(mem+i*page,page,PROT_READ|PROT_WRITE)) { error=errno; break; }
+                ++operations;
+            }
+        }
+        if(!error) {
+            for(unsigned i=0;i<pages;i++)
+                if(mem[i*page]!=(unsigned char)(i^0x5a)) { error=EIO; break; }
+        }
+    }
+    if(munmap(mem,length) && !error) error=errno;
+    printf("NETFIX_GUARD_PROBE %s page=%zu errno=%d operations=%u\n",
+           error?"FAIL":"PASS",page,error,operations);
+    return !error && operations==4096;
+}
+
+// Only the probe's own synthetic public messages. No account data, other
+// processes' entries, private log arguments, credentials or raw log export.
+static void log_store_probe(void) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block BOOL seen=NO;
+    __block NSInteger errorCode=0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        @autoreleasepool {
+            @try {
+                NSDate *start=[NSDate dateWithTimeIntervalSinceNow:-2];
+                os_log_t logger=os_log_create("dev.netfix.ci.logprobe","synthetic");
+                for(unsigned i=0;i<2048;i++) {
+                    os_log_error(logger,"NETFIX synthetic record %{public}u",i);
+                    if((i&63u)==63u) usleep(1000);
+                }
+                os_log_error(logger,"NETFIX synthetic readback marker");
+                sleep(3);
+                NSError *err=nil;
+                OSLogStore *store=[OSLogStore storeWithScope:OSLogStoreCurrentProcessIdentifier error:&err];
+                if(store) {
+                    NSPredicate *predicate=[NSPredicate predicateWithFormat:@"subsystem == %@",@"dev.netfix.ci.logprobe"];
+                    OSLogEnumerator *entries=[store entriesEnumeratorWithOptions:0
+                        position:[store positionWithDate:start] predicate:predicate error:&err];
+                    for(unsigned i=0;entries&&i<4096;i++) {
+                        OSLogEntry *entry=[entries nextObject];
+                        if(!entry) break;
+                        if([entry.composedMessage isEqualToString:@"NETFIX synthetic readback marker"]) {
+                            seen=YES;
+                            break;
+                        }
+                    }
+                }
+                errorCode=err?err.code:0;
+            } @catch(NSException *exception) {
+                (void)exception;
+                errorCode=-1;
+            }
+        }
+        dispatch_semaphore_signal(done);
+    });
+    if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC))) {
+        puts("NETFIX_LOG_STORE TIMEOUT");
+        return;
+    }
+    printf("NETFIX_LOG_STORE %s code=%ld\n",seen?"PASS":"UNVERIFIED",(long)errorCode);
+}
+
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     if(argc==2 && !strcmp(argv[1],"activation-server")) return activation_server();
@@ -867,13 +966,32 @@ int main(int argc,char **argv) {
         // device identity requests, generate credentials, or change trust.
         int adid=account_service("com.apple.adid");
         printf("NETFIX_ADID_LOOKUP %s\n",adid?"PASS":"FAIL");
+        // Only a genuine bootstrap lookup, using the existing probe's
+        // permissions. A denied lookup is informative, not a bypass target.
+        int token=account_service("com.apple.ctkd.token-client");
+        int embedded=account_service("com.apple.identityservicesd.embedded.auth");
+        int followup=account_service("com.apple.corefollowup.agent");
+        printf("NETFIX_ACCOUNT_DEPENDENCIES_LOOKUP token=%d embedded=%d followup=%d\n",token,embedded,followup);
+        int cloud=account_service("com.apple.cloudd");
+        int engagement=account_service("com.apple.xpc.amsengagementd");
+        printf("NETFIX_CLOUD_DEPENDENCIES_LOOKUP cloudd=%d engagement=%d\n",cloud,engagement);
+        int transparency=account_service("com.apple.transparencyd");
+        int family=account_service("com.apple.familycircle.agent");
+        int proxy=account_service("com.apple.networkserviceproxy.fetch-token");
+        printf("NETFIX_EXTRA_DEPENDENCIES_LOOKUP transparency=%d family=%d proxy=%d\n",transparency,family,proxy);
+        int kv=account_service("com.apple.kvsd");
+        printf("NETFIX_KV_SYNC_LOOKUP %s\n",kv?"PASS":"UNVERIFIED");
+        int biome=account_service("com.apple.biome.access.user");
+        int spotlight=account_service("com.apple.spotlight.IndexAgent");
+        int statuskit=account_service("com.apple.StatusKit.publish");
+        printf("NETFIX_UI_DEPENDENCIES_LOOKUP biome=%d spotlight=%d statuskit=%d\n",biome,spotlight,statuskit);
         int services=ak && aa && setup && push && adid;
         int web=https(@"https://www.icloud.com/",NO);
         puts("NETFIX phase=auth-deep-diagnostics");
         int icloudBody=public_get(@"https://www.icloud.com/");
         int accountBody=public_get(@"https://account.apple.com/");
         printf("NETFIX_PUBLIC_GET %s\n",icloudBody && accountBody?"PASS":"FAIL");
-        keychain_probe();
+        int keychain=keychain_probe();
         puts("NETFIX phase=webkit-credential-free");
         int localForm=webkit_page(YES,"synthetic-form");
         int publicPage=webkit_page(NO,"icloud-public");
@@ -899,7 +1017,13 @@ int main(int argc,char **argv) {
         puts("NETFIX_STORE_NATIVE_CATALOG NOT_RUN");
         printf("NETFIX_ICLOUD_WEB_HTTP %s\n",web?"PASS":"FAIL");
         printf("NETFIX_SIGNIN NOT_RUN (no credentials or interactive 2FA)\n");
-        int ok=activation && network && transport && services && web && icloudBody && accountBody;
+        puts("NETFIX phase=guard-and-log");
+        int guards=guard_protection_probe();
+        log_store_probe();
+        // All required credential-free probes must pass. Endpoint reachability
+        // alone cannot pass a broken Keychain or WebKit, or prove real sign-in.
+        int ok=activation && network && transport && services && web && icloudBody && accountBody &&
+               guards && keychain && localForm && publicPage;
         printf("NETFIX_RESULT %s\n",ok?"PASS":"FAIL");
         return ok?0:1;
     }

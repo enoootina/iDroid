@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -528,7 +529,7 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 	}
 	labels := []string{"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd"}
 	jobs := map[string]any{}
-	disabled := map[string]any{"com.apple.cloudd": true, "com.example.userDisabled": true}
+	disabled := map[string]any{"com.apple.bookassetd": true, "com.example.userDisabled": true}
 	for _, label := range labels {
 		key := "/System/Library/LaunchDaemons/" + label + ".plist"
 		jobs[key] = map[string]any{
@@ -580,7 +581,7 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 			t.Errorf("%s remains disabled", label)
 		}
 	}
-	for _, label := range []string{"com.apple.cloudd", "com.example.userDisabled"} {
+	for _, label := range []string{"com.apple.bookassetd", "com.example.userDisabled"} {
 		if overrides[label] != true {
 			t.Errorf("unrelated override changed: %s", label)
 		}
@@ -590,7 +591,7 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 // A previously prepared root must restore the real store jobs and remove the
 // persistent disables. Store jobs retain MachServices but start on demand.
 func TestNetFixStoreAndIntentJobsMigration(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v11-netfix-auth1\n", "p1-2-v11-netfix-store1\n", "p1-2-v12-netfix-idle1\n", "p1-2-v12-netfix-push1\n", "p1-2-v12-netfix-cdp1\n"} {
+	for _, stamp := range []string{"p1-2-v11-netfix-auth1\n", "p1-2-v11-netfix-store1\n", "p1-2-v12-netfix-idle1\n", "p1-2-v12-netfix-push1\n", "p1-2-v12-netfix-cdp1\n", "p1-2-v12-netfix-adid1\n", "p1-2-v12-netfix-auth-deps2\n", "p1-2-v12-netfix-stability3\n", "p1-2-v12-netfix-cloud-deps5\n", "p1-2-v12-netfix-service-deps6\n", "p1-2-v12-netfix-socket-deps7\n", "p1-2-v12-netfix-ipc-deps8\n"} {
 		t.Run(stamp[:len(stamp)-1], func(t *testing.T) { testNetFixStoreAndIntentJobsMigration(t, stamp) })
 	}
 }
@@ -605,12 +606,39 @@ func testNetFixStoreAndIntentJobsMigration(t *testing.T, stamp string) {
 		}
 	}
 	labels := []string{"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored", "com.apple.jetpackassetd",
-		"com.apple.siriactionsd", "com.apple.linkd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid"}
+		"com.apple.siriactionsd", "com.apple.linkd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
+		"com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd", "com.apple.duetexpertd", "com.apple.mobileassetd", "com.apple.cloudd", "com.apple.amsengagementd",
+		"com.apple.familycircled", "com.apple.transparencyd", "com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
+		"com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.StatusKitAgent"}
 	jobs, expected := map[string]any{}, map[string]any{}
 	disabled := map[string]any{"com.apple.bookassetd": true, "com.apple.devicecheckd": true, "com.example.userDisabled": true}
 	for _, label := range labels {
 		key := "/System/Library/LaunchDaemons/" + label + ".plist"
 		services := map[string]any{label + ".test": true}
+		switch label {
+		case "com.apple.ctkd":
+			services["com.apple.ctkd.token-client"] = true
+		case "com.apple.identityservicesd":
+			services["com.apple.identityservicesd.embedded.auth"] = true
+		case "com.apple.followupd":
+			services["com.apple.corefollowup.agent"] = true
+		case "com.apple.cloudd":
+			services["com.apple.cloudd"] = true
+		case "com.apple.amsengagementd":
+			services["com.apple.xpc.amsengagementd"] = true
+		case "com.apple.familycircled":
+			services["com.apple.familycircle.agent"] = true
+		case "com.apple.transparencyd":
+			services["com.apple.transparencyd"] = true
+		case "com.apple.networkserviceproxy":
+			services["com.apple.networkserviceproxy.fetch-token"] = true
+		case "com.apple.syncdefaultsd":
+			services["com.apple.kvsd"] = true
+		case "com.apple.biomed":
+			services["com.apple.biome.access.user"] = true
+		case "com.apple.StatusKitAgent":
+			services["com.apple.StatusKit.publish"] = true
+		}
 		jobs[key] = map[string]any{
 			"Label": label, "RunAtLoad": true, "KeepAlive": true,
 			"MachServices": services, "ProgramArguments": []any{"/usr/libexec/" + label},
@@ -669,5 +697,118 @@ func testNetFixStoreAndIntentJobsMigration(t *testing.T, stamp string) {
 				t.Errorf("unrelated override changed: %s", label)
 			}
 		}
+	}
+}
+
+// Synthetic ownership deliberately differs from the service's name; this is
+// not a claim about a particular firmware's label. Only a known forced-disable
+// is removed, and the original job, its service options and other overrides stay.
+func TestNetFixIndexServiceOwnerMigration(t *testing.T) {
+	for _, owner := range []string{"com.apple.searchd", "com.apple.test.indexowner"} {
+		t.Run(owner, func(t *testing.T) {
+			root := t.TempDir()
+			xpc := filepath.Join(root, "System/Library/xpc")
+			db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+			for _, dir := range []string{xpc, db} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cache := filepath.Join(xpc, "launchd.plist")
+			key := "/System/Library/LaunchDaemons/owner.plist"
+			services := map[string]any{netFixIndexService: map[string]any{"ResetAtClose": true}}
+			job := map[string]any{"Label": owner, "MachServices": services,
+				"ProgramArguments": []any{"/usr/libexec/synthetic-index"}, "UserName": "mobile",
+				"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
+			original := map[string]any{"LaunchDaemons": map[string]any{
+				key: job,
+				"decoy": map[string]any{"Label": netFixIndexService,
+					"MachServices": map[string]any{"com.apple.test.not-the-index": true}},
+				"unrelated": map[string]any{"Label": "com.apple.bookassetd"},
+			}}
+			if err := writePlist(cache+".orig", original); err != nil {
+				t.Fatal(err)
+			}
+			originalBytes, _ := os.ReadFile(cache + ".orig")
+			if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("p1-2-v12-netfix-ipc-deps8\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := writePlist(filepath.Join(db, "disabled.plist"), map[string]any{
+				owner: true, "com.apple.bookassetd": true, "com.example.userDisabled": true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			expected := map[string]any{}
+			for k, v := range job {
+				if k != "RunAtLoad" && k != "KeepAlive" && k != "LaunchEvents" {
+					expected[k] = v
+				}
+			}
+			for run := 0; run < 2; run++ {
+				if err := jobCmd([]string{"-root", root}); err != nil {
+					t.Fatal(err)
+				}
+				var doc, disabled map[string]any
+				raw, _ := os.ReadFile(cache)
+				if _, err := plist.Unmarshal(raw, &doc); err != nil {
+					t.Fatal(err)
+				}
+				jobs := doc["LaunchDaemons"].(map[string]any)
+				if !reflect.DeepEqual(jobs[key], expected) || jobs["unrelated"] != nil {
+					t.Fatalf("wrong original service owner migration: %#v", jobs)
+				}
+				raw, _ = os.ReadFile(filepath.Join(db, "disabled.plist"))
+				if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+					t.Fatal(err)
+				}
+				_, remains := disabled[owner]
+				if remains != (owner == "com.apple.test.indexowner") ||
+					disabled["com.apple.bookassetd"] != true || disabled["com.example.userDisabled"] != true {
+					t.Fatalf("unrelated or user disable changed: %#v", disabled)
+				}
+				after, _ := os.ReadFile(cache + ".orig")
+				if string(after) != string(originalBytes) {
+					t.Fatal("original firmware job cache changed")
+				}
+				catalog, _ := os.ReadFile(filepath.Join(root, "..", "netfix-auth-services.tsv"))
+				if !strings.Contains(string(catalog), netFixIndexService+"\tconfigured\n") {
+					t.Fatal("actual service remains pruned in catalog")
+				}
+			}
+		})
+	}
+}
+
+func TestNetFixIndexOwnerRejectsAmbiguousOriginal(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	job := func(label string) any {
+		return map[string]any{"Label": label, "MachServices": map[string]any{netFixIndexService: true}}
+	}
+	if err := writePlist(cache+".orig", map[string]any{"LaunchDaemons": map[string]any{
+		"one": job("com.apple.searchd"), "two": job("com.apple.test.otherowner"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(cache)
+	if err := jobCmd([]string{"-root", root}); err == nil {
+		t.Fatal("ambiguous original ownership accepted")
+	}
+	after, _ := os.ReadFile(cache)
+	if string(before) != string(after) {
+		t.Fatal("ambiguous ownership changed current jobs")
+	}
+	if _, err := os.Stat(filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist")); !os.IsNotExist(err) {
+		t.Fatal("ambiguous ownership wrote disabled overrides")
 	}
 }

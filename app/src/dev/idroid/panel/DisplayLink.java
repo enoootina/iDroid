@@ -2,7 +2,10 @@
 
 package dev.idroid.panel;
 
+import android.os.Build;
+import android.view.Display;
 import android.view.Surface;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The panel's pictures with no copy (app/jni/display.c, kernel/display_link.h): the buffers the
@@ -14,6 +17,9 @@ final class DisplayLink {
     // The native display presents one panel. A previous Activity can destroy its surface
     // after the replacement has attached (for example after installing an update).
     private static volatile PanelView owner;
+    private static final AtomicLong PANEL_FRAMES = new AtomicLong();
+    static void notePanelFrame() { PANEL_FRAMES.incrementAndGet(); }
+    static long panelFrames() { return PANEL_FRAMES.get(); }
 
     /** Whether this device has it. */
     static final boolean LOADED = load();
@@ -72,6 +78,13 @@ final class DisplayLink {
         if (view == owner) setFrameRate(hz);
     }
 
+    static synchronized void fling(PanelView view, boolean start) {
+        if (!LOADED || view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display display = start ? view.getDisplay() : null;
+        setFling(display == null ? 0 : FlingPolicy.waitNanos(display.getRefreshRate()));
+    }
+
+    private static native void setFling(long waitNanos);
     private static native void setSurface(Surface surface);
 
     private static native void setFrameRate(float hz);

@@ -27,6 +27,7 @@
 
 #include "bsd_lock.h"
 #include "bsd_fd.h"
+#include "bsd_aio.h"
 #include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
@@ -1166,6 +1167,10 @@ Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
+    case B_aio_read: case B_aio_write: case B_aio_error: case B_aio_return:
+    case B_aio_suspend: case B_aio_suspend_nocancel: case B_aio_cancel:
+    case B_aio_fsync: case B_lio_listio:
+      return aio_call(n, a);
     case B_read: case B_read_nocancel: {
       ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
@@ -1242,8 +1247,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (fd == kLogFd) return Sys::fail(d::EBADF_);
+      if (fd == kLogFd || aio_private_fd(fd)) return Sys::fail(d::EBADF_);
       if (fd >= 0) {
+        aio_before_close(fd);
         kevent::fd_closed(fd);
         net_fd_closed(fd);
       }
@@ -1280,11 +1286,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return duplicated_necp(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
+    case B_dup:
+      if (aio_private_fd(static_cast<int>(a[0]))) return Sys::fail(d::EBADF_);
+      return duplicated_necp(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || aio_private_fd(from) || aio_private_fd(to)) return Sys::fail(d::EBADF_);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
+        aio_before_close(to);
         kevent::fd_closed(to);
         net_fd_closed(to);
         lo = net_lo_closing(to);
@@ -1297,8 +1306,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || aio_private_fd(from) || aio_private_fd(to)) return Sys::fail(d::EBADF_);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
+        aio_before_close(to);
         kevent::fd_closed(to);
         net_fd_closed(to);
         lo = net_lo_closing(to);
@@ -1415,7 +1425,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                              : host(readlink(hp, gp<char>(a[2]), a[3]));
     }
     case B_getdirentries64: return do_getdirentries64(a);
-    case B_fcntl: case B_fcntl_nocancel: return do_fcntl(a);
+    case B_fcntl: case B_fcntl_nocancel:
+      if (aio_private_fd(static_cast<int>(a[0]))) return Sys::fail(d::EBADF_);
+      return do_fcntl(a);
     case B_ioctl: {
       // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
       const uint32_t req = static_cast<uint32_t>(a[1]);
@@ -1573,7 +1585,55 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!vm::range_in_guest(addr, len)) return outcome(Sys::fail(d::EINVAL_));
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
-      return outcome(host(mprotect(reinterpret_cast<void*>(addr), len, prot)));
+      int ret = mprotect(reinterpret_cast<void*>(addr), len, prot);
+      if (ret == 0) return outcome(Sys::ok());
+      // A libmalloc mvm_protect failure in logd caused repeated crashes on
+      // the device. Preserve the actual host errno instead of losing it
+      // in optional VM logging. Never dump a mapping address or contents.
+      const int saved_errno = errno;
+      const int guest_errno = d::err(saved_errno);
+      static std::atomic<unsigned> protect_failures{0};
+      if (protect_failures.fetch_add(1, std::memory_order_relaxed) < 32) {
+        int mappings = -1, limit = -1;
+        if (saved_errno == ENOMEM) {
+          int maps = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+          if (maps >= 0) {
+            char buffer[4096];
+            size_t total = 0;
+            int lines = 0;
+            // Do not turn a failing syscall into an unbounded maps scan.
+            while (total < 16u * 1024u * 1024u) {
+              ssize_t n = read(maps, buffer, sizeof buffer);
+              if (n == 0) { mappings = lines; break; }
+              if (n < 0) break;
+              total += static_cast<size_t>(n);
+              for (ssize_t i = 0; i < n; ++i) if (buffer[i] == '\n') ++lines;
+            }
+            close(maps);
+          }
+          int max = open("/proc/sys/vm/max_map_count", O_RDONLY | O_CLOEXEC);
+          if (max >= 0) {
+            char buffer[32]{};
+            ssize_t n = read(max, buffer, sizeof buffer - 1);
+            close(max);
+            if (n > 0) {
+              int value = 0;
+              bool valid = true;
+              for (ssize_t i = 0; i < n && buffer[i] != '\n'; ++i) {
+                if (buffer[i] < '0' || buffer[i] > '9' || value > 100000000) {
+                  valid = false; break;
+                }
+                value = value * 10 + (buffer[i] - '0');
+              }
+              if (valid && value > 0) limit = value;
+            }
+          }
+        }
+        logf("NETFIX MPROTECT_FAIL pid=%d size=%llu prot=%d host_errno=%d guest_errno=%d mappings=%d limit=%d",
+             proc::self_pid(), (unsigned long long)a[1], prot, saved_errno, guest_errno, mappings, limit);
+      }
+      errno = saved_errno;
+      return outcome(Sys::fail(guest_errno));
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page

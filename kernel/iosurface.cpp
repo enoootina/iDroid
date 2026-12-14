@@ -326,11 +326,12 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
       // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
       // float RGBA surface that SBRendererService asks for, is the same family.
-      if ((props->pixel_format >> 24) == '&') {
-        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
+      Props p = *props;
+      normalize_lossless(p);
+      if ((p.pixel_format >> 24) == '&') {
+        create_failed("unsupported compressed format, retry linear", *props, kIOReturnUnsupported, true);
         return kIOReturnUnsupported;
       }
-      Props p = *props;
       if (!layout(p)) {
         create_failed("no layout", p, kIOReturnBadArgument);
         return kIOReturnBadArgument;

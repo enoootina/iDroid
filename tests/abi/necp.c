@@ -22,7 +22,7 @@
 
 enum { sys_necp_open = 501, sys_necp_client_action = 502 };
 enum {
-  add = 1, remove_ = 2, copy_result = 4, copy_updated = 16, copy_updated_final = 26,
+  add = 1, remove_ = 2, copy_result = 4, copy_route_stats = 11, copy_updated = 16, copy_updated_final = 26,
 };
 enum {
   r_client_id = 1, r_policy = 2, r_interface_index = 5, r_flags = 7, r_interface = 8,
@@ -113,6 +113,17 @@ int main(int argc, char** argv) {
   copy("result, the client, read", fd, copy_result, id, client);
   copy("result, wildcard, read", fd, copy_result, wild, client);
 
+  uint8_t stats[80];
+  memset(stats, 0xa5, sizeof stats);
+  errno = 0;
+  r = necp_action(fd, copy_route_stats, client, 16, stats, sizeof stats);
+  int guard = 1;
+  for (size_t j = 72; j < sizeof stats; ++j) guard &= stats[j] == 0xa5;
+  REC("route statistics", "r=%d errno=%d guard=%d readable=%d", r, r ? errno : 0, guard, readable(fd));
+  errno = 0;
+  r = necp_action(fd, copy_route_stats, client, 16, stats, 71);
+  REC("route statistics short", "r=%d errno=%d", r, r ? errno : 0);
+
   // A second client is unread again, and reading it by its id reads it.
   uint8_t second[16] = {0};
   r = necp_action(fd, add, second, sizeof second, params, sizeof params);
@@ -127,6 +138,9 @@ int main(int argc, char** argv) {
   REC("remove the second", "r=%d errno=%d", r, r ? errno : 0);
   memcpy(id, second, 16);
   copy("result, the removed one", fd, copy_result, id, second);
+  errno = 0;
+  r = necp_action(fd, copy_route_stats, second, 16, stats, sizeof stats);
+  REC("route statistics removed", "r=%d errno=%d", r, r ? errno : 0);
 
   // A third, removed before it is read: the descriptor is not readable for it.
   uint8_t third[16] = {0};

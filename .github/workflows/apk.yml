@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   signing-ready:
-    if: ${{ (github.event_name == 'pull_request' && github.head_ref == 'netfix-stable-candidate' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref_name == 'netfix-stable-candidate') }}
+    if: ${{ (github.event_name == 'pull_request' && (github.head_ref == 'netfix-stable-candidate' || github.head_ref == 'netfix-stability-bundle') && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && (github.ref_name == 'netfix-stable-candidate' || github.ref_name == 'netfix-stability-bundle')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -37,6 +37,7 @@ jobs:
           echo "Permanent signing secrets are present."
   build:
     needs: signing-ready
+    if: ${{ github.head_ref != 'netfix-stability-bundle' && github.ref_name != 'netfix-stability-bundle' }}
     runs-on: xcode-27
     timeout-minutes: 120
     env:
@@ -182,3 +183,139 @@ jobs:
           path: out/
           if-no-files-found: error
 
+
+  # Only the isolated stability candidate can reuse this known, signed payload.
+  # The old APK's source tree and artifact are pinned, and any unexpected
+  # source change fails closed. No old DEX, resources or changed native code.
+  linux-reuse:
+    needs: signing-ready
+    if: ${{ github.repository == 'enoootina/iDroid' && ((github.event_name == 'pull_request' && github.head_ref == 'netfix-stability-bundle' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref_name == 'netfix-stability-bundle')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    env:
+      BASE_SOURCE: 3deb69b7701022ff841d607a6e5217e14510f349
+      BASE_TREE: 11f3d39cf34402d0b714e14983358a525822e1ce
+      NDK_VERSION: 29.0.14206865
+      RVG_COMMITTED_METALLIBS: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Initialize runner paths
+        run: echo "BASE_APK=$RUNNER_TEMP/netfix-base/NetFix-Next-00dc119.apk" >> "$GITHUB_ENV"
+
+      - name: Confirm unchanged reused component sources
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$BASE_SOURCE^{tree}")" = "$BASE_TREE"
+          python3 scripts/reuse-apk-payload.py --check-tree "$BASE_SOURCE" HEAD
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: NetFix-Next-00dc119
+          run-id: 49173904668
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/netfix-base
+
+      - name: Android toolchains
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [ ! -d "$ndk" ]; then "$sdk" "ndk;$NDK_VERSION" >/dev/null; fi
+          if [ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" ]; then "$sdk" "platforms;android-36" >/dev/null; fi
+          if [ ! -d "$ANDROID_HOME/build-tools/36.0.0" ]; then "$sdk" "build-tools;36.0.0" >/dev/null; fi
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+          echo "ANDROID_NDK=$ndk" >> "$GITHUB_ENV"
+          echo "NETFIX_BUILD_TOOLS=$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_ENV"
+
+      - name: Verify the previous signed APK
+        run: |
+          set -euo pipefail
+          cd "$(dirname "$BASE_APK")"
+          sha256sum -c "$(basename "$BASE_APK").sha256"
+          "$NETFIX_BUILD_TOOLS/apksigner" verify --verbose --print-certs "$BASE_APK" > "$RUNNER_TEMP/base-certs.txt"
+          "$NETFIX_BUILD_TOOLS/aapt2" dump badging "$BASE_APK" > "$RUNNER_TEMP/base-badging.txt"
+          grep -q "^package: name='dev.enoootina.netfix.next'" "$RUNNER_TEMP/base-badging.txt"
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Test current firmware migration
+        working-directory: tools/fwprep
+        run: go test ./...
+
+      - name: Rebuild current ikernel
+        run: scripts/build.sh
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu/target
+          key: netfix-linux-rust-gpu-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
+
+      - name: Rebuild GPU runtime, shader compiler and host from pinned sources
+        run: |
+          set -euo pipefail
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/frame_hint_threads_test.cpp -o "$RUNNER_TEMP/frame-hint-threads-test"
+          "$RUNNER_TEMP/frame-hint-threads-test"
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          (
+            cd work/src/reims-vgpu
+            rustup toolchain install
+            rustup target add aarch64-linux-android
+          )
+          # The added patches change Rust implementation only; no wire-header,
+          # guest Metal bundle, or guest driver source is changed.
+          scripts/build-gpu.sh lib host
+          test -s build/gpu/host/lib/libreims_vgpu.so
+          test -s build/gpu/host/bin/reims-vgpu-compile
+          test -s build/gpu/host/bin/gpu-host
+
+      - name: Restore permanent signing key
+        env:
+          KEYSTORE: ${{ secrets.NETFIX_NEXT_KEYSTORE }}
+          NETFIX_KS_PASS: ${{ secrets.NETFIX_NEXT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p build
+          test -n "$KEYSTORE"
+          test -n "$NETFIX_KS_PASS"
+          printf '%s' "$KEYSTORE" | base64 --decode > build/netfix-next.p12
+          keytool -list -storetype PKCS12 -keystore build/netfix-next.p12 -alias netfix -storepass:env NETFIX_KS_PASS >/dev/null
+
+      - name: Rebuild Android app and verify unchanged signed payload
+        env:
+          NETFIX_KS_PASS: ${{ secrets.NETFIX_NEXT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export NETFIX_REUSE_APK="$BASE_APK"
+          scripts/build-apk.sh | tee build/apk.log
+          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          "$NETFIX_BUILD_TOOLS/apksigner" verify --verbose --print-certs build/apk/idroid.apk > "$RUNNER_TEMP/new-certs.txt"
+          "$NETFIX_BUILD_TOOLS/aapt2" dump badging build/apk/idroid.apk > "$RUNNER_TEMP/new-badging.txt"
+          python3 scripts/reuse-apk-payload.py --verify "$BASE_APK" build/apk/idroid.apk "$RUNNER_TEMP"
+          NAME=NetFix-Next-$(git rev-parse --short HEAD)
+          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: Remove signing material
+        if: always()
+        run: rm -f build/netfix-next.p12
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          if-no-files-found: error

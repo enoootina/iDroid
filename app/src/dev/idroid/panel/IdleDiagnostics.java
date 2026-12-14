@@ -130,10 +130,11 @@ final class IdleDiagnostics {
             if (!current(child, generation)) return;
             try (PrintWriter out = new PrintWriter(new FileOutputStream(new File(home, "idle-diagnostics.log")))) {
                 long hz = Os.sysconf(OsConstants._SC_CLK_TCK);
-                out.printf(Locale.ROOT, "NETFIX IDLE version=3 interval_ms=%d hz=%d cpu=survivors_percent_one_core battery=whole_device%n", INTERVAL_MS, hz);
+                out.printf(Locale.ROOT, "NETFIX IDLE version=4 interval_ms=%d hz=%d cpu=survivors_percent_one_core battery=whole_device fps=delivered_not_presented%n", INTERVAL_MS, hz);
                 out.flush();
                 Map<Integer, Entry> prev = readProcesses();
                 long then = SystemClock.elapsedRealtime(), frames = DisplayLink.frames();
+                long panelFrames = DisplayLink.panelFrames();
                 int mediaPid = -1, hotIntervals = 0, mediaDumps = 0;
                 long mediaStart = -1;
                 Map<Integer, IdleCpuSample> oldThreads = new HashMap<>();
@@ -143,6 +144,7 @@ final class IdleDiagnostics {
                     long scanStart = SystemClock.elapsedRealtime();
                     Map<Integer, Entry> next = readProcesses();
                     long now = SystemClock.elapsedRealtime(), newFrames = DisplayLink.frames();
+                    long newPanelFrames = DisplayLink.panelFrames();
                     long elapsed = now - then;
                     TreeMap<String, Long> totals = new TreeMap<>();
                     int matched = 0;
@@ -187,11 +189,15 @@ final class IdleDiagnostics {
                         // Unsupported readings stay unknown.
                     }
                     if (!current(child, generation)) break;
-                    double fps = elapsed > 0 && DisplayLink.LOADED && newFrames >= frames
-                            ? 1000.0 * (newFrames - frames) / elapsed : -1;
+                    double layerFps = DisplayLink.LOADED ? IdleCpuSample.frameRate(frames, newFrames, elapsed) : -1;
+                    double panelFps = IdleCpuSample.frameRate(panelFrames, newPanelFrames, elapsed);
+                    // Do not mistake a failed native relay for a frozen display.
+                    // These count delivered frames, not SurfaceFlinger presents.
+                    double fps = layerFps > 0 ? layerFps : panelFps;
+                    String fpsSource = layerFps > 0 ? "layer" : panelFps > 0 ? "panel" : "none";
                     out.printf(Locale.ROOT,
-                            "NETFIX IDLE sample=%d dt_ms=%d scan_ms=%d owned=%d matched=%d thermal=%d battery_temp_deci_c=%d current_ua=%d voltage_mv=%d plugged=%d display_fps=%.2f%n",
-                            i + 1, elapsed, now - scanStart, next.size(), matched, thermal, temp, current, voltage, plugged, fps);
+                            "NETFIX IDLE sample=%d dt_ms=%d scan_ms=%d owned=%d matched=%d thermal=%d battery_temp_deci_c=%d current_ua=%d voltage_mv=%d plugged=%d display_fps=%.2f layer_fps=%.2f panel_fps=%.2f fps_source=%s%n",
+                            i + 1, elapsed, now - scanStart, next.size(), matched, thermal, temp, current, voltage, plugged, fps, layerFps, panelFps, fpsSource);
                     out.printf(Locale.ROOT, "NETFIX IDLE_MEM available_kib=%d total_kib=%d threshold_kib=%d low_memory=%d new_or_changed=%d lost_or_changed=%d%n",
                             available, total, threshold, lowMemory, next.size() - matched, prev.size() - matched);
                     if (hz > 0 && elapsed > 0) {
@@ -264,6 +270,7 @@ final class IdleDiagnostics {
                     prev = next;
                     then = now;
                     frames = newFrames;
+                    panelFrames = newPanelFrames;
                 }
             }
         } catch (InterruptedException e) {
