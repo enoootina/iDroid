@@ -8,7 +8,7 @@
 set -e
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
-BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
+BT="${NETFIX_BUILD_TOOLS:-$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)}"
 JAR="$SDK/platforms/android-36/android.jar"
 [ -f "$JAR" ] || JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
 O=build/apk
@@ -119,6 +119,11 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
+if [ -n "${NETFIX_REUSE_APK:-}" ]; then
+  # The Linux candidate workflow verifies the base signature, SHA256 and
+  # unchanged component sources before we copy only its immutable payload.
+  python3 scripts/reuse-apk-payload.py --copy "$NETFIX_REUSE_APK" "$O/base.apk"
+else
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
@@ -224,6 +229,7 @@ fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
+fi
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 # NetFix Next is a separate install with a dedicated, user-owned key.
 # Refuse an ephemeral key rather than create an APK that cannot be updated.
