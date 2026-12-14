@@ -79,7 +79,7 @@ the phone's shared ZIP to check the configuration used by that boot.
 
 - Seven initial audio connection refusals are followed by AudioTrack startup;
   they do not prove a persistent audio failure.
-- Three rejected GPU pipelines belong to cameracaptured. Format 546 and the
+- Four rejected GPU pipelines belong to cameracaptured. Format 546 and the
   missing Metal shader features remain unsupported; they are not established
   sign-in blockers. No fabricated GPU success or format replacement is added.
 - The GPU probe log is from December 12. Its final shutdown line is not a crash
