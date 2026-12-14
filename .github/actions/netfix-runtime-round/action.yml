@@ -14,6 +14,7 @@ runs:
   steps:
     - name: Poll and execute the authenticated command
       id: command
+      if: ${{ !cancelled() }}
       shell: bash
       env:
         # The controller alone reads the public repository mailbox. The live

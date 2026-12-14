@@ -15,7 +15,7 @@ on:
 
 concurrency:
   group: netfix-runtime-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -60,6 +60,9 @@ jobs:
           path: source
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Private runtime log retention bounds
+        run: python3 harness/tests/host/netfix_runtime_log_test.py
 
       - name: Verify and retrieve pinned binary artifacts
         timeout-minutes: 5
@@ -242,6 +245,7 @@ jobs:
           fi
 
       - name: Initialize authenticated session
+        id: session_init
         run: |
           "$RUNTIME_PYTHON" harness/scripts/netfix-runtime-session.py init \
             --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
@@ -259,17 +263,9 @@ jobs:
             --output "$RUNTIME_PRIVATE_DIR" --timeout 2400 --min-runtime 300 \
             --panel-port 27042 --open-wifi-settings --hold --trace-auth --audit-acm
 
-      # Background-step outputs are unavailable until wait. Readiness is a
-      # private file written by the supervisor in this same job's workspace.
-      - name: Wait for the guest panel checkpoint
-        timeout-minutes: 16
-        run: |
-          "$RUNTIME_PYTHON" harness/scripts/netfix-runtime-session.py wait-ready \
-            --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
-            --private "$RUNTIME_PRIVATE_DIR" --public "$RUNTIME_PUBLIC_DIR" \
-            --timeout 900
-
       - name: Publish session public key and provenance
+        id: session_bootstrap
+        if: ${{ !cancelled() && steps.session_init.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: netfix-runtime-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap
@@ -280,7 +276,22 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # Background-step outputs are unavailable until wait. Readiness is a
+      # private file written by the supervisor in this same job's workspace.
+      - name: Wait for the guest panel checkpoint
+        id: guest_ready
+        timeout-minutes: 6
+        run: |
+          "$RUNTIME_PYTHON" harness/scripts/netfix-runtime-session.py wait-ready \
+            --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
+            --private "$RUNTIME_PRIVATE_DIR" --public "$RUNTIME_PUBLIC_DIR" \
+            --timeout 300
+
+      # Recovery round after a failed readiness gate: obtain encrypted diagnostics
+      # and stop. The readiness failure still fails the job; later rounds keep
+      # their normal success condition. A controller must inspect the live UI.
       - name: Control round 1
+        if: ${{ !cancelled() && steps.session_bootstrap.outcome == 'success' }}
         id: round_01
         timeout-minutes: 7
         uses: ./harness/.github/actions/netfix-runtime-round
@@ -399,6 +410,7 @@ jobs:
           touch "$IDROID_LOCAL_DIR/runtime-stop"
 
       - name: Wait for guest cleanup
+        if: always()
         wait: guest_runtime
 
       - name: Seal final private diagnostic result

@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import resource
 import select
 import shutil
@@ -39,6 +40,21 @@ FRAME, POWER, SENSOR_RATE = 0x42464449, 0x57504449, 0x52534449
 MAX_PIXELS, MAX_CAPTURES, LOG_LIMIT = 8 * 1024 * 1024, 32, 8 * 1024 * 1024
 PROCESS_NAMES = ("launchd", "backboardd", "SpringBoard", "Preferences",
                  "idroid-installd", "idroid-dns", "akd", "accountsd", "securityd")
+
+# Retain early, finite audit metadata even if a boot loop evicts the ordinary tail.
+# Only the kernel probe's fixed field grammar is eligible; no arbitrary log text.
+_NUM = rb"[0-9]{1,20}"
+ACM_METADATA = re.compile(
+    rb"ACM_AUDIT (?:open host_pid=" + _NUM + rb" (?:type=" + _NUM + rb" mode=unsupported|shape=malformed)"
+    rb"|trap host_pid=" + _NUM + rb" index=" + _NUM + rb" status=unsupported"
+    rb"|request host_pid=" + _NUM + rb" mig=" + _NUM + rb" bytes=" + _NUM +
+    rb" shape=(?:malformed|unparsed) status=unsupported"
+    rb"|method host_pid=" + _NUM + rb" type=" + _NUM + rb" async=[01] selector=" + _NUM +
+    rb" scalar_in=" + _NUM + rb" inline_in=" + _NUM + rb" ool_in=" + _NUM +
+    rb" scalar_out=" + _NUM + rb" inline_out=" + _NUM + rb" ool_out=" + _NUM +
+    rb" refs=" + _NUM + rb" candidate_command=(?:unknown|0x[0-9a-f]{2}) status=unsupported)")
+ACM_BEGIN = b"NETFIX_RETAINED_ACM_METADATA_BEGIN\n"
+ACM_END = b"NETFIX_RETAINED_ACM_METADATA_END\n"
 
 
 def sha256(path):
@@ -64,14 +80,42 @@ class BoundedLog(threading.Thread):
         self.total = self.kept = 0
         self.parts = collections.deque()
         self.failed = False
+        self.audit_records = []
+        self.audit_bytes = 0
+        self.audit_pending = b""
+        self.audit_drop = False
+
+    def retain_audit(self, data):
+        if len(self.audit_records) >= 128:
+            return
+        lines = (self.audit_pending + data).split(b"\n")
+        for line in lines[:-1]:
+            if self.audit_drop:
+                self.audit_drop = False
+                continue
+            if (len(line) <= 512 and ACM_METADATA.fullmatch(line) and
+                    len(self.audit_records) < 128 and
+                    self.audit_bytes + len(line) + 1 <=
+                    min(65536, max(0, self.limit // 4 - len(ACM_BEGIN) - len(ACM_END)))):
+                self.audit_records.append(line + b"\n")
+                self.audit_bytes += len(line) + 1
+        self.audit_pending = lines[-1]
+        if len(self.audit_pending) > 512:
+            self.audit_pending = b""
+            self.audit_drop = True
 
     def flush_private(self):
         # A concurrent controller can collect an atomic bounded tail without
         # seeing a partial write. The containing directory is owner-only.
         temporary = self.path.with_suffix(".tmp")
+        prefix = (ACM_BEGIN + b"".join(self.audit_records) + ACM_END) if self.audit_records else b""
+        discard = max(0, self.kept + len(prefix) - self.limit)
         with temporary.open("wb") as stream:
+            stream.write(prefix)
             for part in self.parts:
-                stream.write(part)
+                skip = min(discard, len(part))
+                discard -= skip
+                stream.write(part[skip:])
         temporary.chmod(0o600)
         temporary.replace(self.path)
 
@@ -86,6 +130,7 @@ class BoundedLog(threading.Thread):
                     data = os.read(fd, 65536)
                     if not data:
                         break
+                    self.retain_audit(data)
                     self.total += len(data)
                     self.kept += len(data)
                     self.parts.append(data)
