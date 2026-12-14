@@ -85,6 +85,8 @@ ALLOWED_CHANGES = {
     "kernel/auth_trace.h",
     "tests/host/auth_trace_test.cpp",
     "docs/netfix-stability-round6.md",
+    "docs/netfix-stability-round7.md",
+    "kernel/tcp_darwin_info.h",
     "gpu/patches/metal2vulkan/0037-Own-inputs-use-two-subpasses-for-single-colour-passe.patch",
     "gpu/patches/metal2vulkan/0038-An-unsigned-integer-narrower-than-its-container-conv.patch",
     "gpu/patches/metal2vulkan/0039-A-threadgroup-past-the-device-s-limit-runs-where-its.patch",

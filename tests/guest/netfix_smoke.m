@@ -972,6 +972,8 @@ int main(int argc,char **argv) {
         int family=account_service("com.apple.familycircle.agent");
         int proxy=account_service("com.apple.networkserviceproxy.fetch-token");
         printf("NETFIX_EXTRA_DEPENDENCIES_LOOKUP transparency=%d family=%d proxy=%d\n",transparency,family,proxy);
+        int kv=account_service("com.apple.kvsd");
+        printf("NETFIX_KV_SYNC_LOOKUP %s\n",kv?"PASS":"UNVERIFIED");
         int services=ak && aa && setup && push && adid;
         int web=https(@"https://www.icloud.com/",NO);
         puts("NETFIX phase=auth-deep-diagnostics");

@@ -55,6 +55,7 @@ uint64_t semaphore_signal(uint32_t name, bool all);
 // timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
 int semaphore_waiters(uint32_t name);  // deterministic host regression synchronization
+int receive_waiters(uint32_t name);    // deterministic host receive regression synchronization
 
 // Mach eventlinks: a pair of ends, a send right to each in the caller's space.
 void eventlink_create(uint32_t names[2]);
@@ -93,6 +94,7 @@ enum : uint32_t {
   MACH_RCV_TIMED_OUT = 0x10004003,
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
+  MACH_RCV_PORT_CHANGED = 0x10004006,
   MACH_RCV_INVALID_DATA = 0x10004008,
   MACH_RCV_PORT_DIED = 0x10004009,
 };

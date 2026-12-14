@@ -256,12 +256,46 @@ static void receive_regressions() {
   check(started == 0, "start blocked receiver");
   if (started == 0) {
     for (unsigned i = 0; i < 1000 && !wait.entered.load(std::memory_order_acquire); ++i) usleep(1000);
-    // Give the receiver a scheduling interval to enter the bounded futex wait.
-    usleep(100000);
+    for (unsigned i=0;i<1000 && ipc::receive_waiters(wait.port)<=0;++i) usleep(1000);
+    check(ipc::receive_waiters(wait.port)>0,"receiver actually blocked");
     check(ipc::port_destruct(wait.port, 0, 0) == 0, "destroy blocked receive right");
     pthread_join(th, nullptr);
     check(wait.result == ipc::MACH_RCV_PORT_DIED, "blocked receive reports port death");
   } else ipc::port_destruct(wait.port, 0, 0);
+
+  // Transfer a receive right in a complex message while another thread
+  // is blocked. The object survives; a waiter must restart, not report
+  // its death or sleep until timeout.
+  Wait transfer{ipc::port_allocate(1)};
+  uint32_t relay=ipc::port_allocate(1);
+  started=pthread_create(&th,nullptr,[](void* opaque)->void* {
+    auto* w=static_cast<Wait*>(opaque);
+    uint8_t buf[128]{};
+    trap::Ctx c{};
+    ipc::MsgArgs b{};
+    b.options=2|0x100; b.rcv_name=w->port; b.rcv_size=sizeof buf;
+    b.timeout_ms=2000; b.buf=reinterpret_cast<uint64_t>(buf);
+    w->result=ipc::mach_msg(c,b);
+    return nullptr;
+  },&transfer);
+  check(started==0,"start receiver before transfer");
+  if (started==0) {
+    for (unsigned i=0;i<1000&&ipc::receive_waiters(transfer.port)<=0;++i) usleep(1000);
+    check(ipc::receive_waiters(transfer.port)>0,"transfer receiver actually blocked");
+    uint32_t packet[10]={0x80000000u|20u,40,relay,0,0,0x7373,1,transfer.port,0,16u<<16};
+    ipc::MsgArgs m{};
+    m.options=1; m.bits=packet[0]; m.remote=relay; m.send_size=sizeof packet; m.id=packet[5];
+    m.buf=reinterpret_cast<uint64_t>(packet);
+    check(ipc::mach_msg(ctx,m)==ipc::MACH_MSG_SUCCESS,"move live receive right");
+    pthread_join(th,nullptr);
+    check(transfer.result==ipc::MACH_RCV_PORT_CHANGED,"transfer wakes with PORT_CHANGED");
+    uint32_t received[32]{};
+    uint32_t bytes=0;
+    auto status=ipc::receive_into(relay,2,reinterpret_cast<uint64_t>(received),sizeof received,&bytes);
+    check(status==ipc::MACH_MSG_SUCCESS&&received[6]==1&&received[7]!=0,"receive right still live");
+    if (status==ipc::MACH_MSG_SUCCESS && received[7]) ipc::port_destruct(received[7],0,0);
+  } else ipc::port_destruct(transfer.port,0,0);
+  ipc::port_destruct(relay,0,0);
 }
 
 static void destination_regressions() {

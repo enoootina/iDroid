@@ -103,6 +103,7 @@ struct Port {
   bool interest_queued;       // a callback waits unread at the wake port: it says it all
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
   int32_t last_receiver_pid;  // diagnostic only, valid while this generation remains
+  uint32_t receive_epoch;     // changes when the receive right is moved, not on message arrival
   Msg* head;
   Msg* tail;
   uint32_t count;
@@ -804,6 +805,8 @@ void kill_port(uint32_t id, bool wake_self) {
       leave_sets(id);
       p.recv_task = -1;
       p.hook_task = -1;
+      ++p.receive_epoch;
+      wake(id);  // the port remains live, but its previous receivers must restart
       Msg* m = shm::make<Msg>();
       m->id = 69;
       m->bits = 0x80000000u;
@@ -962,7 +965,11 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
       if (!e->recv) return false;
       e->recv = false;
       ILOG(kLoad, "ipc: receive right of port %u leaves task %d (name %#x)", id, p.recv_task, name);
+      leave_sets(id);
       p.recv_task = -1;
+      p.hook_task = -1;
+      ++p.receive_epoch;
+      wake(id);  // XNU ipc_mqueue_changed: wake blocked receivers, including transfer back to self
       if (!e->send_urefs && !e->sonce) free_name(name);
       *right_out = R_RECEIVE;
       break;
@@ -1361,7 +1368,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
   // A blocked receiver owns a reference to the original port object in XNU.
   // Names in this implementation can be reused; do not re-resolve a recycled
   // name to an unrelated port after wakeup.
-  uint32_t wait_id = 0, wait_gen = 0;
+  uint32_t wait_id = 0, wait_gen = 0, wait_epoch = 0;
   struct timespec deadline{};
   if (timeout_ms > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -1378,10 +1385,13 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       IpcHold h;
       if (wait_id) {
         Port& original = g->ports[wait_id];
-        if (!original.used || !original.alive || original.gen != wait_gen ||
-            original.recv_task != g_task) {
+        if (!original.used || !original.alive || original.gen != wait_gen) {
           if (issue) issue->reason = "port-died-during-wait";
           return MACH_RCV_PORT_DIED;
+        }
+        if (original.receive_epoch != wait_epoch || original.recv_task != g_task) {
+          if (issue) issue->reason = "receive-right-moved";
+          return MACH_RCV_PORT_CHANGED;
         }
         // Resolve the original object in our space (not the old name).
         const uint32_t idx = rev(g_task)[wait_id];
@@ -1481,6 +1491,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
         wait_id = e->port;
         wait_gen = waitp.gen;
+        wait_epoch = waitp.receive_epoch;
         waitp_ptr = &waitp;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
@@ -1504,8 +1515,15 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         return MACH_RCV_TIMED_OUT;
       }
     }
-    shm::wait(&waitp_ptr->seq, seq, left);
+    bool interrupted = false;
+    shm::wait(&waitp_ptr->seq, seq, left, &interrupted);
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+    // Without MACH_RCV_INTERRUPT a caller expects the receive to restart.
+    // If a message or ownership change raced with a signal, inspect that
+    // change on the next iteration rather than swallowing it.
+    if (interrupted && (options & 0x400) &&
+        waitp_ptr->seq.load(std::memory_order_acquire) == seq)
+      return MACH_RCV_INTERRUPTED;
   }
 }
 
@@ -2017,6 +2035,13 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
     // after the interruption is for the other waiters.
     if (interrupted && p->seq.load(std::memory_order_acquire) == seq) return 14;  // KERN_ABORTED
   }
+}
+
+int receive_waiters(uint32_t name) {
+  IpcHold h;
+  const Entry* e=entry(name);
+  if (!e || (!e->recv && !e->pset) || !port_alive(e->port,e->port_gen)) return -1;
+  return static_cast<int>(g->ports[e->port].waiters.load(std::memory_order_relaxed));
 }
 
 int semaphore_waiters(uint32_t name) {

@@ -42,9 +42,11 @@ int main() {
     auto found=role_for_path(path);
     check(found && !strcmp(found,role),"extra-service-role");
   }
-  const char service[]="com.apple.networkserviceproxy.fetch-token";
-  auto extra=dependency(service,sizeof service);
+  const char proxy_service[]="com.apple.networkserviceproxy.fetch-token";
+  auto extra=dependency(proxy_service,sizeof proxy_service);
   check(extra && !strcmp(extra,"networkproxy"),"proxy-dependency");
+  const char kv_service[]="com.apple.kvsd";
+  check(dependency(kv_service,sizeof kv_service) && !strcmp(dependency(kv_service,sizeof kv_service),"kv-sync"),"kv-sync-dependency");
   std::string large(4096,'x');
   large += "com.apple.cdp";
   check(!dependency(large.data(),large.size()),"bounded-input");

@@ -34,6 +34,7 @@ inline const char* role_for_path(std::string_view p) {
     {"identityservicesd", "identityservicesd"},
     {"transparencyd", "transparencyd"}, {"familycircled", "familycircled"},
     {"networkserviceproxy", "networkserviceproxy"}, {"amsengagementd", "amsengagementd"},
+    {"syncdefaultsd", "syncdefaultsd"}, {"kvsd", "syncdefaultsd"},
     {"com.apple.WebKit.Networking", "webkit-networking"},
     {"Networking", "webkit-networking"}, {"idroid-dns", "dns"}
   };
@@ -62,7 +63,8 @@ inline const char* dependency(const void* data, size_t size) {
     {"com.apple.cloudd", "cloud"}, {"com.apple.securityd", "security"},
     {"com.apple.trustd", "trust"}, {"com.apple.nsurlsessiond", "urlsession"},
     {"com.apple.transparencyd", "transparency"}, {"com.apple.familycircle", "family"},
-    {"com.apple.networkserviceproxy", "networkproxy"}, {"com.apple.xpc.amsengagementd", "engagement"}
+    {"com.apple.networkserviceproxy", "networkproxy"}, {"com.apple.xpc.amsengagementd", "engagement"},
+    {"com.apple.kvsd", "kv-sync"}, {"com.apple.syncdefaultsd", "kv-sync"}
   };
   for (const auto& f : families)
     if (v.find(f.prefix) != std::string_view::npos) return f.label;

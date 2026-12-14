@@ -1283,8 +1283,11 @@ Sys necp_socket_option(int fd,int opt,const uint64_t* a,bool get) {
     // SO_TC_BE, BK_SYS, BK, RD, OAM, AV, RV, VI, VO, CTL. Host
     // SO_PRIORITY is only a coarse queueing analogue, never a new network
     // entitlement or a promise of carrier QoS.
-    if (value<0 || value>900 || value%100) return Sys::fail(d::EINVAL_);
-    const int priority=value==0?0:value<=200?1:std::min(6,value/100-1);
+    // XNU also accepts NET_SERVICE_TYPE + SO_TC_NET_SERVICE_OFFSET.
+    constexpr int service_class[]={0,100,10002,700,800,600,500,400,300};
+    if (value>=10000 && value<=10008) value=service_class[value-10000];
+    if (value!=10002 && (value<0 || value>900 || value%100)) return Sys::fail(d::EINVAL_);
+    const int priority=value==10002?5:value==0?0:value<=200?1:std::min(6,value/100-1);
     if (setsockopt(fd,SOL_SOCKET,SO_PRIORITY,&priority,sizeof priority)<0)
       return Sys::fail(d::err(errno));
   }

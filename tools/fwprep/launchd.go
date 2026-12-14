@@ -17,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-service-deps6\n"
+const launchdPruneVersion = "p1-2-v12-netfix-socket-deps7\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -156,7 +156,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.cmfsyncagent",
 
 	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
-	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
 	"com.apple.ind",
 	"com.apple.ndoagent",
@@ -306,6 +305,9 @@ var launchdReenabledLabels = []string{
 	"com.apple.familycircled",
 	"com.apple.transparencyd",
 	"com.apple.networkserviceproxy",
+	// Actual com.apple.kvsd lookups in db377d5/6a9d19e. Restore the
+	// original key-value sync job on demand; never change its account state.
+	"com.apple.syncdefaultsd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -708,6 +710,9 @@ func reportNetFixAccountJobs(root string) {
 		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
 		"com.apple.jetpackassetd", "com.apple.accountsd", "com.apple.securityd",
 		"com.apple.trustd", "com.apple.nsurlsessiond", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
+		"com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd", "com.apple.cloudd",
+		"com.apple.amsengagementd", "com.apple.familycircled", "com.apple.transparencyd",
+		"com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
 		"com.apple.chronod", "com.apple.dasd", "com.apple.assistantd",
 		"com.apple.siriactionsd", "com.apple.linkd",
 	} {
