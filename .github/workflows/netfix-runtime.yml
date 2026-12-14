@@ -409,8 +409,9 @@ jobs:
           mkdir -p "$IDROID_LOCAL_DIR"
           touch "$IDROID_LOCAL_DIR/runtime-stop"
 
+      # wait always runs; unlike run/uses steps it rejects an if conditional.
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepswait
       - name: Wait for guest cleanup
-        if: always()
         wait: guest_runtime
 
       - name: Seal final private diagnostic result
