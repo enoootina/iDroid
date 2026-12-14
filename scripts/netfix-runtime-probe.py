@@ -53,6 +53,20 @@ ACM_METADATA = re.compile(
     rb" scalar_in=" + _NUM + rb" inline_in=" + _NUM + rb" ool_in=" + _NUM +
     rb" scalar_out=" + _NUM + rb" inline_out=" + _NUM + rb" ool_out=" + _NUM +
     rb" refs=" + _NUM + rb" candidate_command=(?:unknown|0x[0-9a-f]{2}) status=unsupported)")
+# The experiment logs only the fixed result codes emitted by its empty-context
+# bridge. No arbitrary hex value, header byte, handle, or extra field is retained.
+_ACM_FAILURE = rb"0xe00002(?:bc|be|c1|c2|c7|f0)"
+ACM_CONTEXT_METADATA = re.compile(
+    rb"ACM_CONTEXT_EXPERIMENT (?:open host_pid=" + _NUM +
+    rb" (?:type=" + _NUM + rb" mode=empty-context-experiment|shape=malformed)"
+    rb"|trap host_pid=" + _NUM + rb" index=" + _NUM + rb" status=unsupported"
+    rb"|request host_pid=" + _NUM + rb" mig=" + _NUM + rb" bytes=" + _NUM +
+    rb" shape=(?:malformed|unparsed) status=rejected result=" + _ACM_FAILURE +
+    rb"|method host_pid=" + _NUM + rb" type=" + _NUM + rb" async=[01] selector=" + _NUM +
+    rb" scalar_in=" + _NUM + rb" inline_in=" + _NUM + rb" ool_in=" + _NUM +
+    rb" scalar_out=" + _NUM + rb" inline_out=" + _NUM + rb" ool_out=" + _NUM +
+    rb" refs=" + _NUM + rb" candidate_command=(?:unknown|0x[0-9a-f]{2}) "
+    rb"(?:status=empty-context-only result=0|status=rejected result=" + _ACM_FAILURE + rb"))")
 ACM_BEGIN = b"NETFIX_RETAINED_ACM_METADATA_BEGIN\n"
 ACM_END = b"NETFIX_RETAINED_ACM_METADATA_END\n"
 
@@ -93,7 +107,7 @@ class BoundedLog(threading.Thread):
             if self.audit_drop:
                 self.audit_drop = False
                 continue
-            if (len(line) <= 512 and ACM_METADATA.fullmatch(line) and
+            if (len(line) <= 512 and (ACM_METADATA.fullmatch(line) or ACM_CONTEXT_METADATA.fullmatch(line)) and
                     len(self.audit_records) < 128 and
                     self.audit_bytes + len(line) + 1 <=
                     min(65536, max(0, self.limit // 4 - len(ACM_BEGIN) - len(ACM_END)))):
@@ -334,8 +348,11 @@ def main():
                         help="keep this private runtime alive until WORK/runtime-stop or the deadline")
     parser.add_argument("--trace-auth", action="store_true",
                         help="retain AuthKit dependency stderr only in the private bounded log")
-    parser.add_argument("--audit-acm", action="store_true",
-                        help="enable the pinned diagnostic kernel's rejecting ACM interface")
+    acm_mode = parser.add_mutually_exclusive_group()
+    acm_mode.add_argument("--audit-acm", action="store_true",
+                          help="enable the pinned diagnostic kernel's rejecting ACM interface")
+    acm_mode.add_argument("--experimental-acm-context", action="store_true",
+                          help="test the pinned empty-context hypothesis without credentials")
     args = parser.parse_args()
     if not (60 <= args.timeout <= 3600 and 0 <= args.min_runtime <= args.timeout and 1024 <= args.panel_port < 65535):
         parser.error("invalid runtime bound or panel port")
@@ -357,6 +374,7 @@ def main():
     report = {"schema": 1, "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "mode": "full-launchd-cpu", "captures": [], "network": host_network(),
               "acm_audit_only": args.audit_acm,
+              "acm_empty_context_experiment": args.experimental_acm_context,
               "verdicts": {"BOOT": "NOT_STARTED", "PANEL": "NOT_CAPTURED", "HOME_SIGNAL": "NOT_OBSERVED",
                            "SETTINGS_REQUEST": "NOT_RUN", "SETTINGS_PROCESS": "NOT_OBSERVED",
                            "UI_VISUAL": "NOT_VERIFIED", "SIGNIN": "NOT_RUN", "CLEANUP": "NOT_NEEDED"}}
@@ -404,6 +422,8 @@ def main():
                        "--guest-env", "OS_ACTIVITY_DT_MODE=1"]
         if args.audit_acm:
             options.append("--audit-acm")
+        if args.experimental_acm_context:
+            options.append("--experimental-acm-context")
         proc = subprocess.Popen([str(kernel), "--root", str(root), "--panel-port", str(args.panel_port),
                                  *options, "/sbin/launchd"], cwd=work,
                                 env=child_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

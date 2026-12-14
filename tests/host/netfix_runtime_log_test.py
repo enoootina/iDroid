@@ -19,6 +19,27 @@ OPEN = b"ACM_AUDIT open host_pid=123 type=0 mode=unsupported"
 
 
 class PrivateLogTest(unittest.TestCase):
+    def test_experiment_retains_only_fixed_results_without_handles(self):
+        method = METHOD.replace(b"ACM_AUDIT", b"ACM_CONTEXT_EXPERIMENT").replace(
+            b"candidate_command=0x34 status=unsupported",
+            b"candidate_command=0x24 status=empty-context-only result=0")
+        rejected = method.replace(b"status=empty-context-only result=0",
+                                  b"status=rejected result=0xe00002c7")
+        records = [method, rejected,
+                   b"ACM_CONTEXT_EXPERIMENT open host_pid=123 type=0 mode=empty-context-experiment",
+                   b"ACM_CONTEXT_EXPERIMENT open host_pid=123 shape=malformed",
+                   b"ACM_CONTEXT_EXPERIMENT trap host_pid=123 index=0 status=unsupported",
+                   b"ACM_CONTEXT_EXPERIMENT request host_pid=123 mig=2865 bytes=1 shape=malformed status=rejected result=0xe00002c2"]
+        log = PROBE.BoundedLog(None, pathlib.Path("unused"), limit=16384)
+        for record in records:
+            log.retain_audit(record + b"\n")
+        for invalid in (method + b" handle=PRIVATE_SENTINEL",
+                        rejected.replace(b"0xe00002c7", b"0x12345678"),
+                        rejected.replace(b"status=rejected", b"status=empty-context-only"),
+                        method.replace(b"result=0", b"result=0x0")):
+            log.retain_audit(invalid + b"\n")
+        self.assertEqual(log.audit_records, [record + b"\n" for record in records])
+
     def test_fragmented_record_and_ineligible_input(self):
         log = PROBE.BoundedLog(None, pathlib.Path("unused"), limit=4096)
         log.retain_audit(METHOD[:30])

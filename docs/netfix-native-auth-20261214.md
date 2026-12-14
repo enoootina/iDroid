@@ -158,3 +158,25 @@ is not established. Bootstrap publication was moved before readiness to permit
 an encrypted recovery round. A subsequent harness revision initially failed
 workflow validation because `wait` does not accept `if`; the minimal correction
 preserved its documented unconditional cleanup behavior before the run above.
+
+## Corrected command observation
+
+[Run 49388388060](https://github.com/enoootina/iDroid/actions/runs/49388388060)
+used source `c9656d11f7c0bd515e6d04e604852e777276eadd` and harness
+`7f0086449d2757f98af974f80693cfe3445c5f91`. The native UI again reached the manual
+Apple Account form without entering credentials. Its corrected bounded metadata
+identified ten selector-0 requests with command byte **0x24**, inline input8,
+inline output capacity21, and no scalar or OOL buffers. The request header matched
+the candidate `DRCS` marker. Values at header offsets5–7 were not recorded.
+
+Other observed request shapes included candidate0x19 (inline12/capacity128) and
+candidate0x1a (inline16/OOL output capacity8192), plus selector2 with one scalar
+output. These observations do not establish the semantics of response fields.
+The private final log still contains `ACMContextCreate failed: -536870201`
+(line81528), the CTK/LAContext key failure (line81604), and ADI provisioning
+failure (line82431). The endpoint still rejected every method.
+
+All three control batches completed; the independently decrypted final result
+reported **cleanup PASS**, with no unfinished sequence. This trace confirms the
+specific request to target in an isolated empty-context experiment. It does not
+establish successful sign-in, a working credential, or an APK fix.
