@@ -76,7 +76,7 @@ struct Knote {
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
   uint64_t deferred_stream;  // cookie of a fresh Internet stream, not yet connected/listening
-  bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
+  uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
@@ -313,18 +313,27 @@ void set_sock_connecting(int fd, bool v) {
 
 bool is_sock_connecting(int fd) {
   if (fd < 0) return false;
-  if (fd < kSockBits) return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
+  if (fd < kSockBits && (g_sock_connecting[fd >> 6] & (1ull << (fd & 63)))) return true;
+  // An accepted, inherited or duplicated connected socket needs no local connect.
   sockaddr_storage ss{};
   socklen_t len = sizeof ss;
   return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
 }
 
+// Backport tiann/iDroid #1350 (TangYuanqing, 21b3c049ec): a peer FIN closes
+// only the read side. These are Darwin's private EVFILT_SOCK state flags.
+constexpr uint32_t kReadClosed = 0x2, kWriteClosed = 0x4, kConnected = 0x800, kDisconnected = 0x1000;
+
 uint32_t epoll_events(const Knote& k) {
   if (k.kev.filter == EVFILT_READ) return EPOLLIN | EPOLLRDHUP;
   if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
   if (k.kev.filter == EVFILT_SOCK) {
-    if (!k.sock_connected) return EPOLLOUT;
-    return (k.kev.fflags & 0x1000) ? EPOLLRDHUP : 0;
+    if (k.sock_state & kDisconnected) return 0;
+    uint32_t events = (k.sock_state & kConnected) ? 0 : EPOLLOUT;
+    if (k.kev.fflags & ~k.sock_state & kReadClosed) events |= EPOLLRDHUP;
+    if (events) return events;
+    // RDHUP remains set after FIN. Watch for a full close without spinning.
+    return (k.kev.fflags & (kDisconnected | kWriteClosed)) ? EPOLLHUP : 0;
   }
   return 0;
 }
@@ -374,17 +383,18 @@ void* epoll_main(void*) {
         if (!(events & (ready | EPOLLERR | EPOLLHUP))) continue;
         k.in_epoll = false;
         if (k.kev.filter == EVFILT_SOCK) {
-          if (!k.sock_connected) {
-            bool failed = (events & (EPOLLERR | EPOLLHUP)) != 0;
-            k.fired = failed ? 0x1000 : 0x800;  // disconnected / connected
-            if (!failed) k.sock_connected = true;
-            if (!(k.kev.fflags & k.fired)) {
-              if (!failed && (k.kev.fflags & 0x1000)) k.in_epoll = true;
-              continue;
-            }
-          } else {
-            k.fired = 0x1000;  // disconnected
-            if (!(k.kev.fflags & k.fired)) continue;
+          // A response and FIN may arrive together; queued bytes remain readable
+          // and the other half can still write. Never consume the guest's SO_ERROR.
+          uint32_t previous = k.sock_state;
+          if (events & (EPOLLERR | EPOLLHUP)) k.sock_state = kDisconnected | kReadClosed | kWriteClosed;
+          else {
+            k.sock_state |= kConnected;
+            if (events & EPOLLRDHUP) k.sock_state |= kReadClosed;
+          }
+          // A newly asserted flag delivers all requested current levels.
+          if (!(k.sock_state & ~previous & k.kev.fflags)) {
+            k.in_epoll = epoll_events(k) != 0;
+            continue;
           }
         } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
           k.kev.flags |= EV_EOF;
@@ -815,7 +825,18 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_ADD) {
     k.kev.udata = c.udata;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
-    if (c.filter == EVFILT_SOCK) k.kev.fflags = c.fflags;
+    if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
+      // Re-enabling an unchanged watch must not replay FIN. Adding a subscription
+      // to an already asserted level must deliver it without another epoll edge.
+      uint32_t added = c.fflags & ~k.kev.fflags;
+      k.kev.fflags = c.fflags;
+      if (!(k.sock_state & c.fflags)) k.active = false;
+      if (added & k.sock_state) k.active = true;
+      if (k.in_epoll) {
+        k.in_epoll = !k.active && epoll_events(k) != 0;
+        update_epoll(static_cast<int>(c.ident));
+      }
+    }
     if (c.filter == EVFILT_MACHPORT) {
       k.kev.fflags = c.fflags;
       k.kev.ext[0] = c.ext[0];
@@ -840,10 +861,10 @@ int apply(int kq, const Kev& c) {
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
-  if (c.flags & EV_ENABLE) {
+  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
     k.enabled = true;
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
-        (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
+        (k.kev.filter == EVFILT_SOCK && !k.active && is_sock_connecting(static_cast<int>(k.kev.ident))))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
@@ -898,7 +919,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       k.active = false;
       break;
     case EVFILT_SOCK:
-      out->fflags = k.fired;
+      out->fflags = k.sock_state & k.kev.fflags;
+      out->data = (k.sock_state & kDisconnected) ? 2 : 1;
       k.active = false;
       break;
     case EVFILT_USER:

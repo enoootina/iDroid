@@ -230,6 +230,48 @@ static void receive_regressions() {
         "discard never copies body or writes beyond header and trailer");
   check(ipc::receive_into(set, 2, reinterpret_cast<uint64_t>(retry), sizeof retry, &got)
         == ipc::MACH_RCV_TIMED_OUT, "discard consumes exactly once");
+
+  // XNU's error reply still delivers its minimal header when only part of
+  // the requested trailer fits. A capacity shorter than the header remains
+  // invalid. Check byte boundaries, including a partial trailer-size word.
+  struct ErrorCapacity { uint32_t cap, options; };
+  constexpr ErrorCapacity error_capacities[] = {
+      {24, 2}, {28, 2}, {31, 2}, {32, 2}, {44, 2 | (3u << 24)}};
+  for (const auto sample : error_capacities) {
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "short error trailer send");
+    alignas(uint32_t) uint8_t limited[64];
+    memset(limited, 0xa5, sizeof limited);
+    got = 0;
+    r = ipc::receive_into(set, sample.options, reinterpret_cast<uint64_t>(limited), sample.cap, &got);
+    uint32_t header[6];
+    memcpy(header, limited, sizeof header);
+    check(r == ipc::MACH_RCV_TOO_LARGE && got == sizeof header &&
+          header[1] == sizeof header && header[2] == 0 &&
+          header[3] == port && header[5] == sent[5],
+          "short error trailer preserves the minimal header and status");
+    bool bounded = true;
+    for (unsigned i = sample.cap; i < sizeof limited; ++i)
+      bounded &= limited[i] == 0xa5;
+    check(bounded, "short error trailer does not overrun its capacity");
+    if (sample.cap >= 32) {
+      uint32_t length;
+      memcpy(&length, limited + 28, sizeof length);
+      check(length == ipc::receive_trailer_size(sample.options),
+            "short error trailer retains the requested trailer length");
+    }
+    check(ipc::receive_into(set, 2, reinterpret_cast<uint64_t>(retry), sizeof retry, &got)
+          == ipc::MACH_RCV_TIMED_OUT, "short error trailer consumes exactly once");
+  }
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "short error header send");
+  memset(error_buf, 0xa5, sizeof error_buf);
+  got = 0;
+  r = ipc::receive_into(set, 2, reinterpret_cast<uint64_t>(error_buf), 23, &got);
+  bool unchanged = true;
+  for (auto word : error_buf) unchanged &= word == 0xa5a5a5a5u;
+  check(r == ipc::MACH_RCV_INVALID_DATA && got == 0 && unchanged,
+        "short error header remains invalid without touching the buffer");
+  check(ipc::receive_into(set, 2, reinterpret_cast<uint64_t>(retry), sizeof retry, &got)
+        == ipc::MACH_RCV_TIMED_OUT, "short error header consumes exactly once");
   ipc::port_mod_refs(set, 3, -1);
   ipc::port_destruct(port, 0, 0);
 

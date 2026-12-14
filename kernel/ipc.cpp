@@ -1383,8 +1383,12 @@ uint32_t ready_port(uint32_t name, bool* bad) {
 // message body, account state or raw buffer.
 struct ReceiveIssue {
   const char* reason = "none";
+  const char* kind = "none";
+  uint32_t message_id = 0;
+  int32_t sender_pid = -1;
   uint32_t message_size = 0;
   uint32_t trailer = 0;
+  bool via_set = false;
 };
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
                  uint32_t* out_size, ReceiveIssue* issue = nullptr) {
@@ -1448,8 +1452,13 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (need > cap) {
           if (issue) {
             issue->reason = (options & 0x4) ? "large-queued" : "large-discarded";
+            issue->kind = p.kind == Kind::kTimer ? "timer" :
+                p.kind == Kind::kKobj ? "kobject" : "port";
+            issue->message_id = m->id;
+            issue->sender_pid = m->sender_pid;
             issue->message_size = message_size;
             issue->trailer = trailer;
+            issue->via_set = e->pset;
           }
           if (options & 0x4 /*MACH_RCV_LARGE*/) {
             // XNU mach_msg_receive_too_large reports the message proper in
@@ -1494,9 +1503,16 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
             drop_send(id);
           }
           destroy_msg(m);
-          if (cap < sizeof(header) + trailer) return MACH_RCV_INVALID_DATA;
+          // XNU ipc_kmsg_put_to_user rejects a buffer shorter than the
+          // minimal header, but clips its trailer to the remaining space.
+          // Preserve TOO_LARGE when that header fits; never write outside
+          // the caller's capacity. The trailer's length field still names
+          // the requested format, even when only a prefix is delivered.
+          if (cap < sizeof(header)) return MACH_RCV_INVALID_DATA;
+          const uint32_t trailer_capacity = cap - sizeof(header);
+          const uint32_t copied_trailer = trailer < trailer_capacity ? trailer : trailer_capacity;
           memcpy(buf, header, sizeof(header));
-          memcpy(buf + sizeof(header), error_trailer, trailer);
+          memcpy(buf + sizeof(header), error_trailer, copied_trailer);
           *out_size = sizeof(header);
           return MACH_RCV_TOO_LARGE;
         }
@@ -2878,14 +2894,18 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (result == MACH_RCV_INVALID_NAME || result == MACH_RCV_PORT_DIED ||
         result == MACH_RCV_PORT_CHANGED || result == MACH_RCV_TOO_LARGE) {
       if (const char* role = auth_trace::active()) {
-        // Separate budget: a burst of normal trace events cannot hide the
-        // actual receive-right or buffer failure. No credentials or port names.
-        static std::atomic<unsigned> samples{0};
+        // A size probe deliberately leaves the message queued and often
+        // succeeds on retry. It must not consume the budget for a later
+        // discarded message or lost receive right. No credentials or names.
+        static std::atomic<unsigned> probe_samples{0}, failure_samples{0};
+        auto& samples = result == MACH_RCV_TOO_LARGE && (a.options & 0x4) ?
+            probe_samples : failure_samples;
         if (samples.fetch_add(1, std::memory_order_relaxed) < 128)
-          logf("NETFIX AUTH_RCV_FAIL role=%s pid=%d status=%llu reason=%s capacity=%u message_size=%u trailer=%u large=%u",
+          logf("NETFIX AUTH_RCV_FAIL role=%s pid=%d status=%llu reason=%s capacity=%u message_size=%u trailer=%u large=%u kind=%s message_id=%u sender_pid=%d via_set=%u",
                role, auth_trace::g_pid.load(std::memory_order_relaxed),
                static_cast<unsigned long long>(result), issue.reason, a.rcv_size,
-               issue.message_size, issue.trailer, unsigned((a.options & 0x4) != 0));
+               issue.message_size, issue.trailer, unsigned((a.options & 0x4) != 0),
+               issue.kind, issue.message_id, issue.sender_pid, unsigned(issue.via_set));
       }
     }
     if (result && result != MACH_RCV_INTERRUPTED &&

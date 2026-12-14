@@ -264,6 +264,19 @@ def main():
     doc = plistlib.loads(original)
     jobs = doc["LaunchDaemons"]
     labels = {job.get("Label") for job in jobs.values() if isinstance(job, dict)}
+    original_jobs = plistlib.loads(cache.with_name("launchd.plist.orig").read_bytes())["LaunchDaemons"]
+    # A launchd Label is not a Mach service name. The phone's previous build
+    # kept a similarly named job while the requested service remained pruned.
+    index_service = "com.apple.spotlight.IndexAgent"
+    index_owners = [(key, job) for key, job in original_jobs.items()
+                    if isinstance(job, dict) and isinstance(job.get("MachServices"), dict)
+                    and index_service in job["MachServices"]]
+    if len(index_owners) != 1:
+        raise SystemExit("NETFIX missing or ambiguous original IndexAgent owner")
+    index_key, index_original = index_owners[0]
+    index_owner = index_original.get("Label")
+    if not isinstance(index_owner, str) or not re.fullmatch(r"com\.apple\.[A-Za-z0-9._-]{1,150}", index_owner):
+        raise SystemExit("NETFIX invalid original IndexAgent owner")
     required = {"dev.idroid.dns", "com.apple.configd", "com.apple.akd",
                 "com.apple.appleaccountd", "com.apple.appleidsetupd",
                 "com.apple.amsaccountsd", "com.apple.appstored",
@@ -271,7 +284,7 @@ def main():
                 "com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
                 "com.apple.cloudd", "com.apple.amsengagementd",
                 "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
-                "com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.StatusKitAgent"}
+                "com.apple.biomed", "com.apple.StatusKitAgent", index_owner}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -291,20 +304,24 @@ def main():
         "com.apple.networkserviceproxy": "com.apple.networkserviceproxy.fetch-token",
         "com.apple.syncdefaultsd": "com.apple.kvsd",
         "com.apple.biomed": "com.apple.biome.access.user",
-        "com.apple.spotlight.IndexAgent": "com.apple.spotlight.IndexAgent",
         "com.apple.StatusKitAgent": "com.apple.StatusKit.publish",
     }
     by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
     for label, name in account_services.items():
         if name not in by_label[label].get("MachServices", {}):
             raise SystemExit("NETFIX missing firmware service: " + name)
+    expected_index = {k: v for k, v in index_original.items()
+                      if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+    if jobs.get(index_key) != expected_index:
+        raise SystemExit("NETFIX IndexAgent owner differs from on-demand original")
+    print(f"NETFIX_INDEX_SERVICE_CONFIG PASS owner={index_owner}", flush=True)
+    account_service_names = set(account_services.values()) | {index_service}
     catalog = dict(line.split("\t", 1) for line in
                    (root.parent / "netfix-auth-services.tsv").read_text().splitlines())
-    if not all(catalog.get(n) == "configured" for n in account_services.values()):
+    if not all(catalog.get(n) == "configured" for n in account_service_names):
         raise SystemExit("NETFIX diagnostic catalog missing actual account services")
     # Check the restored real job against the original firmware. A fabricated
     # service or an eagerly relaunched job would not validate the hypothesis.
-    original_jobs = plistlib.loads(cache.with_name("launchd.plist.orig").read_bytes())["LaunchDaemons"]
     original_push = [j for j in original_jobs.values()
                      if isinstance(j, dict) and j.get("Label") == "com.apple.apsd"]
     if len(original_push) != 1:
@@ -344,7 +361,7 @@ def main():
     for label in ("com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
                   "com.apple.cloudd", "com.apple.amsengagementd",
                   "com.apple.transparencyd", "com.apple.familycircled", "com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
-                  "com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.StatusKitAgent"):
+                  "com.apple.biomed", "com.apple.StatusKitAgent"):
         originals = [j for j in original_jobs.values()
                      if isinstance(j, dict) and j.get("Label") == label]
         if len(originals) != 1:
@@ -515,7 +532,7 @@ def main():
             with trace.open(errors="replace") as stream:
                 for line in stream:
                     safe_line = line.strip()
-                    if re.fullmatch(r"NETFIX AUTH_RCV_FAIL role=[a-z-]+ pid=\d+ status=\d+ reason=(?:null-name|dead-sentinel|missing-name|dead-name|no-receive-right|port-died-during-wait|receive-right-lost|port-died|large-queued|large-discarded) capacity=\d+ message_size=\d+ trailer=\d+ large=[01]", safe_line):
+                    if re.fullmatch(r"NETFIX AUTH_RCV_FAIL role=[a-z-]+ pid=\d+ status=\d+ reason=(?:null-name|dead-sentinel|missing-name|dead-name|no-receive-right|port-died-during-wait|receive-right-lost|receive-right-moved|port-died|large-queued|large-discarded) capacity=\d+ message_size=\d+ trailer=\d+ large=[01](?: kind=(?:none|timer|kobject|port) message_id=\d+ sender_pid=-?\d+ via_set=[01])?", safe_line):
                         auth_rcv_events.append(safe_line)
                     if re.fullmatch(r"NETFIX MPROTECT_FAIL pid=\d+ size=\d+ prot=-?\d+ host_errno=\d+ guest_errno=\d+ mappings=-?\d+ limit=-?\d+", safe_line):
                         protect_failures.append(safe_line)
@@ -536,7 +553,7 @@ def main():
                             if fields["stage"] == "request" and fields["state"] == "configured":
                                 auth_lookup_roles.add(fields["role"])
                             if fields["role"] == "probe" and fields["state"] == "configured":
-                                if service in account_services.values():
+                                if service in account_service_names:
                                     probe_account_events.append(safe_line)
                                 if fields["stage"] == "request":
                                     probe_lookup_requests.add(service)
@@ -546,7 +563,7 @@ def main():
                                         adid_probe_reply = True
                             if service == "com.apple.adid":
                                 adid_events.append(safe_line)
-                    elif re.fullmatch(r"NETFIX AUTH_PORT_FAIL role=[a-z-]+ pid=\d+ id=\d+ reason=(?:null|dead-sentinel|missing-name|dead-name|no-rights|disposition-or-stale) previous_service=(?:com\.apple\.[A-Za-z0-9._-]{1,150}|unresolved)",safe_line):
+                    elif re.fullmatch(r"NETFIX AUTH_PORT_FAIL role=[a-z-]+ pid=\d+ id=\d+ reason=(?:null|dead-sentinel|missing-name|dead-name|no-rights|disposition-or-stale|stale-generation|missing-send-right|missing-send-once-right|missing-receive-right|invalid-disposition) previous_service=(?:com\.apple\.[A-Za-z0-9._-]{1,150}|unresolved)",safe_line):
                         prior = safe_line.rsplit("=",1)[1]
                         if prior == "unresolved" or prior in catalog:
                             auth_lookup_events.append(safe_line)
@@ -769,7 +786,7 @@ def main():
         # Keep the actual known-service probe evidence even if the global
         # tail has been filled by other daemons.
         results.extend(probe_account_events)
-        live_lookups = probe_lookup_requests & probe_lookup_replies & set(account_services.values())
+        live_lookups = probe_lookup_requests & probe_lookup_replies & account_service_names
         lookup_ok = bool(live_lookups) and runtime_catalog_count == len(catalog)
         results.append(f"NETFIX_AUTH_LOOKUP_GATE {'PASS' if lookup_ok else 'FAIL'} roles={len(auth_lookup_roles)} records={len(auth_lookup_events)} probe_matches={len(live_lookups)} catalog={runtime_catalog_count}/{len(catalog)}")
         if not lookup_ok:

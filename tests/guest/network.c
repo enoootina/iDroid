@@ -159,6 +159,7 @@ static int sockopts_and_close_reuse(void);
 static int netfix_options(void);
 static int netfix_batch(int family);
 static int netfix_preconnect(int family, int high_fd);
+static int netfix_peer_fin(void);
 static int listener(void);
 static int http(int port);
 
@@ -170,6 +171,7 @@ int main(int argc, char** argv) {
   int bad = netfix_preconnect(AF_INET, 0);
   bad |= netfix_preconnect(AF_INET6, 0);
   bad |= netfix_preconnect(AF_INET, 1);
+  bad |= netfix_peer_fin();
   bad |= datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
          listener() | interfaces() | routing_socket() | refused() | netfix_options() |
          netfix_batch(AF_INET) | netfix_batch(AF_INET6);
@@ -289,6 +291,96 @@ out:
   if (server >= 0) close(server);
   if (client >= 0) close(client);
   printf("NETFIX preconnect family %d high-fd %d: %s\n", family, high_fd, bad ? "failed" : skipped ? "skipped" : "ok");
+  return bad;
+}
+
+// Regression for tiann/iDroid #1350: Network.framework must be able to drain a
+// response after peer FIN. EVFILT_SOCK reports current levels, not a full close.
+static int netfix_sock_event(int kq, int fd, uint32_t flags, int state) {
+  struct timespec wait = {3, 0};
+  struct kevent64_s ev = {};
+  int n = kevent64(kq, NULL, 0, &ev, 1, 0, &wait);
+  if (n == 1 && ev.ident == (uint64_t)fd && ev.filter == -13 &&
+      !(ev.flags & (EV_ERROR | EV_EOF)) && ev.fflags == flags && ev.data == state) return 0;
+  printf("NETFIX socket event: count %d flags %#x state %lld, expected %#x/%d\n",
+         n, ev.fflags, (long long)ev.data, flags, state);
+  return 1;
+}
+
+static int netfix_peer_fin(void) {
+  enum { sock_filter = -13, read_closed = 0x2, connected = 0x800, disconnected = 0x1000 };
+  int server = -1, client = -1, peer = -1, alias = -1, kq = -1, close_kq = -1;
+  int bad = 1, stage = 0, queued = 0;
+  struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET,
+                            .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t len = sizeof addr;
+  struct timespec quiet = {0, 100000000};
+  struct timeval timeout = {3, 0};
+  struct kevent64_s ev = {}, got = {};
+  char buf[6] = {};
+  server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  kq = kqueue();
+  close_kq = kqueue();
+  if (server < 0 || client < 0 || kq < 0 || close_kq < 0 ||
+      bind(server, (struct sockaddr*)&addr, len) || listen(server, 1) ||
+      getsockname(server, (struct sockaddr*)&addr, &len) || fcntl(client, F_SETFL, O_NONBLOCK)) goto out;
+  ev = (struct kevent64_s){.ident = (uint64_t)client, .filter = sock_filter,
+                          .flags = EV_ADD | EV_CLEAR | EV_DISPATCH,
+                          .fflags = connected | disconnected | read_closed};
+  if (kevent64(kq, &ev, 1, NULL, 0, 0, NULL) ||
+      (connect(client, (struct sockaddr*)&addr, len) && errno != EINPROGRESS)) goto out;
+  stage = 1;
+  if (netfix_sock_event(kq, client, connected, 1)) goto out;
+  peer = accept(server, NULL, NULL);
+  if (peer < 0 || fcntl(client, F_SETFL, 0) ||
+      setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
+      setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout)) goto out;
+  // Accepted descriptors and their aliases have no local connect() callback.
+  alias = dup(peer);
+  struct kevent64_s accepted = {.ident = (uint64_t)alias, .filter = sock_filter,
+                               .flags = EV_ADD | EV_ONESHOT, .fflags = connected};
+  stage = 2;
+  if (alias < 0 || kevent64(kq, &accepted, 1, NULL, 0, 0, NULL) ||
+      netfix_sock_event(kq, alias, connected, 1)) goto out;
+  ev.fflags = disconnected;
+  if (kevent64(close_kq, &ev, 1, NULL, 0, 0, NULL)) goto out;
+  ev.fflags = read_closed | disconnected;
+  if (kevent64(kq, &ev, 1, NULL, 0, 0, NULL) || write(peer, "abcdef", 6) != 6 ||
+      recv(client, buf, sizeof buf, MSG_PEEK | MSG_WAITALL) != sizeof buf ||
+      memcmp(buf, "abcdef", sizeof buf) || shutdown(peer, SHUT_WR)) goto out;
+  stage = 3;
+  if (netfix_sock_event(kq, client, read_closed, 1) ||
+      kevent64(close_kq, NULL, 0, &got, 1, 0, &quiet) != 0) goto out;
+  // An unchanged re-enable cannot replay the FIN, but subscribing again to an
+  // asserted level must deliver it even when the host has no new edge.
+  ev.flags = EV_ENABLE;
+  if (kevent64(kq, &ev, 1, &got, 1, 0, &quiet) != 0) goto out;
+  ev.flags = EV_ADD | EV_CLEAR | EV_DISPATCH;
+  ev.fflags = disconnected;
+  if (kevent64(kq, &ev, 1, NULL, 0, 0, NULL)) goto out;
+  ev.fflags |= read_closed;
+  stage = 4;
+  if (kevent64(kq, &ev, 1, NULL, 0, 0, NULL) || netfix_sock_event(kq, client, read_closed, 1)) goto out;
+  ev.fflags |= connected;
+  if (kevent64(kq, &ev, 1, NULL, 0, 0, NULL) ||
+      netfix_sock_event(kq, client, connected | read_closed, 1)) goto out;
+  stage = 5;
+  if (ioctl(client, FIONREAD, &queued) || queued != 6 || read(client, buf, 2) != 2 ||
+      ioctl(client, FIONREAD, &queued) || queued != 4 || read(client, buf + 2, 4) != 4 ||
+      memcmp(buf, "abcdef", sizeof buf) || read(client, buf, 1) != 0 ||
+      write(client, "x", 1) != 1 || read(peer, buf, 1) != 1 || buf[0] != 'x') goto out;
+  stage = 6;
+  if (shutdown(client, SHUT_WR) || netfix_sock_event(close_kq, client, disconnected, 2)) goto out;
+  bad = 0;
+out:
+  if (alias >= 0) close(alias);
+  if (peer >= 0) close(peer);
+  if (kq >= 0) close(kq);
+  if (close_kq >= 0) close(close_kq);
+  if (client >= 0) close(client);
+  if (server >= 0) close(server);
+  printf("NETFIX peer FIN, masks and queued response: %s (stage %d)\n", bad ? "failed" : "ok", stage);
   return bad;
 }
 

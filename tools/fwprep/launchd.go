@@ -17,7 +17,69 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-ipc-deps8\n"
+const launchdPruneVersion = "p1-2-v12-netfix-service-owner9\n"
+
+const netFixIndexService = "com.apple.spotlight.IndexAgent"
+
+// A job's Label is not necessarily one of its MachServices. Resolve the service
+// requested by Settings from the original firmware, rather than inventing a job
+// or moving a service to a similarly named one. A missing service is left alone
+// (and reported); ambiguous ownership is an error before any migration writes.
+func netFixIndexOwner(doc map[string]any) (string, error) {
+	jobs, _ := doc["LaunchDaemons"].(map[string]any)
+	owner := ""
+	for _, raw := range jobs {
+		job, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		services, _ := job["MachServices"].(map[string]any)
+		if _, present := services[netFixIndexService]; !present {
+			continue
+		}
+		label, _ := job["Label"].(string)
+		valid := strings.HasPrefix(label, "com.apple.") && len(label) > 10 && len(label) <= 160
+		for _, c := range label {
+			valid = valid && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-')
+		}
+		if !valid || owner != "" {
+			return "", fmt.Errorf("%s has missing or ambiguous original job ownership", netFixIndexService)
+		}
+		owner = label
+	}
+	return owner, nil
+}
+
+func originalNetFixIndexOwner(root string) (string, error) {
+	if isWatch(root) {
+		return "", nil
+	}
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	raw, err := os.ReadFile(cache + ".orig")
+	if os.IsNotExist(err) {
+		raw, err = os.ReadFile(cache) // Before the first prune, this is the original.
+	}
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return "", err
+	}
+	return netFixIndexOwner(doc)
+}
+
+func disableRootDaemons(root, dir string) error {
+	owner, err := originalNetFixIndexOwner(root)
+	if err != nil {
+		return err
+	}
+	return disableDaemons(dir, isWatch(root), owner)
+}
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -446,7 +508,9 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	watch := isWatch(root)
-	pruneLaunchdDocFor(doc, watch)
+	if err := pruneLaunchdDocFor(doc, watch); err != nil {
+		return err
+	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
@@ -520,9 +584,17 @@ func disabledLabels(watch bool) []string {
 	return append(out, watchDisabledLabels...)
 }
 
-func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocFor(doc, false) }
+func pruneLaunchdDoc(doc map[string]any) error { return pruneLaunchdDocFor(doc, false) }
 
-func pruneLaunchdDocFor(doc map[string]any, watch bool) {
+func pruneLaunchdDocFor(doc map[string]any, watch bool) error {
+	indexOwner := ""
+	if !watch {
+		var err error
+		indexOwner, err = netFixIndexOwner(doc)
+		if err != nil {
+			return err
+		}
+	}
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
 		for _, l := range disabledLabels(watch) {
@@ -537,7 +609,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
 				continue
 			}
-			if disabled[label] {
+			if disabled[label] && label != indexOwner {
 				delete(lds, key)
 				continue
 			}
@@ -552,6 +624,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 			delete(appex, key)
 		}
 	}
+	return nil
 }
 
 // GuestFiles installs the bundled daemons in /usr/libexec before launchd starts.
@@ -657,7 +730,7 @@ func jobCmd(args []string) error {
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
-	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root)); err != nil {
+	if err := disableRootDaemons(*root, filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")); err != nil {
 		return err
 	}
 	if err := pruneLaunchdCache(*root); err != nil {
@@ -751,6 +824,29 @@ func reportNetFixAccountJobs(root string) {
 			fmt.Printf("NETFIX ACCOUNT_JOB label=%s present=%t mach_services=%d override=%s\n", label, present, services, override)
 		}
 	}
+	owner, err := originalNetFixIndexOwner(root)
+	if err != nil {
+		fmt.Printf("NETFIX SERVICE_OWNER service=%s state=unavailable\n", netFixIndexService)
+		return
+	}
+	if owner == "" {
+		fmt.Printf("NETFIX SERVICE_OWNER service=%s state=missing\n", netFixIndexService)
+		return
+	}
+	present := false
+	for _, rawJob := range jobs {
+		job, _ := rawJob.(map[string]any)
+		if job["Label"] != owner {
+			continue
+		}
+		services, _ := job["MachServices"].(map[string]any)
+		_, present = services[netFixIndexService]
+		if present {
+			break
+		}
+	}
+	disabled, _ := overrides[owner].(bool)
+	fmt.Printf("NETFIX SERVICE_OWNER service=%s label=%s present=%t disabled=%t\n", netFixIndexService, owner, present, disabled)
 }
 
 
