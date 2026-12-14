@@ -95,7 +95,9 @@ static APerformanceHintManager* (*g_hint_mgr)(void);
 static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
 static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
 static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
+static void (*g_hint_close)(APerformanceHintSession*);
 static APerformanceHintSession* g_hint_session;
+static int64_t g_hint_retry_ns;  // listener thread only
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
 static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
 
@@ -105,7 +107,19 @@ static int64_t mono_ns(void) {
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-static void hint_init_for_tid(int32_t tid) {
+static void hint_close_session(void) {
+  if (g_hint_session) g_hint_close(g_hint_session);
+  g_hint_session = NULL;
+  g_hint_applied_ns = 0;
+}
+
+static void hint_failed(int error) {
+  LOGI("display link: ADPF session failed (%d), retrying after 30 seconds", error);
+  hint_close_session();
+  g_hint_retry_ns = mono_ns() + 30000000000LL;
+}
+
+static void hint_init_for_tid(int32_t tid, int64_t target) {
   static int looked;
   if (!looked) {
     looked = 1;
@@ -116,13 +130,22 @@ static void hint_init_for_tid(int32_t tid) {
         dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
     g_hint_report_work = (int (*)(APerformanceHintSession*, int64_t))
         dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
+    g_hint_close = (void (*)(APerformanceHintSession*))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession");
   }
-  if (!g_hint_mgr || !g_hint_create || g_hint_session) return;
+  if (!g_hint_mgr || !g_hint_create || !g_hint_close || !g_hint_update_target ||
+      !g_hint_report_work || g_hint_session || target <= 0 ||
+      mono_ns() < g_hint_retry_ns) return;
   APerformanceHintManager* mgr = g_hint_mgr();
-  if (!mgr) return;
-  int64_t target = g_rate > 10.0f ? (int64_t)(1000000000.0 / g_rate) : g_hint_target_ns;
-  g_hint_target_ns = target;
+  if (!mgr) {
+    g_hint_retry_ns = mono_ns() + 30000000000LL;
+    return;
+  }
   g_hint_session = g_hint_create(mgr, &tid, 1, target);
+  if (!g_hint_session) {
+    g_hint_retry_ns = mono_ns() + 30000000000LL;
+    return;
+  }
   if (g_hint_session) {
     g_hint_applied_ns = target;
     LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
@@ -462,7 +485,8 @@ static void serve(int fd) {
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
-      if (b && g_layer) {
+      const int delivered = b && g_layer;
+      if (delivered) {
         ++g_frames;
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
@@ -482,12 +506,22 @@ static void serve(int fd) {
       pthread_mutex_lock(&g_lock);
       want = g_hint_target_ns;
       pthread_mutex_unlock(&g_lock);
-      if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
-          g_hint_update_target(g_hint_session, want) == 0)
-        g_hint_applied_ns = want;
-      if (g_hint_session && g_hint_report_work) {
-        int64_t dt = mono_ns() - t0;
-        if (dt > 0) g_hint_report_work(g_hint_session, dt);
+      // Report actual display work only. A failed native session must not
+      // keep calling a dead HAL every frame; recreate it with backoff.
+      if (delivered) {
+        hint_init_for_tid((int32_t)syscall(SYS_gettid), want);
+        if (g_hint_session && want != g_hint_applied_ns) {
+          int rc = g_hint_update_target(g_hint_session, want);
+          if (rc) hint_failed(rc);
+          else g_hint_applied_ns = want;
+        }
+        if (g_hint_session) {
+          int64_t dt = mono_ns() - t0;
+          if (dt > 0) {
+            int rc = g_hint_report_work(g_hint_session, dt);
+            if (rc) hint_failed(rc);
+          }
+        }
       }
       if (resized) tell_frame_size();
     } else {
@@ -585,9 +619,7 @@ static void* listen_main(void* arg) {
   (void)arg;
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
-  pthread_mutex_lock(&g_lock);
-  hint_init_for_tid((int32_t)syscall(SYS_gettid));
-  pthread_mutex_unlock(&g_lock);
+  // Create the performance hint session lazily on the first real frame.
   struct sockaddr_un sa;
   const socklen_t length = idroid_display_address(&sa);
   if (!length) {
@@ -612,6 +644,7 @@ static void* listen_main(void* arg) {
       continue;
     }
     serve(fd);
+    hint_close_session();
   }
   close(ls);
   return NULL;

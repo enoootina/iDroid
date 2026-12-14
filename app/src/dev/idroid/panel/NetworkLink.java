@@ -42,10 +42,20 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+    @Override public void onAvailable(Network network) {
         synchronized (NetworkLink.class) {
             if (current != this) return;
-            active = network;
+            if (!network.equals(active)) {
+                active = network;
+                // Do not publish the previous default network's route.
+                write(null);
+            }
+        }
+    }
+
+    @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+        synchronized (NetworkLink.class) {
+            if (current != this || !network.equals(active)) return;
             write(properties);
         }
     }

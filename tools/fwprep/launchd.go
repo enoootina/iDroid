@@ -17,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-auth-deps2\n"
+const launchdPruneVersion = "p1-2-v12-netfix-stability3\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -118,7 +118,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
-	"com.apple.duetexpertd",
 	"com.apple.suggestd",
 	"com.apple.siriknowledged",
 	"com.apple.modelcatalogd",
@@ -205,7 +204,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
-	"com.apple.mobileassetd",
 	"com.apple.analyticsd",
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
@@ -301,6 +299,9 @@ var launchdReenabledLabels = []string{
 	"com.apple.ctkd",
 	"com.apple.identityservicesd",
 	"com.apple.followupd",
+	// On-demand wallpaper gallery dependencies, upstream #1048 (1fb39fb).
+	"com.apple.duetexpertd",
+	"com.apple.mobileassetd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",

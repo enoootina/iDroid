@@ -1230,6 +1230,22 @@ Sys necp_action(const uint64_t* a) {
       result = Sys::ok(n);
       break;
     }
+    case 11: {  // COPY_ROUTE_STATISTICS (XNU necp_stat_counts)
+      // No per-route counters are maintained by the emulated NECP yet.
+      // XNU returns an empty statistics record if counters are unavailable.
+      // Do not infer measured traffic or RTT from interface availability.
+      struct alignas(8) RouteStats {
+        uint64_t rx_packets, rx_bytes, tx_packets, tx_bytes;
+        uint32_t rx_duplicate, rx_out_of_order, tx_retransmit;
+        uint32_t connect_attempts, connect_successes;
+        uint32_t min_rtt, avg_rtt, var_rtt, route_flags;
+      };
+      static_assert(sizeof(RouteStats) == 72);
+      if (!a[2] || !a[4] || size < sizeof(RouteStats)) return Sys::fail(d::EINVAL_);
+      if (!state.find(id)) return Sys::fail(d::ENOENT_);
+      memset(buf, 0, sizeof(RouteStats));
+      return Sys::ok();  // does not consume an unread path result
+    }
     case 17: {  // ADD_FLOW
       if (size < 36) return Sys::fail(d::EINVAL_);
       auto* client = state.find(id);

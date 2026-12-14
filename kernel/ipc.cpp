@@ -1416,7 +1416,33 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
+          // Without MACH_RCV_LARGE, XNU consumes the oversized message,
+          // destroys its other rights, and returns a minimal error header
+          // and trailer instead of leaving the user's old send buffer intact.
+          const uint32_t idx = rev(g_task)[id];
+          const uint32_t seqno = p.seqno++;
+          const uint64_t context = p.context;
+          const uint32_t header[6] = {
+              static_cast<uint32_t>(m->dest_right) << 8, 24, 0,
+              idx ? name_of(idx) : 0, 0, m->id};
+          uint8_t error_trailer[68] = {};
+          memcpy(error_trailer + 4, &trailer, 4);
+          memcpy(error_trailer + 8, &seqno, 4);
+          // Keep the original sender's audit information, as in normal
+          // copyout. An error must never grant a new right or impersonate
+          // a different sender.
+          const int32_t audit[8] = {
+              m->sender_auid, static_cast<int32_t>(m->sender_uid),
+              static_cast<int32_t>(m->sender_gid), static_cast<int32_t>(m->sender_ruid),
+              static_cast<int32_t>(m->sender_rgid), m->sender_pid,
+              m->sender_asid ? m->sender_asid : 100000, 1};
+          memcpy(error_trailer + 20, audit, sizeof(audit));
+          memcpy(error_trailer + 52, &context, sizeof(context));
           destroy_msg(m);
+          if (cap < sizeof(header) + trailer) return MACH_RCV_INVALID_DATA;
+          memcpy(buf, header, sizeof(header));
+          memcpy(buf + sizeof(header), error_trailer, trailer);
+          *out_size = sizeof(header);
           return MACH_RCV_TOO_LARGE;
         }
         p.head = m->next;

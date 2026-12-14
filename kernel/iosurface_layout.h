@@ -47,8 +47,54 @@ inline bool rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh,
 }
 }  // namespace layout_detail
 
+// Adapted from upstream iDroid #1050 (c7086b9): store supported lossless
+// aliases as their actual linear formats. Compressed tile offsets and sizes
+// cannot describe the newly allocated linear surface.
+inline void normalize_lossless(Props& p) {
+  if (p.plane_count > 4) return;
+  auto single = [&](uint32_t format, uint16_t bpe) {
+    if (p.plane_count > 1) return;
+    if (p.plane_count) {
+      if (!p.width) p.width = p.planes[0].width;
+      if (!p.height) p.height = p.planes[0].height;
+    }
+    if (!p.width || !p.height) return;
+    p.pixel_format = format;
+    p.plane_count = 0;
+    p.offset = p.bytes_per_row = p.alloc_size = 0;
+    p.bytes_per_element = bpe;
+    p.element_width = p.element_height = 1;
+    for (auto& plane : p.planes) plane = {};
+  };
+  switch (p.pixel_format) {
+    case 0x26424741: single(0x42475241, 4); break;  // &BGA -> BGRA
+    case 0x26526841: single(0x52476841, 8); break;  // &RhA -> RGhA
+    case 0x26773372: single(0x77333072, 4); break;  // &w3r -> w30r
+    case 0x26623338: {  // &b38 -> b3a8
+      if (p.plane_count != 0 && p.plane_count != 2) break;
+      if (p.plane_count == 2) {
+        if (!p.width) p.width = p.planes[0].width;
+        if (!p.height) p.height = p.planes[0].height;
+      }
+      if (!p.width || !p.height) break;
+      p.pixel_format = 0x62336138;
+      p.offset = p.bytes_per_row = p.alloc_size = 0;
+      p.bytes_per_element = 0;
+      p.element_width = p.element_height = 1;
+      p.plane_count = 2;
+      for (auto& plane : p.planes) plane = {};
+      p.planes[0] = {p.width, p.height, 0, 0, 0, 4, 1, 1};
+      p.planes[1] = {p.width, p.height, 0, 0, 0, 1, 1, 1};
+      break;
+    }
+    default: break;
+  }
+}
+
 inline bool layout(Props& p) {
   using namespace layout_detail;
+  normalize_lossless(p);
+  if ((p.pixel_format >> 24) == '&') return false;
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size)
     p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
@@ -110,7 +156,7 @@ inline bool layout(Props& p) {
         case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;
         case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;
         case 0x52476641: p.bytes_per_element = 16; break;
-        case 0x42475241: case 0x52474241: p.bytes_per_element = 4; break;  // BGRA RGBA
+        case 0x42475241: case 0x52474241: case 0x77333072: p.bytes_per_element = 4; break;  // BGRA RGBA w30r
         default: p.bytes_per_element = 4; bytes_known = false;
       }
     }

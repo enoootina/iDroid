@@ -215,6 +215,21 @@ static void receive_regressions() {
         == ipc::MACH_RCV_TIMED_OUT, "large retry consumes exactly once");
   check(ipc::receive_into(0, 2, reinterpret_cast<uint64_t>(retry), sizeof retry, &got)
         == ipc::MACH_RCV_INVALID_NAME, "invalid initial receive remains an error");
+  // Reproduce the 48-byte message / 48-byte capacity from the phone:
+  // the trailer does not fit, so discard and return only the error header.
+  a.send_size = sent[1] = 48;
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "discard probe send");
+  uint32_t error_buf[14];
+  for (auto& word : error_buf) word = 0xa5a5a5a5u;
+  r = ipc::receive_into(set, 2, reinterpret_cast<uint64_t>(error_buf), 48, &got);
+  check(r == ipc::MACH_RCV_TOO_LARGE && got == 24 && error_buf[1] == 24 &&
+        error_buf[2] == 0 && error_buf[3] == port && error_buf[4] == 0 &&
+        error_buf[5] == sent[5] && error_buf[7] == 8,
+        "oversized discard returns minimal error header and trailer");
+  check(error_buf[8] == 0xa5a5a5a5u && error_buf[12] == 0xa5a5a5a5u,
+        "discard never copies body or writes beyond header and trailer");
+  check(ipc::receive_into(set, 2, reinterpret_cast<uint64_t>(retry), sizeof retry, &got)
+        == ipc::MACH_RCV_TIMED_OUT, "discard consumes exactly once");
   ipc::port_mod_refs(set, 3, -1);
   ipc::port_destruct(port, 0, 0);
 

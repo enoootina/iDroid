@@ -67,6 +67,31 @@ int main() {
   p.planes[0] = {3840, 2160, 0x7c280, 7936, 0x1151000, 2, 1, 1, 0x200, true};
   p.planes[1] = {1920, 1080, 0x118f280, 7936, 0x8a8800, 4, 1, 1, 0x1151200, true};
   check(layout(p), "upstream-4k-x420");
+  // Supported compressed aliases must be allocated as linear surfaces.
+  p = {};
+  p.width = 1536; p.height = 1536; p.pixel_format = 0x26773372;
+  p.bytes_per_row = 98304; p.alloc_size = 98304 * 96;
+  p.element_width = p.element_height = 16;
+  check(layout(p) && p.pixel_format == 0x77333072 && p.plane_count == 0 &&
+        p.bytes_per_row == 6144 && p.alloc_size == idroid::vm::round_up(6144ull * 1536),
+        "lossless-w3r-linear");
+  p = {};
+  p.width = 576; p.height = 2048; p.pixel_format = 0x26526841;
+  check(layout(p) && p.pixel_format == 0x52476841 &&
+        p.bytes_per_element == 8 && p.bytes_per_row == 4608, "lossless-rha-linear");
+  p = {};
+  p.width = 1088; p.height = 1984; p.pixel_format = 0x26424741;
+  check(layout(p) && p.pixel_format == 0x42475241 &&
+        p.bytes_per_element == 4 && p.bytes_per_row == 4352, "lossless-bga-linear");
+  p = {};
+  p.width = 1170; p.height = 2097; p.pixel_format = 0x26623338;
+  check(layout(p) && p.pixel_format == 0x62336138 && p.plane_count == 2 &&
+        p.planes[0].bytes_per_element == 4 && p.planes[1].bytes_per_element == 1 &&
+        p.planes[1].offset >= p.planes[0].offset + p.planes[0].size,
+        "lossless-b38-linear");
+  p = {};
+  p.width = 64; p.height = 64; p.pixel_format = 0x26787878;
+  check(!layout(p), "unknown-compression-rejected");
   std::printf("NETFIX_SURFACE_LAYOUT_RESULT %s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;
 }
