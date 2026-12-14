@@ -17,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-stability3\n"
+const launchdPruneVersion = "p1-2-v12-netfix-cloud-deps5\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -157,13 +157,11 @@ var launchdDisabledLabels = []string{
 	"com.apple.cmfsyncagent",
 
 	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
-	"com.apple.cloudd",
 	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
 	"com.apple.ind",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
-	"com.apple.amsengagementd",
 	"com.apple.bookassetd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
@@ -302,6 +300,10 @@ var launchdReenabledLabels = []string{
 	// On-demand wallpaper gallery dependencies, upstream #1048 (1fb39fb).
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
+	// Actual pruned CloudKit and Store dependencies in the Round 4 trace.
+	// Keep original MachServices and executables, started only on demand.
+	"com.apple.cloudd",
+	"com.apple.amsengagementd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",

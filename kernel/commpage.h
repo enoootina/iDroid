@@ -11,4 +11,5 @@ inline constexpr uint64_t kTimebaseNumer = 125, kTimebaseDenom = 3;
 inline constexpr uint64_t kFrequency = 24000000;
 uint64_t frequency();
 uint64_t absolute_time();
+void quiescent_tick();  // paced CPU quiescence counter, host-only write mapping
 }  // namespace idroid::commpage

@@ -345,6 +345,16 @@ static int sockopts_and_close_reuse(void) {
   len = sizeof nosig;
   if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig) != 0 ||
       getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, &len) != 0 || nosig != 1) return 1;
+  struct linger lg = {.l_onoff = 1, .l_linger = 200}, lg_out = {0, 0};
+  len = sizeof lg_out;
+  if (setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg) != 0 ||
+      getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg_out, &len) != 0 ||
+      len != sizeof lg_out || !lg_out.l_onoff || lg_out.l_linger != 200) return 1;
+  len = sizeof lg_out;
+  if (getsockopt(fd, SOL_SOCKET, 0x1080, &lg_out, &len) != 0 ||
+      !lg_out.l_onoff || lg_out.l_linger != 2) return 1;
+  lg.l_onoff = lg.l_linger = 0;
+  if (setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg) != 0) return 1;
   // Closing an fd with a registered knote must drop it so a reused fd never fires the old knote.
   int kq = kqueue();
   if (kq < 0) return 1;

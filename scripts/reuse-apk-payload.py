@@ -9,9 +9,9 @@ import subprocess
 import zipfile
 
 # Everything not explicitly audited here requires a full macOS build. In
-# particular GPU library/bundle sources, guest drivers, shared display protocol
-# and their build scripts must stay byte-for-byte identical to the base.
-# GPU host and fwprep are rebuilt with pinned, unchanged dependency inputs.
+# particular guest bundle/driver sources, shared wire protocol and the pinned
+# dependency revisions must stay byte-for-byte identical to the base.
+# GPU host, runtime, shader compiler and fwprep are rebuilt.
 ALLOWED_CHANGES = {
     ".github/workflows/apk.yml",
     ".github/workflows/test.yml",
@@ -60,6 +60,30 @@ ALLOWED_CHANGES = {
     "tools/fwprep/poster_recovery_test.go",
     "gpu/host/frame_hint.hpp",
     "tests/host/frame_hint_threads_test.cpp",
+    "kernel/commpage.cpp",
+    "kernel/commpage.h",
+    "kernel/signals.h",
+    "kernel/trap.cpp",
+    "kernel/quiescent.h",
+    "tests/host/commpagetest.cpp",
+    "tests/guest/once.c",
+    "scripts/test-guest.sh",
+    "kernel/vm.cpp",
+    "kernel/vm.h",
+    "kernel/mig.cpp",
+    "tests/guest/bootfixes.c",
+    "tests/guest/network.c",
+    "docs/netfix-stability-round5.md",
+    "gpu/patches/metal2vulkan/0037-Own-inputs-use-two-subpasses-for-single-colour-passe.patch",
+    "gpu/patches/metal2vulkan/0038-An-unsigned-integer-narrower-than-its-container-conv.patch",
+    "gpu/patches/metal2vulkan/0039-A-threadgroup-past-the-device-s-limit-runs-where-its.patch",
+    "gpu/patches/metal2vulkan/0040-runtime-log-device-capabilities-on-M2V_DUMP_SPIRV.patch",
+    "gpu/patches/metal2vulkan/0041-storageBuffer8BitAccess-leaves-the-floor-Adreno-6xx-.patch",
+    "gpu/patches/metal2vulkan/0042-YCbCr-integer-conversion-subtracts-positive-green-we.patch",
+    "gpu/patches/metal2vulkan/0043-Runtime-sample-render-and-compute-GPU-intervals-at-r.patch",
+    "gpu/patches/metal2vulkan/0044-Runtime-omit-final-stores-of-memoryless-colour-scrat.patch",
+    "gpu/patches/reims-vgpu/0021-Track-copied-buffer-uses-in-runs-of-sync-chunks.patch",
+    "gpu/patches/reims-vgpu/0022-rt-YCBCR10_420_2P-505-over-a-surface-s-two-planes.patch",
 }
 REBUILT = {
     "lib/arm64-v8a/libikernel.so",
@@ -67,10 +91,10 @@ REBUILT = {
     "lib/arm64-v8a/libidroidrelay.so",
     "lib/arm64-v8a/libfwprep.so",
     "lib/arm64-v8a/libgpuhost.so",
-}
-REQUIRED = {
     "lib/arm64-v8a/libreims_vgpu.so",
     "lib/arm64-v8a/libreims_vgpu_compile.so",
+}
+REQUIRED = {
     "lib/arm64-v8a/libvulkan_freedreno.so",
     "assets/camera/ISP.mediacapture",
     "assets/audio/iDroidAudio.driver/iDroidAudio",
@@ -91,6 +115,16 @@ def check_tree(base, head):
     changed = {x.decode("utf-8") for x in raw.split(b"\0") if x}
     require(not changed - ALLOWED_CHANGES,
             "Full build required for: " + ", ".join(sorted(changed - ALLOWED_CHANGES)))
+    # The explicitly allowed GPU patches must remain host-only. Their upstream
+    # pins and old patch series are unchanged, and the original guest bundles
+    # are reused. Do not silently package a new guest ABI with old Mach-O code.
+    for name in sorted(p for p in changed if p.startswith("gpu/patches/")):
+        raw = subprocess.check_output(["git", "show", head + ":" + name], text=True)
+        diff = [line for line in raw.splitlines() if line.startswith("diff --git ")]
+        require(bool(diff), "Empty GPU patch: " + name)
+        require(all(line.startswith(("diff --git a/crates/", "diff --git a/scripts/regen-device-profiles/"))
+                    and " b/guest/" not in line for line in diff),
+                "Guest or unknown GPU change requires full build: " + name)
     print("Source compatibility PASS")
 
 

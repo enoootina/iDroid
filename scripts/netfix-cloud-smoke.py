@@ -268,7 +268,8 @@ def main():
                 "com.apple.appleaccountd", "com.apple.appleidsetupd",
                 "com.apple.amsaccountsd", "com.apple.appstored",
                 "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
-                "com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd"}
+                "com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
+                "com.apple.cloudd", "com.apple.amsengagementd"}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -281,6 +282,8 @@ def main():
         "com.apple.ctkd": "com.apple.ctkd.token-client",
         "com.apple.identityservicesd": "com.apple.identityservicesd.embedded.auth",
         "com.apple.followupd": "com.apple.corefollowup.agent",
+        "com.apple.cloudd": "com.apple.cloudd",
+        "com.apple.amsengagementd": "com.apple.xpc.amsengagementd",
     }
     by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
     for label, name in account_services.items():
@@ -329,7 +332,8 @@ def main():
     if by_label["com.apple.adid"] != expected_adid:
         raise SystemExit("NETFIX ADID job differs from on-demand original")
     print("NETFIX_ADID_CONFIG PASS", flush=True)
-    for label in ("com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd"):
+    for label in ("com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd",
+                  "com.apple.cloudd", "com.apple.amsengagementd"):
         originals = [j for j in original_jobs.values()
                      if isinstance(j, dict) and j.get("Label") == label]
         if len(originals) != 1:

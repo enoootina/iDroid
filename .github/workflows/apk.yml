@@ -191,7 +191,7 @@ jobs:
     needs: signing-ready
     if: ${{ github.repository == 'enoootina/iDroid' && ((github.event_name == 'pull_request' && github.head_ref == 'netfix-stability-bundle' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref_name == 'netfix-stability-bundle')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     permissions:
       contents: read
       actions: read
@@ -199,6 +199,7 @@ jobs:
       BASE_SOURCE: 3deb69b7701022ff841d607a6e5217e14510f349
       BASE_TREE: 11f3d39cf34402d0b714e14983358a525822e1ce
       NDK_VERSION: 29.0.14206865
+      RVG_COMMITTED_METALLIBS: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -254,17 +255,31 @@ jobs:
       - name: Rebuild current ikernel
         run: scripts/build.sh
 
-      - name: Rebuild GPU host against pinned signed libraries
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu/target
+          key: netfix-linux-rust-gpu-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
+
+      - name: Rebuild GPU runtime, shader compiler and host from pinned sources
         run: |
           set -euo pipefail
           c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/frame_hint_threads_test.cpp -o "$RUNNER_TEMP/frame-hint-threads-test"
           "$RUNNER_TEMP/frame-hint-threads-test"
-          scripts/gpu-sources.sh reims-vgpu
-          mkdir -p build/gpu/dist/{lib,bin,include}
-          unzip -p "$BASE_APK" lib/arm64-v8a/libreims_vgpu.so > build/gpu/dist/lib/libreims_vgpu.so
-          unzip -p "$BASE_APK" lib/arm64-v8a/libreims_vgpu_compile.so > build/gpu/dist/bin/reims-vgpu-compile
-          cp work/src/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h build/gpu/dist/include/
-          scripts/build-gpu.sh host
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          (
+            cd work/src/reims-vgpu
+            rustup toolchain install
+            rustup target add aarch64-linux-android
+          )
+          # The added patches change Rust implementation only; no wire-header,
+          # guest Metal bundle, or guest driver source is changed.
+          scripts/build-gpu.sh lib host
+          test -s build/gpu/host/lib/libreims_vgpu.so
+          test -s build/gpu/host/bin/reims-vgpu-compile
+          test -s build/gpu/host/bin/gpu-host
 
       - name: Restore permanent signing key
         env:

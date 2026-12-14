@@ -4,6 +4,8 @@
 
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -164,11 +166,66 @@ class Reply {
   bool complex_ = false;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+int ncpu() {
+  static const int cached = [] { long n = sysconf(_SC_NPROCESSORS_CONF); return n > 0 ? static_cast<int>(n) : 1; }();
+  return cached;
+}
 uint64_t memsize() {
-  struct sysinfo si;
-  sysinfo(&si);
-  return static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  static const uint64_t cached = [] {
+    struct sysinfo si{};
+    sysinfo(&si);
+    return static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  }();
+  return cached;
+}
+
+// Adapt #1362 to the current branch. Only inspect the process named by a
+// genuine task right. A short per-thread self cache avoids repeated /proc
+// parsing without an inherited mutex or an inconsistent cross-thread snapshot.
+struct TaskMem { uint64_t virt = 0, rss = 0, peak = 0; };
+bool read_task_mem(int task, TaskMem& out, bool& self) {
+  const int32_t pid = ipc::pid_of_task(task);
+  if (pid <= 0) return false;
+  self = pid == proc::self_pid();
+  const int32_t host = self ? getpid() : proc::host_pid_of(pid);
+  if (host <= 0) return false;
+  struct Cached { int32_t pid = -1; uint64_t at = 0; TaskMem value; };
+  static thread_local Cached cache;
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t ms = static_cast<uint64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+  if (self && cache.pid == host && ms >= cache.at && ms - cache.at < 50) {
+    out = cache.value;
+  } else {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/status", host);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char data[4096];
+    ssize_t n = read(fd, data, sizeof data - 1);
+    close(fd);
+    if (n <= 0) return false;
+    data[n] = 0;
+    auto kb = [&](const char* key) -> uint64_t {
+      const char* p = strstr(data, key);
+      if (!p) return 0;
+      p += strlen(key);
+      while (*p == ' ' || *p == '\t') ++p;
+      uint64_t value = 0;
+      while (*p >= '0' && *p <= '9') value = value * 10 + static_cast<unsigned>(*p++ - '0');
+      return value * 1024;
+    };
+    out.rss = kb("\nVmRSS:");
+    out.peak = kb("\nVmHWM:");
+    if (out.peak < out.rss) out.peak = out.rss;
+    const uint64_t host_virt = kb("\nVmSize:");
+    constexpr uint64_t reserved = vm::kGuestHi - vm::kGuestLo;
+    out.virt = host_virt > reserved ? host_virt - reserved : out.rss;
+    if (self) cache = {host, ms, out};
+  }
+  if (self) out.virt = vm::mapped_bytes();
+  if (out.virt < out.rss) out.virt = out.rss;
+  return true;
 }
 
 // host_info / host_statistics flavors, as integer_t arrays.
@@ -227,11 +284,46 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 17:  // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
       return cap < 5 ? cap : 5;
-    case 20: {  // MACH_TASK_BASIC_INFO
-      uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
-      memcpy(out, v, 40);
-      out[10] = 1;  // policy
-      return cap < 12 ? cap : 12;
+    case 20: {  // MACH_TASK_BASIC_INFO (48 bytes, pack(4))
+      TaskMem m;
+      bool self;
+      if (!read_task_mem(task, m, self)) return 0;
+      rusage ru{};
+      if (self) getrusage(RUSAGE_SELF, &ru);
+      uint8_t raw[48] = {};
+      memcpy(raw + 0, &m.virt, 8);
+      memcpy(raw + 8, &m.rss, 8);
+      memcpy(raw + 16, &m.peak, 8);
+      const int32_t ut[2] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec)};
+      const int32_t st[2] = {static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+      memcpy(raw + 24, ut, 8);
+      memcpy(raw + 32, st, 8);
+      int32_t policy = 1;
+      memcpy(raw + 40, &policy, 4);
+      uint32_t n = cap < 12 ? cap : 12;
+      memcpy(out, raw, n * 4);
+      return n;
+    }
+    case 22: {  // TASK_VM_INFO, XNU's revision-7 layout (93 words)
+      TaskMem m;
+      bool self;
+      if (!read_task_mem(task, m, self)) return 0;
+      uint8_t raw[372] = {};
+      auto put64 = [&](size_t off, uint64_t val) { memcpy(raw + off, &val, 8); };
+      auto put32 = [&](size_t off, uint32_t val) { memcpy(raw + off, &val, 4); };
+      put64(0, m.virt);
+      put32(12, vm::kPage);
+      put64(16, m.rss);
+      put64(24, m.peak);
+      // RSS is a conservative approximation, not an XNU memory ledger.
+      put64(144, m.rss);
+      put64(152, vm::kGuestLo);
+      put64(160, vm::kGuestHi);
+      put64(168, m.peak);
+      // No fictitious per-task limit, region count or compressed bytes.
+      const uint32_t n = cap < 93 ? cap : 93;
+      memcpy(out, raw, n * 4);
+      return n;
     }
     default:
       ILOG(kMissing, "task_info flavor %d: zeroes", flavor);

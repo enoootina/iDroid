@@ -853,6 +853,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   bool nosigpipe = false;
   bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
   bool is_timeval = false;
+  bool linger_ticks = false;
   int queue_ioctl = 0;
   if (level == 0xffff) {
     level = SOL_SOCKET;
@@ -873,6 +874,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1008: opt = SO_TYPE; break;
       case 0x1020: queue_ioctl = FIONREAD; break;  // SO_NREAD
       case 0x1024: queue_ioctl = TIOCOUTQ; break;  // SO_NWRITE
+      case 0x80: opt = SO_LINGER; linger_ticks = true; break;  // Darwin ticks (100 Hz)
       case 0x1080: opt = SO_LINGER; break;         // SO_LINGER_SEC
       case 0x1022:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
@@ -925,6 +927,26 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     *gp<int>(a[3]) = value;
     *len = sizeof value;
     return Sys::ok();
+  }
+  if (linger_ticks) {
+    linger value{};
+    if (!get) {
+      if (a[4] != sizeof value) return Sys::fail(d::EINVAL_);
+      if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+      if (value.l_onoff && value.l_linger < 0) return Sys::fail(d::EINVAL_);
+      if (value.l_onoff) value.l_linger = value.l_linger / 100 + (value.l_linger % 100 != 0);
+      else value.l_linger = 0;
+      return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
+    }
+    socklen_t capacity = 0;
+    if (!copy_in(&capacity, a[4], sizeof capacity)) return Sys::fail(d::EFAULT_);
+    if (capacity < sizeof value) return Sys::fail(d::EINVAL_);
+    socklen_t size = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, SO_LINGER, &value, &size) < 0) return Sys::fail(d::err(errno));
+    if (value.l_linger > 0)
+      value.l_linger = value.l_linger > INT32_MAX / 100 ? INT32_MAX : value.l_linger * 100;
+    return copy_out(a[3], &value, sizeof value) && copy_out(a[4], &size, sizeof size)
+        ? Sys::ok() : Sys::fail(d::EFAULT_);
   }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
   struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };

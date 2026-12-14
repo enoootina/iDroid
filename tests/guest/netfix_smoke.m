@@ -965,6 +965,9 @@ int main(int argc,char **argv) {
         int embedded=account_service("com.apple.identityservicesd.embedded.auth");
         int followup=account_service("com.apple.corefollowup.agent");
         printf("NETFIX_ACCOUNT_DEPENDENCIES_LOOKUP token=%d embedded=%d followup=%d\n",token,embedded,followup);
+        int cloud=account_service("com.apple.cloudd");
+        int engagement=account_service("com.apple.xpc.amsengagementd");
+        printf("NETFIX_CLOUD_DEPENDENCIES_LOOKUP cloudd=%d engagement=%d\n",cloud,engagement);
         int services=ak && aa && setup && push && adid;
         int web=https(@"https://www.icloud.com/",NO);
         puts("NETFIX phase=auth-deep-diagnostics");
