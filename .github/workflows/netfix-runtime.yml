@@ -1,0 +1,248 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Isolated diagnostic: boot the pinned production kernel and a fresh iOS userland
+# on Linux ARM64, then capture its real panel. No Xcode job, credentials or login.
+# Only unchanged DNS/installer binaries are reused from the older guest artifact;
+# this workflow does not replace the current revision's guest or ABI test gates.
+name: NetFix runtime probe
+
+on:
+  push:
+    branches: [netfix-runtime-probe]
+    paths: ['.github/workflows/netfix-runtime.yml', 'scripts/netfix-runtime*']
+  workflow_dispatch:
+
+concurrency:
+  group: netfix-runtime-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
+  GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
+  IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+
+jobs:
+  runtime:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-runtime-probe'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      IDROID_TARGET: local
+      IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
+      RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source
+      RUNTIME_OUTPUT_DIR: ${{ github.workspace }}/runtime-report
+    steps:
+      - name: Runtime harness
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+
+      - name: Pinned production source
+        uses: actions/checkout@v7
+        with:
+          repository: enoootina/iDroid
+          ref: ${{ env.PRODUCTION_SHA }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify and retrieve pinned binary artifacts
+        timeout-minutes: 5
+        env:
+          # This read-only token is scoped to this download step. It is not in
+          # the environment of fwprep, launchd, or the panel diagnostic.
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: enoootina/iDroid
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, stat, subprocess, tempfile, zipfile
+
+          source = pathlib.Path(os.environ['RUNTIME_SOURCE_DIR']).resolve()
+          output = pathlib.Path(os.environ['RUNTIME_OUTPUT_DIR']).resolve()
+          output.mkdir(parents=True, exist_ok=True)
+          production = os.environ['PRODUCTION_SHA']
+          guest_source = os.environ['GUEST_SOURCE_SHA']
+          repo = 'enoootina/iDroid'
+          # Independently reviewed PR 17 merge used by the phone APK gf596594.
+          apk_build = 'f59659432b5c837c5cdd6b1d0910938aba45533a'
+          apk_tree = '47081caa41d530e7f1ed502f7cf16f162715474f'
+
+          def git(*args):
+              return subprocess.check_output(['git', '-C', str(source), *args], text=True).strip()
+
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + repo + '/' + path]))
+
+          if git('rev-parse', 'HEAD') != production:
+              raise SystemExit('Production checkout is not the pinned revision')
+          production_tree = git('rev-parse', production + '^{tree}')
+          if production_tree != apk_tree:
+              raise SystemExit('Production tree does not match the reviewed phone APK source tree')
+          subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', guest_source, production], check=True)
+          changed = git('diff', '--name-only', guest_source, production).splitlines()
+          allowed = {'scripts/test-guest.sh', 'tests/guest/portsets.c', 'tests/guest/settid.c'}
+          if set(changed) != allowed:
+              raise SystemExit('Guest artifact source comparison differs from the reviewed test-only changes')
+
+          specs = [
+              {'name': 'android-arm64', 'id': 16785826924, 'run': 49343943727,
+               'source': production, 'job': 'build', 'size': 17745183,
+               'sha256': '6f6091fae190a93bd8fab27c96a866d1805bb9642e6646d23201423bd5ca3783',
+               'files': {'android/ikernel': 'build/android/ikernel'}},
+              {'name': 'guest', 'id': 16782264889, 'run': 49334798544,
+               'source': guest_source, 'job': 'guest-build', 'size': 369369,
+               'sha256': '125f57ce3a7cae183adc7265f44dd0c5fc91297da7e6f4677bc3199b687f3562',
+               'files': {'netfix-dns-bridge': 'build/guest/netfix-dns-bridge',
+                         'netfix-installer': 'build/guest/netfix-installer'}},
+          ]
+          report = {'production_source': production, 'production_tree': production_tree,
+                    'phone_apk_build': apk_build, 'phone_apk_source_tree': apk_tree,
+                    'guest_source': guest_source, 'guest_source_diff': changed,
+                    'harness_source': subprocess.check_output(
+                        ['git', '-C', 'harness', 'rev-parse', 'HEAD'], text=True).strip(),
+                    'full_guest_gate': 'NOT_RUN', 'signin': 'NOT_RUN', 'artifacts': []}
+          with tempfile.TemporaryDirectory(prefix='netfix-artifacts-', dir=os.environ['RUNNER_TEMP']) as temp:
+              for spec in specs:
+                  metadata = api('actions/artifacts/' + str(spec['id']))
+                  origin = metadata.get('workflow_run', {})
+                  if (metadata.get('id') != spec['id'] or metadata.get('name') != spec['name']
+                      or metadata.get('expired') is not False or metadata.get('size_in_bytes') != spec['size']
+                      or metadata.get('digest') != 'sha256:' + spec['sha256']
+                      or origin.get('id') != spec['run'] or origin.get('head_sha') != spec['source']
+                      or origin.get('repository_id') != 1493751078
+                      or origin.get('head_repository_id') != 1493751078):
+                      raise SystemExit('Pinned artifact metadata mismatch: ' + spec['name'])
+                  run = api('actions/runs/' + str(spec['run']))
+                  if (run.get('head_sha') != spec['source'] or run.get('status') != 'completed'
+                      or run.get('repository', {}).get('full_name') != repo
+                      or run.get('head_repository', {}).get('full_name') != repo
+                      or run.get('path') != '.github/workflows/test.yml'):
+                      raise SystemExit('Artifact workflow provenance mismatch: ' + spec['name'])
+                  jobs = api('actions/runs/' + str(spec['run']) + '/jobs?per_page=100')['jobs']
+                  if not any(j.get('name') == spec['job'] and j.get('conclusion') == 'success' for j in jobs):
+                      raise SystemExit('Artifact producer job did not succeed: ' + spec['name'])
+                  archive_path = pathlib.Path(temp) / (str(spec['id']) + '.zip')
+                  with archive_path.open('wb') as stream:
+                      subprocess.run(['gh', 'api', 'repos/' + repo + '/actions/artifacts/' + str(spec['id']) + '/zip'],
+                                     stdout=stream, check=True)
+                  with archive_path.open('rb') as stream:
+                      digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                  if digest != spec['sha256'] or archive_path.stat().st_size != spec['size']:
+                      raise SystemExit('Artifact ZIP digest/size mismatch: ' + spec['name'])
+                  files = []
+                  with zipfile.ZipFile(archive_path) as archive:
+                      names = archive.namelist()
+                      for member, relative in spec['files'].items():
+                          if names.count(member) != 1:
+                              raise SystemExit('Missing or duplicate pinned artifact member: ' + member)
+                          info = archive.getinfo(member)
+                          mode = info.external_attr >> 16
+                          if info.is_dir() or stat.S_ISLNK(mode) or not 0 < info.file_size < 256 * 1024 * 1024:
+                              raise SystemExit('Invalid artifact member: ' + member)
+                          destination = source / relative
+                          destination.parent.mkdir(parents=True, exist_ok=True)
+                          file_hash = hashlib.sha256()
+                          with archive.open(info) as inp, destination.open('wb') as out:
+                              while chunk := inp.read(1024 * 1024):
+                                  out.write(chunk)
+                                  file_hash.update(chunk)
+                          destination.chmod(0o755)
+                          with destination.open('rb') as binary:
+                              header = binary.read(32)
+                          if member == 'android/ikernel':
+                              valid = header[:6] == b'\x7fELF\x02\x01' and int.from_bytes(header[18:20], 'little') == 183
+                          else:
+                              valid = header[:4] == b'\xcf\xfa\xed\xfe' and int.from_bytes(header[4:8], 'little') == 0x100000c
+                          if not valid:
+                              raise SystemExit('Artifact is not the expected ARM64 binary: ' + member)
+                          files.append({'path': relative, 'sha256': file_hash.hexdigest(), 'size': info.file_size})
+                  report['artifacts'].append({'id': spec['id'], 'name': spec['name'], 'run': spec['run'],
+                                              'source': spec['source'], 'zip_sha256': digest, 'files': files,
+                                              'producer_job': spec['job'], 'producer_job_conclusion': 'success',
+                                              'full_workflow_conclusion': run.get('conclusion')})
+                  print('NETFIX_RUNTIME artifact_verified name=' + spec['name'] + ' id=' + str(spec['id']))
+          (output / 'artifact-provenance.json').write_text(json.dumps(report, indent=2) + '\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write('## Pinned iDroid runtime diagnostic\n\n')
+              summary.write('Production source: `' + production + '`.\n\n')
+              summary.write('Guest source: `' + guest_source + '`; only unchanged DNS and installer binaries reused.\n\n')
+              summary.write('ZIP digests, producer jobs and extracted binary hashes verified. Full guest/ABI gates and account sign-in are not run.\n')
+          PY
+
+      - name: Native fwprep toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: source/tools/fwprep/go.mod
+          cache: false
+
+      - name: ARM64 host and room for fresh firmware
+        run: |
+          test "$(uname -m)" = aarch64
+          mkdir -p "$IDROID_LOCAL_DIR"
+          df -h "$IDROID_LOCAL_DIR"
+          test "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40
+
+      - name: Build pinned fwprep on Linux ARM64
+        working-directory: source
+        run: scripts/build-fwprep.sh host
+
+      - name: Download fresh firmware from Apple
+        timeout-minutes: 12
+        run: |
+          curl -fL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+            --max-time 600 --retry-max-time 660 -C - \
+            -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
+
+      - name: Prepare disposable iOS root
+        timeout-minutes: 10
+        working-directory: source
+        run: |
+          set -o pipefail
+          build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \
+            -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/build/android/ikernel" \
+            < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -60
+          rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
+          test -f "$IDROID_LOCAL_DIR/root/sbin/launchd"
+          df -h "$IDROID_LOCAL_DIR"
+
+      - name: Boot real iOS and capture its panel before account entry
+        timeout-minutes: 16
+        run: |
+          ulimit -c 0
+          python3 harness/scripts/netfix-runtime-probe.py \
+            --source "$RUNTIME_SOURCE_DIR" --work "$IDROID_LOCAL_DIR" \
+            --output "$RUNTIME_OUTPUT_DIR" --timeout 900 --panel-port 27042 \
+            --open-wifi-settings
+
+      - name: Publish bounded runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: netfix-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            runtime-report/capture-*.png
+            runtime-report/runtime-report.json
+            runtime-report/runtime-report.txt
+            runtime-report/artifact-provenance.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      # Firmware, shared cache, data volume, raw private logs and binaries are
+      # never in the evidence allowlist or in an Actions cache.
+      - name: Remove disposable firmware and root
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, shutil
+          work = pathlib.Path(os.environ['IDROID_LOCAL_DIR']).resolve()
+          expected = pathlib.Path(os.environ['GITHUB_WORKSPACE']).resolve() / 'work/runtime'
+          if work != expected:
+              raise SystemExit('Unexpected runtime cleanup path')
+          shutil.rmtree(work, ignore_errors=True)
+          PY
