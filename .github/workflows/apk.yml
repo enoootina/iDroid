@@ -242,6 +242,15 @@ jobs:
           "$NETFIX_BUILD_TOOLS/aapt2" dump badging "$BASE_APK" > "$RUNNER_TEMP/base-badging.txt"
           grep -q "^package: name='dev.enoootina.netfix.next'" "$RUNNER_TEMP/base-badging.txt"
 
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Test current firmware migration
+        working-directory: tools/fwprep
+        run: go test ./...
+
       - name: Rebuild current ikernel
         run: scripts/build.sh
 

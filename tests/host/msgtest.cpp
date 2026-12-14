@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -181,9 +182,77 @@ static Received roundtrip(uint32_t port, uint32_t copy, uint32_t payload_size) {
   return got;
 }
 
+// A small receive buffer must report the size of the queued message, not
+// the message plus trailer. Port-set receives must name the actual member,
+// preserve the message and its payload, and deliver it on retry.
+static void receive_regressions() {
+  const uint32_t port = ipc::port_allocate(1), set = ipc::port_allocate(3);
+  check(port && set && ipc::port_insert_member(port, set) == 0, "large probe port set");
+  uint32_t sent[32] = {};
+  sent[0] = 20;  // MAKE_SEND
+  sent[1] = sizeof sent;
+  sent[2] = port;
+  sent[5] = 0x6262;
+  for (unsigned i = 6; i < 32; ++i) sent[i] = 0xface0000u + i;
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 1;
+  a.bits = sent[0]; a.send_size = sizeof sent; a.remote = port; a.id = sent[5];
+  a.buf = reinterpret_cast<uint64_t>(sent);
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "large probe send");
+  uint32_t small[6] = {};
+  uint32_t got = 0;
+  auto r = ipc::receive_into(set, 2 | 4 | 8, reinterpret_cast<uint64_t>(small), sizeof small, &got);
+  check(r == ipc::MACH_RCV_TOO_LARGE && small[1] == sizeof sent && got == sizeof sent,
+        "large reports message size without trailer");
+  check(small[3] == port, "large reports member identity");
+  uint32_t retry[34] = {};
+  r = ipc::receive_into(set, 2 | 4, reinterpret_cast<uint64_t>(retry), sizeof retry, &got);
+  check(r == ipc::MACH_MSG_SUCCESS && got == sizeof sent && retry[1] == sizeof sent &&
+        retry[3] == port && retry[5] == sent[5] &&
+        memcmp(retry + 6, sent + 6, sizeof sent - 24) == 0, "large retry delivers untouched payload");
+  check(ipc::receive_into(set, 2, reinterpret_cast<uint64_t>(retry), sizeof retry, &got)
+        == ipc::MACH_RCV_TIMED_OUT, "large retry consumes exactly once");
+  check(ipc::receive_into(0, 2, reinterpret_cast<uint64_t>(retry), sizeof retry, &got)
+        == ipc::MACH_RCV_INVALID_NAME, "invalid initial receive remains an error");
+  ipc::port_mod_refs(set, 3, -1);
+  ipc::port_destruct(port, 0, 0);
+
+  // The receiving thread and the destroyer belong to the same task.
+  // Wait on a fresh receive right, then destroy it while blocked.
+  struct Wait {
+    uint32_t port;
+    std::atomic<bool> entered{false};
+    uint64_t result = 0;
+  } wait{ipc::port_allocate(1)};
+  pthread_t th{};
+  int started = pthread_create(&th, nullptr, [](void* opaque) -> void* {
+    auto* w = static_cast<Wait*>(opaque);
+    uint8_t buf[128] = {};
+    trap::Ctx c{};
+    ipc::MsgArgs b{};
+    b.options = 2 | 0x100;
+    b.rcv_name = w->port; b.rcv_size = sizeof buf; b.timeout_ms = 2000;
+    b.buf = reinterpret_cast<uint64_t>(buf);
+    w->entered.store(true, std::memory_order_release);
+    w->result = ipc::mach_msg(c, b);
+    return nullptr;
+  }, &wait);
+  check(started == 0, "start blocked receiver");
+  if (started == 0) {
+    for (unsigned i = 0; i < 1000 && !wait.entered.load(std::memory_order_acquire); ++i) usleep(1000);
+    // Give the receiver a scheduling interval to enter the bounded futex wait.
+    usleep(100000);
+    check(ipc::port_destruct(wait.port, 0, 0) == 0, "destroy blocked receive right");
+    pthread_join(th, nullptr);
+    check(wait.result == ipc::MACH_RCV_PORT_DIED, "blocked receive reports port death");
+  } else ipc::port_destruct(wait.port, 0, 0);
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  receive_regressions();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY

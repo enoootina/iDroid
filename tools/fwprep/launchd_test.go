@@ -590,7 +590,7 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 // A previously prepared root must restore the real store jobs and remove the
 // persistent disables. Store jobs retain MachServices but start on demand.
 func TestNetFixStoreAndIntentJobsMigration(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v11-netfix-auth1\n", "p1-2-v11-netfix-store1\n", "p1-2-v12-netfix-idle1\n", "p1-2-v12-netfix-push1\n", "p1-2-v12-netfix-cdp1\n"} {
+	for _, stamp := range []string{"p1-2-v11-netfix-auth1\n", "p1-2-v11-netfix-store1\n", "p1-2-v12-netfix-idle1\n", "p1-2-v12-netfix-push1\n", "p1-2-v12-netfix-cdp1\n", "p1-2-v12-netfix-adid1\n"} {
 		t.Run(stamp[:len(stamp)-1], func(t *testing.T) { testNetFixStoreAndIntentJobsMigration(t, stamp) })
 	}
 }
@@ -605,12 +605,21 @@ func testNetFixStoreAndIntentJobsMigration(t *testing.T, stamp string) {
 		}
 	}
 	labels := []string{"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored", "com.apple.jetpackassetd",
-		"com.apple.siriactionsd", "com.apple.linkd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid"}
+		"com.apple.siriactionsd", "com.apple.linkd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
+		"com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd"}
 	jobs, expected := map[string]any{}, map[string]any{}
 	disabled := map[string]any{"com.apple.bookassetd": true, "com.apple.devicecheckd": true, "com.example.userDisabled": true}
 	for _, label := range labels {
 		key := "/System/Library/LaunchDaemons/" + label + ".plist"
 		services := map[string]any{label + ".test": true}
+		switch label {
+		case "com.apple.ctkd":
+			services["com.apple.ctkd.token-client"] = true
+		case "com.apple.identityservicesd":
+			services["com.apple.identityservicesd.embedded.auth"] = true
+		case "com.apple.followupd":
+			services["com.apple.corefollowup.agent"] = true
+		}
 		jobs[key] = map[string]any{
 			"Label": label, "RunAtLoad": true, "KeepAlive": true,
 			"MachServices": services, "ProgramArguments": []any{"/usr/libexec/" + label},

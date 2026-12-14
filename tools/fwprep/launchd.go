@@ -17,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-adid1\n"
+const launchdPruneVersion = "p1-2-v12-netfix-auth-deps2\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -151,7 +151,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.telephonyutilities.callservicesd",
 	"com.apple.callverificationd",
 	"com.apple.voicemail.vmd",
-	"com.apple.identityservicesd",
 	"com.apple.imagent",
 	"com.apple.transparencyd",
 	"com.apple.StatusKitAgent",
@@ -163,7 +162,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
 	"com.apple.ind",
-	"com.apple.followupd",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
 	"com.apple.amsengagementd",
@@ -212,7 +210,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
 	"com.apple.powerexperienced",
-	"com.apple.ctkd",
 	"com.apple.remoted",
 	"com.apple.centaurid",
 	"com.apple.networkserviceproxy",
@@ -296,6 +293,14 @@ var launchdReenabledLabels = []string{
 	// Restore only the original firmware job on demand. No changes to
 	// its executable, credentials, entitlements or security decisions.
 	"com.apple.adid",
+	// Settings device trace d5aadd9: actual bootstrap lookups for the
+	// original token client, embedded identity and account follow-up
+	// services returned no port because their jobs were pruned. Restore
+	// only original on-demand jobs; never replace the service implementation
+	// or alter credentials, entitlements, trust or authentication decisions.
+	"com.apple.ctkd",
+	"com.apple.identityservicesd",
+	"com.apple.followupd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",

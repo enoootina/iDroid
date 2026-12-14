@@ -959,6 +959,12 @@ int main(int argc,char **argv) {
         // device identity requests, generate credentials, or change trust.
         int adid=account_service("com.apple.adid");
         printf("NETFIX_ADID_LOOKUP %s\n",adid?"PASS":"FAIL");
+        // Only a genuine bootstrap lookup, using the existing probe's
+        // permissions. A denied lookup is informative, not a bypass target.
+        int token=account_service("com.apple.ctkd.token-client");
+        int embedded=account_service("com.apple.identityservicesd.embedded.auth");
+        int followup=account_service("com.apple.corefollowup.agent");
+        printf("NETFIX_ACCOUNT_DEPENDENCIES_LOOKUP token=%d embedded=%d followup=%d\n",token,embedded,followup);
         int services=ak && aa && setup && push && adid;
         int web=https(@"https://www.icloud.com/",NO);
         puts("NETFIX phase=auth-deep-diagnostics");

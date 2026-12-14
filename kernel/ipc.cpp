@@ -1331,8 +1331,19 @@ uint32_t ready_port(uint32_t name, bool* bad) {
   return g->ports[e->port].head ? e->port : 0;
 }
 
+// Report only fixed metadata on failed receives. Never expose a port name,
+// message body, account state or raw buffer.
+struct ReceiveIssue {
+  const char* reason = "none";
+  uint32_t message_size = 0;
+  uint32_t trailer = 0;
+};
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
-                 uint32_t* out_size) {
+                 uint32_t* out_size, ReceiveIssue* issue = nullptr) {
+  // A blocked receiver owns a reference to the original port object in XNU.
+  // Names in this implementation can be reused; do not re-resolve a recycled
+  // name to an unrelated port after wakeup.
+  uint32_t wait_id = 0, wait_gen = 0;
   struct timespec deadline{};
   if (timeout_ms > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -1347,27 +1358,59 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     CopyoutMeta meta{};
     {
       IpcHold h;
+      if (wait_id) {
+        Port& original = g->ports[wait_id];
+        if (!original.used || !original.alive || original.gen != wait_gen ||
+            original.recv_task != g_task) {
+          if (issue) issue->reason = "port-died-during-wait";
+          return MACH_RCV_PORT_DIED;
+        }
+        // Resolve the original object in our space (not the old name).
+        const uint32_t idx = rev(g_task)[wait_id];
+        Entry* current = idx ? entry(name_of(idx)) : nullptr;
+        if (!current || current->port != wait_id || current->port_gen != wait_gen ||
+            (!current->recv && !current->pset)) {
+          if (issue) issue->reason = "receive-right-lost";
+          return MACH_RCV_PORT_DIED;
+        }
+        name = name_of(idx);
+      }
       bool bad;
       uint32_t id = ready_port(name, &bad);
-      if (bad) return MACH_RCV_INVALID_NAME;
+      if (bad) {
+        if (issue) {
+          const Entry* invalid = entry(name);
+          issue->reason = !name ? "null-name" : name == kDead ? "dead-sentinel" :
+              !invalid ? "missing-name" : invalid->dead_urefs ? "dead-name" :
+              "no-receive-right";
+        }
+        return MACH_RCV_INVALID_NAME;
+      }
       Entry* e = entry(name);
       Port& waitp = g->ports[e->port];
       if (id) {
         Port& p = g->ports[id];
         Msg* m = p.head;
-        uint32_t need = msg_size(m) + trailer_size(options);
+        const uint32_t message_size = msg_size(m);
+        const uint32_t trailer = trailer_size(options);
+        const uint64_t need = static_cast<uint64_t>(message_size) + trailer;
         if (need > cap) {
+          if (issue) {
+            issue->reason = (options & 0x4) ? "large-queued" : "large-discarded";
+            issue->message_size = message_size;
+            issue->trailer = trailer;
+          }
           if (options & 0x4 /*MACH_RCV_LARGE*/) {
-            // The message stays queued. The header gets the size to come back with
-            // (trailer included) and, with MACH_RCV_LARGE_IDENTITY, the name of the
-            // port it waits on: a receiver on a port set retries on that port.
-            if (cap >= 8) memcpy(buf + 4, &need, 4);
+            // XNU mach_msg_receive_too_large reports the message proper in
+            // msgh_size (libdispatch adds its own trailer space). The queued
+            // message is untouched. LARGE_IDENTITY identifies the member.
+            if (cap >= 8) memcpy(buf + 4, &message_size, 4);
             if ((options & 0x8) && cap >= 16) {
               uint32_t idx = rev(g_task)[id];
               uint32_t on = idx ? name_of(idx) : 0;
               memcpy(buf + 12, &on, 4);
             }
-            *out_size = need;
+            *out_size = message_size;
             return MACH_RCV_TOO_LARGE;
           }
           p.head = m->next;
@@ -1383,8 +1426,13 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         *out_size = meta.size;
         got = m;
       } else {
-        if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
+        if (!waitp.alive && !e->pset) {
+          if (issue) issue->reason = "port-died";
+          return MACH_RCV_PORT_DIED;
+        }
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
+        wait_id = e->port;
+        wait_gen = waitp.gen;
         waitp_ptr = &waitp;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
@@ -2670,7 +2718,20 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 2) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
-    uint64_t result = receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    ReceiveIssue issue;
+    uint64_t result = receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size, &issue);
+    if (result == MACH_RCV_INVALID_NAME || result == MACH_RCV_PORT_DIED || result == MACH_RCV_TOO_LARGE) {
+      if (const char* role = auth_trace::active()) {
+        // Separate budget: a burst of normal trace events cannot hide the
+        // actual receive-right or buffer failure. No credentials or port names.
+        static std::atomic<unsigned> samples{0};
+        if (samples.fetch_add(1, std::memory_order_relaxed) < 128)
+          logf("NETFIX AUTH_RCV_FAIL role=%s pid=%d status=%llu reason=%s capacity=%u message_size=%u trailer=%u large=%u",
+               role, auth_trace::g_pid.load(std::memory_order_relaxed),
+               static_cast<unsigned long long>(result), issue.reason, a.rcv_size,
+               issue.message_size, issue.trailer, unsigned((a.options & 0x4) != 0));
+      }
+    }
     if (result && result != MACH_RCV_INTERRUPTED &&
         (result != MACH_RCV_TIMED_OUT || timeout >= 1000))
       auth_trace::event(auth_trace::Stage::IpcError, a.id, result);

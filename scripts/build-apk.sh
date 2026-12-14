@@ -122,6 +122,10 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 if [ -n "${NETFIX_REUSE_APK:-}" ]; then
   # The Linux candidate workflow verifies the base signature, SHA256 and
   # unchanged component sources before we copy only its immutable payload.
+  # fwprep now changes the launchd preparation; never reuse its old binary.
+  scripts/build-fwprep.sh android
+  cp build/android/fwprep "$O/lib/arm64-v8a/libfwprep.so"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libfwprep.so)
   python3 scripts/reuse-apk-payload.py --copy "$NETFIX_REUSE_APK" "$O/base.apk"
 else
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's

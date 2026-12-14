@@ -267,7 +267,8 @@ def main():
     required = {"dev.idroid.dns", "com.apple.configd", "com.apple.akd",
                 "com.apple.appleaccountd", "com.apple.appleidsetupd",
                 "com.apple.amsaccountsd", "com.apple.appstored",
-                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid"}
+                "com.apple.itunesstored", "com.apple.jetpackassetd", "com.apple.apsd", "com.apple.cdpd", "com.apple.adid",
+                "com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd"}
     if required - labels:
         raise SystemExit("NETFIX missing job labels: " + ",".join(sorted(required-labels)))
     # Confirm that the selected service names actually occur in the firmware's jobs.
@@ -277,6 +278,9 @@ def main():
         "com.apple.appleidsetupd": "com.apple.appleidsetup.xpc",
         "com.apple.apsd": "com.apple.apsd",
         "com.apple.adid": "com.apple.adid",
+        "com.apple.ctkd": "com.apple.ctkd.token-client",
+        "com.apple.identityservicesd": "com.apple.identityservicesd.embedded.auth",
+        "com.apple.followupd": "com.apple.corefollowup.agent",
     }
     by_label = {job.get("Label"): job for job in jobs.values() if isinstance(job, dict)}
     for label, name in account_services.items():
@@ -325,6 +329,16 @@ def main():
     if by_label["com.apple.adid"] != expected_adid:
         raise SystemExit("NETFIX ADID job differs from on-demand original")
     print("NETFIX_ADID_CONFIG PASS", flush=True)
+    for label in ("com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd"):
+        originals = [j for j in original_jobs.values()
+                     if isinstance(j, dict) and j.get("Label") == label]
+        if len(originals) != 1:
+            raise SystemExit("NETFIX original account dependency unavailable: " + label)
+        expected = {k: v for k, v in originals[0].items()
+                    if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+        if by_label[label] != expected:
+            raise SystemExit("NETFIX account dependency differs from on-demand original: " + label)
+    print("NETFIX_ACCOUNT_DEPENDENCIES_CONFIG PASS", flush=True)
     disabled_file = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
     disabled = plistlib.loads(disabled_file.read_bytes())
     blocked = sorted(label for label in required if disabled.get(label) is True)
@@ -453,6 +467,7 @@ def main():
         events = []
         auth_trace_events = deque(maxlen=400)
         auth_lookup_events = deque(maxlen=160)
+        auth_rcv_events = deque(maxlen=160)
         protect_failures = deque(maxlen=120)
         logd_crash_pids = set()
         logd_protect_crashes = 0
@@ -485,6 +500,8 @@ def main():
             with trace.open(errors="replace") as stream:
                 for line in stream:
                     safe_line = line.strip()
+                    if re.fullmatch(r"NETFIX AUTH_RCV_FAIL role=[a-z-]+ pid=\d+ status=\d+ reason=(?:null-name|dead-sentinel|missing-name|dead-name|no-receive-right|port-died-during-wait|receive-right-lost|port-died|large-queued|large-discarded) capacity=\d+ message_size=\d+ trailer=\d+ large=[01]", safe_line):
+                        auth_rcv_events.append(safe_line)
                     if re.fullmatch(r"NETFIX MPROTECT_FAIL pid=\d+ size=\d+ prot=-?\d+ host_errno=\d+ guest_errno=\d+ mappings=-?\d+ limit=-?\d+", safe_line):
                         protect_failures.append(safe_line)
                     logd_crash = re.match(r"^ikernel: guest (?:breakpoint \(brk\)|illegal instruction|fault) \(/usr/libexec/logd pid (\d+)\):", safe_line)
@@ -723,6 +740,7 @@ def main():
             status = 1
         results.extend(auth_trace_events)
         results.extend(auth_lookup_events)
+        results.extend(auth_rcv_events)
         results.extend(protect_failures)
         guard_ok = any(re.fullmatch(r"NETFIX_GUARD_PROBE PASS page=16384 errno=0 operations=4096", x) for x in results)
         results.append(f"NETFIX_GUARD_GATE {'PASS' if guard_ok else 'FAIL'}")

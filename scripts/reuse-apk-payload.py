@@ -9,8 +9,9 @@ import subprocess
 import zipfile
 
 # Everything not explicitly audited here requires a full macOS build. In
-# particular gpu/, tools/fwprep/, guest driver sources, shared display protocol
-# and their build scripts must stay byte-for-byte identical to the base.
+# particular gpu/, guest driver sources, shared display protocol and their
+# build scripts must stay byte-for-byte identical to the base. fwprep is
+# rebuilt; its Go module files and dependency/license inputs are unchanged.
 ALLOWED_CHANGES = {
     ".github/workflows/apk.yml",
     ".github/workflows/test.yml",
@@ -20,7 +21,9 @@ ALLOWED_CHANGES = {
     "app/src/dev/idroid/panel/IdleDiagnostics.java",
     "app/src/dev/idroid/panel/PanelView.java",
     "docs/netfix-stability-bundle.md",
+    "docs/netfix-auth-dependencies.md",
     "kernel/bsd.cpp",
+    "kernel/ipc.cpp",
     "kernel/display_address.h",
     "kernel/memory_pressure_policy.h",
     "kernel/proc.cpp",
@@ -30,6 +33,9 @@ ALLOWED_CHANGES = {
     "scripts/reuse-apk-payload.py",
     "tests/guest/netfix_smoke.m",
     "tests/host/IdleCpuSampleTest.java",
+    "tests/host/msgtest.cpp",
+    "tools/fwprep/launchd.go",
+    "tools/fwprep/launchd_test.go",
     "tests/host/display_address_test.c",
     "tests/host/stability_policy_test.cpp",
     "tools/display-relay.c",
@@ -38,13 +44,13 @@ REBUILT = {
     "lib/arm64-v8a/libikernel.so",
     "lib/arm64-v8a/libidroidpanel.so",
     "lib/arm64-v8a/libidroidrelay.so",
+    "lib/arm64-v8a/libfwprep.so",
 }
 REQUIRED = {
     "lib/arm64-v8a/libgpuhost.so",
     "lib/arm64-v8a/libreims_vgpu.so",
     "lib/arm64-v8a/libreims_vgpu_compile.so",
     "lib/arm64-v8a/libvulkan_freedreno.so",
-    "lib/arm64-v8a/libfwprep.so",
     "assets/camera/ISP.mediacapture",
     "assets/audio/iDroidAudio.driver/iDroidAudio",
     "assets/daemons/idroid-installd",
