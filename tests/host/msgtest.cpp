@@ -264,10 +264,64 @@ static void receive_regressions() {
   } else ipc::port_destruct(wait.port, 0, 0);
 }
 
+static void destination_regressions() {
+  trap::Ctx ctx{};
+  uint32_t target = ipc::port_allocate(1), notify = ipc::port_allocate(1), prev = 0;
+  check(ipc::port_insert_right(target, target, 20) == 0, "make send reference");
+  check(ipc::port_request_notification(target, 70, 1, notify, 21, &prev) == 0,
+        "arm no-senders notification");
+  uint32_t msg[6] = {19, 24, target, 0, 0, 0x4343}; // COPY_SEND
+  ipc::MsgArgs a{};
+  a.options = 1; a.bits = msg[0]; a.send_size = sizeof msg; a.remote = target;
+  a.id = msg[5]; a.buf = reinterpret_cast<uint64_t>(msg);
+  uint32_t got = 0, rcv[16]{};
+  for (int i = 0; i < 32; ++i) {
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "copy send");
+    check(ipc::receive_into(target, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got)
+          == ipc::MACH_MSG_SUCCESS, "consume destination reference");
+  }
+  check(ipc::port_deallocate(target) == 0, "release final sender");
+  check(ipc::receive_into(notify, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got)
+        == ipc::MACH_MSG_SUCCESS && rcv[5] == 70,
+        "no-senders after the last real send reference");
+  check(ipc::port_insert_right(target, target, 20) == 0, "make send before death");
+  check(ipc::port_mod_refs(target, 1, -1) == 0, "destroy receive right");
+  msg[0] = 17; a.bits = 17;  // MOVE_SEND to an already dead name
+  uint32_t refs = 0;
+  check(ipc::port_get_refs(ipc::current_task(), target, 4, &refs) == 0 && refs == 1,
+        "one dead reference before failed send");
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_DEST,
+        "dead destination still returns an error");
+  check(ipc::port_get_refs(ipc::current_task(), target, 4, &refs) == 0 && refs == 1,
+        "failed destination does not consume dead reference");
+  ipc::port_deallocate(target);
+  ipc::port_destruct(notify, 0, 0);
+}
+
+static void semaphore_regression() {
+  struct Wait { uint32_t sem; uint64_t result; } w{ipc::semaphore_create(0), 0};
+  pthread_t th;
+  int rc = pthread_create(&th, nullptr, [](void* arg) -> void* {
+    auto* p = static_cast<Wait*>(arg);
+    p->result = ipc::semaphore_wait(p->sem, 2000000000LL);
+    return nullptr;
+  }, &w);
+  check(rc == 0, "start semaphore waiter");
+  if (rc) { ipc::semaphore_destroy(w.sem); return; }
+  for (unsigned i = 0; i < 1000 && ipc::semaphore_waiters(w.sem) <= 0; ++i) usleep(1000);
+  check(ipc::semaphore_waiters(w.sem) > 0, "waiter blocked");
+  check(ipc::semaphore_signal(w.sem, false) == 0, "signal blocked waiter");
+  check(ipc::semaphore_destroy(w.sem) == 0, "destroy signaled semaphore");
+  pthread_join(th, nullptr);
+  check(w.result == 0, "signal survives semaphore destruction");
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
   receive_regressions();
+  destination_regressions();
+  semaphore_regression();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY

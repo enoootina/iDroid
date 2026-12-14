@@ -126,6 +126,9 @@ if [ -n "${NETFIX_REUSE_APK:-}" ]; then
   scripts/build-fwprep.sh android
   cp build/android/fwprep "$O/lib/arm64-v8a/libfwprep.so"
   (cd "$O" && zip -q base.apk lib/arm64-v8a/libfwprep.so)
+  test -s build/gpu/host/bin/gpu-host
+  "$(dirname "$CC")/llvm-strip" -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libgpuhost.so)
   python3 scripts/reuse-apk-payload.py --copy "$NETFIX_REUSE_APK" "$O/base.apk"
 else
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's

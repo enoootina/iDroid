@@ -91,6 +91,8 @@ jobs:
           build/host/display-address-test
           c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/host/stability_policy_test.cpp -o build/host/stability-policy-test
           build/host/stability-policy-test
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/frame_hint_threads_test.cpp -o build/host/frame-hint-threads-test
+          build/host/frame-hint-threads-test
       - name: Java unit tests
         run: |
           mkdir -p build/host/java-classes

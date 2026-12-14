@@ -33,11 +33,30 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/types.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <time.h>
 
 #include <algorithm>
 #include <mutex>
 #include <vector>
+
+// The Power HAL's safe thread-list ceiling (upstream #1047). Include the
+// reporting thread, even when it is newer than the first 32 workers.
+inline std::vector<int32_t> frame_hint_threads(std::vector<int32_t> tids, int32_t reporter) {
+  tids.erase(std::remove_if(tids.begin(), tids.end(), [](int32_t t) { return t <= 0; }), tids.end());
+  if (reporter > 0) tids.push_back(reporter);
+  std::sort(tids.begin(), tids.end());
+  tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
+  if (tids.size() > 32) {
+    tids.resize(32);
+    if (reporter > 0 && !std::binary_search(tids.begin(), tids.end(), reporter)) {
+      tids.back() = reporter;
+      std::sort(tids.begin(), tids.end());
+    }
+  }
+  return tids;
+}
 
 class FrameHint {
  public:
@@ -50,19 +69,22 @@ class FrameHint {
   void report(int64_t actual_ns, int64_t period_ns) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     std::lock_guard<std::mutex> hold(lock_);
-    if (!load()) return;
     const int64_t now = now_ns();
-    if (threads_at_ == 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
+    target_ns_ = (period_ns * 3) / 4;
+    // Keep measuring even on devices without a working hint service.
+    note(now, actual_ns);
+    if (!load() || now < retry_at_) return;
+    if (!session_ || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
     if (!session_) return;
-    const int64_t effective_target = (period_ns * 3) / 4;
-    if (effective_target != target_ns_ && update_target_(session_, effective_target) == 0)
-      target_ns_ = effective_target;
+    if (target_ns_ != applied_target_ns_) {
+      if (update_target_(session_, target_ns_) != 0) { fail_session(now); return; }
+      applied_target_ns_ = target_ns_;
+    }
     int64_t reported_ns = actual_ns;
     if (last_report_at_ > 0 && now - last_report_at_ > kIdleGapNs)
-      reported_ns = std::max(actual_ns, effective_target * 2);
+      reported_ns = std::max(actual_ns, target_ns_ * 2);
     last_report_at_ = now;
-    report_(session_, reported_ns);
-    note(now, actual_ns);
+    if (report_(session_, reported_ns) != 0) fail_session(now);
   }
 
  private:
@@ -110,28 +132,56 @@ class FrameHint {
     std::vector<int32_t> tids;
     DIR* dir = opendir("/proc/self/task");
     if (!dir) return tids;
-    while (dirent* e = readdir(dir))
-      if (e->d_name[0] >= '0' && e->d_name[0] <= '9') tids.push_back(atoi(e->d_name));
+    while (dirent* e = readdir(dir)) {
+      if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+      const int32_t tid = atoi(e->d_name);
+      if (tid > 0 && syscall(SYS_tgkill, getpid(), tid, 0) == 0) tids.push_back(tid);
+    }
     closedir(dir);
-    std::sort(tids.begin(), tids.end());
     return tids;
   }
 
   // The session of this process's threads as they are now, made or changed where they differ
   // from its own.
+  void fail_session(int64_t now) {
+    if (session_) close_(session_);
+    session_ = nullptr;
+    tids_.clear();
+    last_report_at_ = 0;
+    retry_at_ = now + 15 * kSecondNs;
+    single_thread_ = true;
+    if (!refused_) say_("the frame hint: session unavailable; retry in 15 seconds");
+    refused_ = true;
+  }
+
   void update_threads(int64_t now) {
     threads_at_ = now;
-    std::vector<int32_t> tids = threads();
-    if (tids.empty() || tids == tids_) return;
+    const int32_t self = static_cast<int32_t>(syscall(SYS_gettid));
+    // Once a changing worker list is refused, use just the live reporting
+    // thread. Do not retry the same invalid list every two seconds.
+    std::vector<int32_t> tids = single_thread_ ? std::vector<int32_t>{self} :
+        frame_hint_threads(threads(), self);
+    if (tids.empty() || (session_ && tids == tids_)) return;
     if (session_ && set_threads_ && set_threads_(session_, tids.data(), tids.size()) == 0) {
       tids_ = std::move(tids);
       return;
     }
-    if (session_) close_(session_);
-    session_ = create_(manager_, tids.data(), tids.size(), target_ns_ ? target_ns_ : kSecondNs / 60);
-    if (!session_ && !refused_) say_("the frame hint: the session of %zu threads was refused", tids.size());
-    refused_ = !session_;
-    tids_ = session_ ? std::move(tids) : std::vector<int32_t>();
+    if (session_) {
+      close_(session_);
+      session_ = nullptr;
+    }
+    session_ = create_(manager_, tids.data(), tids.size(), target_ns_);
+    if (!session_ && tids.size() > 1) {
+      single_thread_ = true;
+      tids = {self};
+      session_ = create_(manager_, tids.data(), tids.size(), target_ns_);
+      if (session_) say_("the frame hint: using a single-thread fallback");
+    }
+    if (!session_) { fail_session(now); return; }
+    refused_ = false;
+    applied_target_ns_ = target_ns_;
+    last_report_at_ = 0;
+    tids_ = std::move(tids);
   }
 
   // Once a second while frames are reported: how many, their median and longest time, and
@@ -151,7 +201,7 @@ class FrameHint {
 
   void (*say_)(const char* fmt, ...);
   std::mutex lock_;  // all below
-  bool loaded_ = false, refused_ = false;
+  bool loaded_ = false, refused_ = false, single_thread_ = false;
   void* manager_ = nullptr;
   void* session_ = nullptr;
   CreateSession create_ = nullptr;
@@ -162,7 +212,7 @@ class FrameHint {
   std::vector<int32_t> tids_;  // the session's
   int64_t threads_at_ = 0;     // when they were last read
   int64_t last_report_at_ = 0;
-  int64_t target_ns_ = 0;
+  int64_t target_ns_ = 0, applied_target_ns_ = 0, retry_at_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;
 };

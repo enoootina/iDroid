@@ -9,9 +9,9 @@ import subprocess
 import zipfile
 
 # Everything not explicitly audited here requires a full macOS build. In
-# particular gpu/, guest driver sources, shared display protocol and their
-# build scripts must stay byte-for-byte identical to the base. fwprep is
-# rebuilt; its Go module files and dependency/license inputs are unchanged.
+# particular GPU library/bundle sources, guest drivers, shared display protocol
+# and their build scripts must stay byte-for-byte identical to the base.
+# GPU host and fwprep are rebuilt with pinned, unchanged dependency inputs.
 ALLOWED_CHANGES = {
     ".github/workflows/apk.yml",
     ".github/workflows/test.yml",
@@ -54,15 +54,21 @@ ALLOWED_CHANGES = {
     "kernel/bsd_if.cpp",
     "kernel/signals.cpp",
     "docs/netfix-stability-round3.md",
+    "docs/netfix-stability-round4.md",
+    "app/src/dev/idroid/panel/GuestFiles.java",
+    "tools/fwprep/poster_recovery.go",
+    "tools/fwprep/poster_recovery_test.go",
+    "gpu/host/frame_hint.hpp",
+    "tests/host/frame_hint_threads_test.cpp",
 }
 REBUILT = {
     "lib/arm64-v8a/libikernel.so",
     "lib/arm64-v8a/libidroidpanel.so",
     "lib/arm64-v8a/libidroidrelay.so",
     "lib/arm64-v8a/libfwprep.so",
+    "lib/arm64-v8a/libgpuhost.so",
 }
 REQUIRED = {
-    "lib/arm64-v8a/libgpuhost.so",
     "lib/arm64-v8a/libreims_vgpu.so",
     "lib/arm64-v8a/libreims_vgpu_compile.so",
     "lib/arm64-v8a/libvulkan_freedreno.so",

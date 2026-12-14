@@ -254,6 +254,18 @@ jobs:
       - name: Rebuild current ikernel
         run: scripts/build.sh
 
+      - name: Rebuild GPU host against pinned signed libraries
+        run: |
+          set -euo pipefail
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/frame_hint_threads_test.cpp -o "$RUNNER_TEMP/frame-hint-threads-test"
+          "$RUNNER_TEMP/frame-hint-threads-test"
+          scripts/gpu-sources.sh reims-vgpu
+          mkdir -p build/gpu/dist/{lib,bin,include}
+          unzip -p "$BASE_APK" lib/arm64-v8a/libreims_vgpu.so > build/gpu/dist/lib/libreims_vgpu.so
+          unzip -p "$BASE_APK" lib/arm64-v8a/libreims_vgpu_compile.so > build/gpu/dist/bin/reims-vgpu-compile
+          cp work/src/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h build/gpu/dist/include/
+          scripts/build-gpu.sh host
+
       - name: Restore permanent signing key
         env:
           KEYSTORE: ${{ secrets.NETFIX_NEXT_KEYSTORE }}

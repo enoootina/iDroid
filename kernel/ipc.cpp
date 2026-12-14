@@ -59,6 +59,7 @@ struct Msg {
   uint32_t bits;
   uint32_t id;
   uint32_t dest_right;
+  bool dest_send_ref;  // real send reference acquired by header copyin
   uint32_t reply_port;
   uint8_t reply_right;
   uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
@@ -101,6 +102,7 @@ struct Port {
   Msg* interest_pending;      // latest change waiting for that reply
   bool interest_queued;       // a callback waits unread at the wake port: it says it all
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
+  int32_t last_receiver_pid;  // diagnostic only, valid while this generation remains
   Msg* head;
   Msg* tail;
   uint32_t count;
@@ -335,6 +337,7 @@ uint32_t alloc_port(Kind kind) {
     p.alive = true;
     p.kind = kind;
     p.recv_task = -1;
+    p.last_receiver_pid = -1;
     p.hook_task = -1;
     p.owner_task = -1;
     return id;
@@ -816,6 +819,8 @@ void kill_port(uint32_t id, bool wake_self) {
       return;
     }
   }
+  p.last_receiver_pid = p.recv_task >= 0 && p.recv_task < kMaxTasks &&
+      g->tasks[p.recv_task].used ? g->tasks[p.recv_task].pid : -1;
   p.alive = false;
   p.recv_task = -1;
   while (Msg* m = p.head) {
@@ -836,7 +841,7 @@ void kill_port(uint32_t id, bool wake_self) {
     e.sonce = 0;
     e.was_port = id;
     e.port = kDead;
-    e.port_gen = 0;
+    // Retired generation is metadata only, not a live right.
     if (clear_reverse) rev(t)[id] = 0;
     if (e.dn_notify) {
       NotifyRef dn = e.dn_notify;
@@ -996,6 +1001,14 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
   }
   *id_out = id;
   return true;
+}
+
+// An invalid destination must not consume a dead-name reference.
+// Body descriptors have different rules; keep their copyin unchanged.
+bool copyin_destination(uint32_t name, uint32_t disposition, uint32_t* id, uint8_t* right) {
+  Entry* e = entry(name);
+  if (!e || e->dead_urefs || !port_alive(e->port, e->port_gen)) return false;
+  return copyin(name, disposition, id, right) && *id && *id != kDead;
 }
 
 uint32_t trailer_size(uint64_t options) {
@@ -1208,6 +1221,12 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   meta.local_name = idx ? name_of(idx) : 0;
   meta.seqno = dp.seqno++;
   meta.context = dp.context;
+  // The destination reference acquired at send time is consumed by copyout.
+  // Synthetic timer/callback notifications did not acquire such a reference.
+  if (m->dest_send_ref) {
+    m->dest_send_ref = false;
+    drop_send(dest_id);
+  }
   if (m->bits & 0x80000000u) {
     for (uint32_t i = 0; i < m->ndesc; ++i) {
       Desc& d = m->descs[i];
@@ -1438,6 +1457,10 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
               m->sender_asid ? m->sender_asid : 100000, 1};
           memcpy(error_trailer + 20, audit, sizeof(audit));
           memcpy(error_trailer + 52, &context, sizeof(context));
+          if (m->dest_send_ref) {
+            m->dest_send_ref = false;
+            drop_send(id);
+          }
           destroy_msg(m);
           if (cap < sizeof(header) + trailer) return MACH_RCV_INVALID_DATA;
           memcpy(buf, header, sizeof(header));
@@ -1942,6 +1965,7 @@ uint64_t semaphore_signal(uint32_t name, bool all) {
   return 0;
 }
 
+// Backport upstream iDroid #1584: keep a signaled wait across destruction.
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
   auto now = [] {
     timespec t;
@@ -1953,36 +1977,53 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
     int64_t t = now();
     deadline = timeout_ns > INT64_MAX - t ? INT64_MAX : t + timeout_ns;
   }
-  bool waited = false;
-  uint32_t gen = 0;
+  // The wait is the semaphore's from here on, not the name's: XNU's waiter holds a reference,
+  // and a signal gives it its answer at once. Here it finds that out once it runs, and by then
+  // the semaphore may be destroyed, by the very thread that signaled it, and its name gone.
+  // The port's slot keeps the count and the broadcasts until it is allocated again, which its
+  // generation tells.
+  Port* p = nullptr;
+  uint32_t port_gen = 0, broadcast = 0;
+  bool interrupted = false;
   while (true) {
-    Port* p;
     uint32_t seq;
     int64_t left = -1;
     {
       IpcHold h;
-      p = semaphore_port(name);
-      if (!p) return waited ? 37 /*KERN_TERMINATED*/ : not_a_semaphore(name);
-      if (waited && p->seqno != gen) return 0;
+      const bool waited = p != nullptr;
+      if (!waited) {
+        p = semaphore_port(name);
+        if (!p) return not_a_semaphore(name);
+        port_gen = p->gen;
+        broadcast = p->seqno;
+      } else if (p->gen != port_gen) {
+        return 37;  // KERN_TERMINATED
+      }
+      if (p->seqno != broadcast) return 0;
       if (p->kobj_data) {
         --p->kobj_data;
         return 0;
       }
+      if (!p->used || !p->alive) return 37;  // KERN_TERMINATED: destroyed, and no signal for this one
+      if (interrupted) return 14;  // KERN_ABORTED: the wake before it was for another waiter
       if (timeout_ns >= 0 && (left = deadline - now()) <= 0) return 49;
-      if (!waited) {
-        gen = p->seqno;
-        waited = true;
-      }
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
-    bool interrupted = false;
     shm::wait(&p->seq, seq, left, &interrupted);
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
-    // A signal ends the wait, as it does XNU's abortable one: the caller gets
-    // KERN_ABORTED (EINTR) rather than sleeping out the timeout.
-    if (interrupted) return 14;  // KERN_ABORTED
+    // A signal (a POSIX one) ends the wait, as it does XNU's abortable one: the caller gets
+    // KERN_ABORTED (EINTR) rather than sleeping out the timeout. Only where the semaphore had
+    // been signaled or destroyed by then is there an answer to look for first; what comes
+    // after the interruption is for the other waiters.
+    if (interrupted && p->seq.load(std::memory_order_acquire) == seq) return 14;  // KERN_ABORTED
   }
+}
+
+int semaphore_waiters(uint32_t name) {
+  IpcHold h;
+  Port* p = semaphore_port(name);
+  return p ? static_cast<int>(p->waiters.load(std::memory_order_relaxed)) : -1;
 }
 
 // Eventlinks (os_eventlink: the real-time threads of Core Audio's out-of-process converters):
@@ -2437,7 +2478,6 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
         e->sonce = 0;
         e->was_port = e->port;
         e->port = kDead;
-        e->port_gen = 0;
       }
       if (e->dead_urefs || e->port == kDead) {
         // Only a send-possible request takes a name that is dead already, and is answered
@@ -2592,7 +2632,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   const uint32_t notifier = port_for_key(reply_notifier);
   uint32_t dest_id;
   uint8_t right;
-  if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead) {
+  if (!copyin_destination(dest_name, dest_disposition, &dest_id, &right)) {
     drop_send(notifier);
     return MACH_SEND_INVALID_DEST;
   }
@@ -2611,6 +2651,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   m->sender_auid = -1;
   m->sender_asid = 100000;
   m->dest_right = right;
+  m->dest_send_ref = right == R_SEND;
   if (notifier) {
     m->descs[0].port = notifier;
     m->starts_io_interest = true;
@@ -2632,12 +2673,14 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     const auth_lookup::Service* lookup = nullptr;
     bool lookup_token_only = false;
     const char* invalid_reason = nullptr;
+    uint32_t dead_slot = 0, dead_generation = 0;
+    int32_t dead_receiver = -1;
     int32_t peer_pid = -1;
     DeallocList deallocs;
     {
       IpcHold h;
       Entry* re = entry(a.remote);
-      if (re && !re->dead_urefs && re->port != kDead && g->ports[re->port].kind == Kind::kKobj) {
+      if (re && !re->dead_urefs && port_alive(re->port, re->port_gen) && g->ports[re->port].kind == Kind::kKobj) {
         kind = g->ports[re->port].kobj;
         kdata = g->ports[re->port].kobj_data;
       } else {
@@ -2648,9 +2691,16 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           before_copy = !a.remote ? "null" : a.remote == kDead ? "dead-sentinel" :
               !re ? "missing-name" : re->dead_urefs ? "dead-name" :
               !re->send_urefs && !re->recv && !re->sonce ? "no-rights" : "disposition-or-stale";
-        if (!copyin(a.remote, remote_disp, &dest_id, &right) || !dest_id || dest_id == kDead) {
+        if (!copyin_destination(a.remote, remote_disp, &dest_id, &right)) {
           Entry* de = entry(a.remote);
           invalid_reason = before_copy;
+          if (trace_auth && de && de->dead_urefs && de->was_port && de->was_port < kMaxPorts) {
+            dead_slot = de->was_port;
+            dead_generation = de->port_gen;
+            const Port& retired = g->ports[dead_slot];
+            if (dead_generation && retired.gen == dead_generation && !retired.alive)
+              dead_receiver = retired.last_receiver_pid;
+          }
           ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
                g->tasks[g_task].pid, a.id, a.remote,
                !de ? "no such name" : de->dead_urefs ? "dead name" : "no send right",
@@ -2698,6 +2748,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               }
             }
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
+            m->dest_send_ref = right == R_SEND;
             enqueue(dest_id, m);
           }
         }
@@ -2710,6 +2761,12 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       if (send_err) {
         auth_trace::event(S::IpcError, a.id, send_err);
         if (invalid_reason) auth_lookup::invalid_dest(a.id, invalid_reason);
+        if (dead_slot) {
+          static std::atomic<unsigned> samples{0};
+          if (auth_lookup::budget(samples, 96))
+            logf("NETFIX AUTH_DEAD_DEST role=%s pid=%d id=%u slot=%u generation=%u former_receiver=%d",
+                 auth_trace::active(), proc::self_pid(), a.id, dead_slot, dead_generation, dead_receiver);
+        }
       } else if (bootstrap) {
         auth_trace::event(S::Bootstrap, a.id, 0, peer_pid, dependency ? dependency : "other");
         auth_lookup::request(a.id, a.local, lookup, lookup_token_only);

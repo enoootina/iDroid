@@ -635,6 +635,7 @@ func ownJobs(root string, lds map[string]any) bool {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	recoverPoster := fl.Bool("recover-poster", false, "back up invalid poster state after a confirmed crash loop")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -661,6 +662,11 @@ func jobCmd(args []string) error {
 		return err
 	}
 	if !isWatch(*root) {
+		if *recoverPoster {
+			if err := recoverPosterStore(*root); err != nil {
+				fmt.Printf("NETFIX POSTER_RECOVERY status=failed: %v\n", err)
+			}
+		}
 		reportNetFixAccountJobs(*root)
 		writeNetFixServiceCatalog(*root)
 	}

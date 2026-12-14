@@ -50,6 +50,7 @@ uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
 // timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+int semaphore_waiters(uint32_t name);  // deterministic host regression synchronization
 
 // Mach eventlinks: a pair of ends, a send right to each in the caller's space.
 void eventlink_create(uint32_t names[2]);
