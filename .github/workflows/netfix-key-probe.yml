@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Credential-free comparison of two public Security API paths on one disposable guest.
+# Credential-free comparison of key providers and access controls on one disposable guest.
 name: NetFix native P-256 comparison (LLVM)
 
 on:
@@ -149,7 +149,7 @@ jobs:
           test -f "$IDROID_LOCAL_DIR/root/sbin/launchd"
           df -h "$IDROID_LOCAL_DIR"
 
-      - name: Run both key checks after boot and require valid signatures
+      - name: Run four key and access control cases on a single boot
         timeout-minutes: 12
         env:
           NETFIX_PROBE_SHA256: ${{ needs.keyprobe.outputs.sha256 }}

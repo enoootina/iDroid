@@ -10,7 +10,7 @@ typedef struct {
     long code;
 } Result;
 
-static BOOL exercise(BOOL enclave, Result *r) {
+static BOOL exercise(BOOL enclave, BOOL withACL, Result *r) {
     CFErrorRef error = NULL;
     SecKeyRef key = NULL, pub = NULL;
     CFDataRef signature = NULL;
@@ -22,13 +22,15 @@ static BOOL exercise(BOOL enclave, Result *r) {
             (__bridge id)kSecPrivateKeyAttrs: priv,
             (__bridge id)kSecPublicKeyAttrs: @{(__bridge id)kSecAttrIsPermanent: @NO}
         } mutableCopy];
-        if (enclave) {
+        if (withACL) {
             r->stage = "access";
             id acl = CFBridgingRelease(SecAccessControlCreateWithFlags(
                 NULL, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
                 kSecAccessControlPrivateKeyUsage, &error));
             if (!acl) return NO;
             priv[(__bridge id)kSecAttrAccessControl] = acl;
+        }
+        if (enclave) {
             params[(__bridge id)kSecAttrTokenID] = (__bridge id)kSecAttrTokenIDSecureEnclave;
         }
 
@@ -86,15 +88,14 @@ static BOOL exercise(BOOL enclave, Result *r) {
     }
 }
 
-static BOOL probe(BOOL enclave) {
-    const char *mode = enclave ? "enclave" : "software";
+static BOOL probe(const char *mode, BOOL enclave, BOOL withACL) {
     printf("NETFIX_KEY BEGIN mode=%s\n", mode);
     fflush(stdout);
     Result r = {"exception", "none", "unknown", 0};
     BOOL ok = NO;
     @try {
         @autoreleasepool {
-            ok = exercise(enclave, &r);
+            ok = exercise(enclave, withACL, &r);
         }
     } @catch (id ignored) {
         r = (Result){"exception", "none", "unknown", 0};
@@ -109,13 +110,23 @@ static BOOL probe(BOOL enclave) {
 int main(void) {
     puts("NETFIX_KEY READY");
     fflush(stdout);
-    for (int second = 0; access("/private/var/idroid/netfix-key-probe.go", F_OK) != 0; second++) {
-        if (second >= 390) return 2;
-        sleep(1);
+    // The host releases each case independently after sampling the preceding interval.
+    const char *modes[] = {"software_default", "software_acl", "enclave_default", "enclave_acl"};
+    const char *signals[] = {
+        "/private/var/idroid/netfix-key-probe.go.software_default",
+        "/private/var/idroid/netfix-key-probe.go.software_acl",
+        "/private/var/idroid/netfix-key-probe.go.enclave_default",
+        "/private/var/idroid/netfix-key-probe.go.enclave_acl"
+    };
+    int passed = 1;
+    for (unsigned i = 0; i < 4; ++i) {
+        for (int second = 0; access(signals[i], 0) != 0; ++second) {
+            if (second >= (i == 0 ? 390 : 90)) return 2;
+            sleep(1);
+        }
+        if (!probe(modes[i], i >= 2, i % 2 != 0)) passed = 0;
     }
-    BOOL software = probe(NO);
-    BOOL enclave = probe(YES);
     puts("NETFIX_KEY DONE");
     fflush(stdout);
-    return software && enclave ? 0 : 1;
+    return passed ? 0 : 1;
 }

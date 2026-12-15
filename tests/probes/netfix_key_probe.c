@@ -43,8 +43,7 @@ static Ref dict(const Ref *keys, const Ref *values, Index count) {
                               &kCFTypeDictionaryValueCallBacks);
 }
 
-static int exercise(int enclave) {
-    const char *mode = enclave ? "enclave" : "software";
+static int exercise(const char *mode, int enclave, int withACL) {
     const char *stage = "access", *token = "unknown", *domain = "none";
     Ref error = 0, acl = 0, bits = 0, priv = 0, pub = 0, params = 0, key = 0;
     Ref attrs = 0, verifyKey = 0, message = 0, changed = 0, signature = 0;
@@ -54,14 +53,14 @@ static int exercise(int enclave) {
     printf("NETFIX_KEY BEGIN mode=%s\n", mode);
     fflush(0);
 
-    if (enclave) {
+    if (withACL) {
         acl = SecAccessControlCreateWithFlags(0, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
                                               kSecAccessControlPrivateKeyUsage, &error);
         if (!acl) goto done;
     }
     const Ref attrKeys[] = {kSecAttrIsPermanent, kSecAttrAccessControl};
     const Ref attrValues[] = {kCFBooleanFalse, acl};
-    priv = dict(attrKeys, attrValues, enclave ? 2 : 1);
+    priv = dict(attrKeys, attrValues, withACL ? 2 : 1);
     pub = dict(attrKeys, attrValues, 1);
     bits = CFNumberCreate(0, kCFNumberSInt32Type, &size);
     if (!priv || !pub || !bits) goto done;
@@ -117,13 +116,23 @@ done:
 int main(void) {
     puts("NETFIX_KEY READY");
     fflush(0);
-    for (int i = 0; access("/private/var/idroid/netfix-key-probe.go", 0) != 0; ++i) {
-        if (i >= 390) return 2;
-        sleep(1);
+    // The host releases each case independently after sampling the preceding interval.
+    const char *modes[] = {"software_default", "software_acl", "enclave_default", "enclave_acl"};
+    const char *signals[] = {
+        "/private/var/idroid/netfix-key-probe.go.software_default",
+        "/private/var/idroid/netfix-key-probe.go.software_acl",
+        "/private/var/idroid/netfix-key-probe.go.enclave_default",
+        "/private/var/idroid/netfix-key-probe.go.enclave_acl"
+    };
+    int passed = 1;
+    for (unsigned i = 0; i < 4; ++i) {
+        for (int second = 0; access(signals[i], 0) != 0; ++second) {
+            if (second >= (i == 0 ? 390 : 90)) return 2;
+            sleep(1);
+        }
+        if (!exercise(modes[i], i >= 2, i % 2 != 0)) passed = 0;
     }
-    int software = exercise(0);
-    int enclave = exercise(1);
     puts("NETFIX_KEY DONE");
     fflush(0);
-    return software && enclave ? 0 : 1;
+    return passed ? 0 : 1;
 }

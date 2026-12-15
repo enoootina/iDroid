@@ -20,9 +20,9 @@ spec = importlib.util.spec_from_file_location("netfix_boot", Path(__file__).with
 boot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boot)
 
-MODES = ("software", "enclave")
+MODES = ("software_default", "software_acl", "enclave_default", "enclave_acl")
 RESULT = re.compile(
-    rb"NETFIX_KEY RESULT mode=(software|enclave) "
+    rb"NETFIX_KEY RESULT mode=((?:software|enclave)_(?:default|acl)) "
     rb"stage=(access|create|attributes|public|sign|verify|negative|ok|exception) "
     rb"domain=(none|osstatus|ctk|other) code=(-?[0-9]{1,19}) token=(yes|no|unknown)")
 READY = b"NETFIX_KEY READY"
@@ -35,7 +35,7 @@ def parse(data):
     lines = [line for line in data.splitlines() if line.startswith(b'NETFIX_KEY')]
     if not lines or DONE not in lines:
         return None
-    if len(lines) != 6 or lines[0] != READY or lines[-1] != DONE:
+    if len(lines) != 2 + 2 * len(MODES) or lines[0] != READY or lines[-1] != DONE:
         raise ValueError("invalid guest message framing")
     results = []
     for i, mode in enumerate(MODES):
@@ -47,7 +47,7 @@ def parse(data):
         stage, domain, code, token = m[2].decode(), m[3].decode(), int(m[4]), m[5].decode()
         if not -(2**63) <= code < 2**63:
             raise ValueError("code outside signed range")
-        if stage == "ok" and (domain, code, token) != ("none", 0, ("no", "yes")[i]):
+        if stage == "ok" and (domain, code, token) != ("none", 0, "yes" if mode.startswith("enclave_") else "no"):
             raise ValueError("inconsistent success")
         results.append((mode, stage, domain, code, token))
     return results
@@ -65,6 +65,12 @@ def read_status(path):
         if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
             raise ValueError("invalid control file")
         return f.read(65536)
+
+
+def gate(trigger, mode):
+    if mode not in MODES:
+        raise ValueError("unknown case")
+    return trigger.with_name(trigger.name + "." + mode)
 
 
 def register(root, probe, digest):
@@ -85,7 +91,7 @@ def register(root, probe, digest):
     control.mkdir(mode=0o755, exist_ok=True)
     status = control / "netfix-key-probe.log"
     trigger = control / "netfix-key-probe.go"
-    if trigger.is_symlink() or trigger.exists():
+    if any(gate(trigger, m).is_symlink() or gate(trigger, m).exists() for m in MODES):
         raise ValueError("stale trigger")
     with status.open("xb"):
         pass
@@ -172,24 +178,38 @@ def compare(proc, kernel, home, status, trigger, counters):
     else:
         raise TimeoutError("guest readiness")
     print(f"NETFIX_KEY HOME_READY securityd={int(service)} command=1 boot_seconds={int(elapsed)}")
-    before, initial132 = counters.unsupported, counters.shape132
-    with trigger.open("xb") as f:
-        f.write(b"1\n")
+    # Leave all four cases in one process. Separating the release windows
+    # prevents one call from being counted in two cases. Other services can
+    # still be active, so the counts are temporal and not caller attribution.
     deadline = time.monotonic() + 90
-    while time.monotonic() < deadline:
-        data = read_status(status)
-        if (results := parse(data)) is not None:
-            break
-        if proc.poll() is not None:
-            raise RuntimeError("guest exited")
-        time.sleep(.2)
-    else:
-        print("NETFIX_KEY INCOMPLETE", *(f"{m}_begun={int(('NETFIX_KEY BEGIN mode='+m).encode() in data.splitlines())}"
-                                         for m in MODES))
-        raise TimeoutError("incomplete command")
-    time.sleep(.5)
-    print(f"NETFIX_KEY AKS43_UNSUPPORTED before={before} interval={counters.unsupported-before} "
-          f"input132_before={initial132} input132_interval={counters.shape132-initial132}")
+    results = None
+    for i, mode in enumerate(MODES):
+        quiet = counters.unsupported
+        time.sleep(1.0)
+        before, initial132 = counters.unsupported, counters.shape132
+        with gate(trigger, mode).open("xb") as f:
+            f.write(b"1\n")
+        while time.monotonic() < deadline:
+            data = read_status(status)
+            if proc.poll() is not None:
+                raise RuntimeError("guest exited")
+            if i + 1 == len(MODES):
+                results = parse(data)
+                if results is not None:
+                    break
+            else:
+                complete = [m[1].decode() for line in data.splitlines() if (m := RESULT.fullmatch(line))]
+                if complete == list(MODES[:i+1]):
+                    break
+            time.sleep(.1)
+        else:
+            print(f"NETFIX_KEY INCOMPLETE mode={mode}")
+            raise TimeoutError("incomplete command")
+        time.sleep(.5)
+        print(f"NETFIX_KEY AKS43_UNSUPPORTED mode={mode} idle={before-quiet} "
+              f"interval={counters.unsupported-before} input132_interval={counters.shape132-initial132}")
+    if results is None:
+        raise RuntimeError("missing final result")
     for mode, stage, domain, code, token in results:
         print(f"NETFIX_KEY RESULT mode={mode} stage={stage} domain={domain} code={code} token={token}")
     return all(r[1] == "ok" for r in results)

@@ -8,6 +8,8 @@ from pathlib import Path
 import plistlib
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest.mock import Mock, patch
 
 script = Path(__file__).resolve().parents[2] / "scripts/netfix-key-probe.py"
 spec = importlib.util.spec_from_file_location("netfix_key", script)
@@ -15,10 +17,14 @@ probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 
 OK = b"""NETFIX_KEY READY
-NETFIX_KEY BEGIN mode=software
-NETFIX_KEY RESULT mode=software stage=ok domain=none code=0 token=no
-NETFIX_KEY BEGIN mode=enclave
-NETFIX_KEY RESULT mode=enclave stage=ok domain=none code=0 token=yes
+NETFIX_KEY BEGIN mode=software_default
+NETFIX_KEY RESULT mode=software_default stage=ok domain=none code=0 token=no
+NETFIX_KEY BEGIN mode=software_acl
+NETFIX_KEY RESULT mode=software_acl stage=ok domain=none code=0 token=no
+NETFIX_KEY BEGIN mode=enclave_default
+NETFIX_KEY RESULT mode=enclave_default stage=ok domain=none code=0 token=yes
+NETFIX_KEY BEGIN mode=enclave_acl
+NETFIX_KEY RESULT mode=enclave_acl stage=ok domain=none code=0 token=yes
 NETFIX_KEY DONE
 """
 
@@ -26,15 +32,55 @@ NETFIX_KEY DONE
 class Comparison(unittest.TestCase):
     def test_complete(self):
         results = probe.parse(b"ignored\n"+OK)
-        self.assertEqual(results, [("software", "ok", "none", 0, "no"), ("enclave", "ok", "none", 0, "yes")])
+        self.assertEqual([r[0] for r in results], list(probe.MODES))
+        self.assertEqual([r[4] for r in results], ["no", "no", "yes", "yes"])
+        self.assertTrue(all(r[1:4] == ("ok", "none", 0) for r in results))
 
     def test_refused(self):
         failed = OK.replace(b"stage=ok domain=none code=0 token=yes",
                             b"stage=create domain=osstatus code=-26275 token=unknown")
-        self.assertEqual(probe.parse(failed)[1], ("enclave", "create", "osstatus", -26275, "unknown"))
+        self.assertEqual(probe.parse(failed)[2], ("enclave_default", "create", "osstatus", -26275, "unknown"))
+        self.assertEqual(probe.parse(failed)[3], ("enclave_acl", "create", "osstatus", -26275, "unknown"))
+
+    def test_control_signals(self):
+        names = [probe.gate(Path("netfix-key-probe.go"), mode).name for mode in probe.MODES]
+        self.assertEqual(len(set(names)), 4)
+        for file in ("netfix_key_probe.c", "netfix_key_probe.m"):
+            source = (script.parents[1] / "tests/probes" / file).read_text()
+            for name in names:
+                self.assertIn('"/private/var/idroid/' + name + '"', source)
+        with self.assertRaises(ValueError):
+            probe.gate(Path("trigger"), "other")
 
     def test_incomplete(self):
         self.assertIsNone(probe.parse(OK[:-8]))
+
+    def test_runs_last_case_even_if_first_enclave_request_fails(self):
+        guest = OK.replace(b"stage=ok domain=none code=0 token=yes",
+                           b"stage=create domain=osstatus code=-26275 token=unknown", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, status, go = root / "home", root / "status", root / "go"
+            home.write_bytes(b"1\n")
+            lines = guest.splitlines(keepends=True)
+            status.write_bytes(lines[0])
+            now = [0.0]
+            def advance(delay):
+                now[0] += delay
+                released = sum(probe.gate(go, m).exists() for m in probe.MODES)
+                end = len(lines) if released == 4 else 1 + 2 * released
+                status.write_bytes(b"".join(lines[:end]))
+            proc = Mock()
+            proc.poll.return_value = None
+            counters = probe.Counters(io.BytesIO())
+            output = io.StringIO()
+            with (patch.object(probe.time, "sleep", advance),
+                  patch.object(probe.time, "monotonic", lambda: now[0]),
+                  patch.object(probe.boot, "kernel_processes", return_value={1:"launchd", 2:"securityd"}),
+                  redirect_stdout(output)):
+                self.assertFalse(probe.compare(proc, None, home, status, go, counters))
+            self.assertEqual(output.getvalue().count("NETFIX_KEY RESULT"), 4)
+            self.assertIn("mode=enclave_acl stage=ok", output.getvalue())
 
     def test_malformed(self):
         for bad in (OK + OK, OK.replace(b"token=yes", b"token=no"), OK.replace(b"domain=none", b"domain=invalid"),
