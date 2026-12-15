@@ -24,17 +24,17 @@ permissions:
 env:
   # Legacy protocol field name: this is the exact diagnostic source, not a
   # released production build. The baseline APK tree is verified separately.
-  PRODUCTION_SHA: 28524420a2b96f39a2a597dae4aeacab1cc3cb49
+  PRODUCTION_SHA: 2b432944ec213c22689f366985066fd161b360a0
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. The mode controls both the reviewed source paths and the kernel flag.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ARTIFACT_ID: '16824048720'
-  ACM_KERNEL_RUN_ID: '49423222211'
-  ACM_KERNEL_ZIP_SIZE: '8028573'
-  ACM_KERNEL_ZIP_SHA256: 057006e63718dae996febea2c52e616833c7ccc1fec04b98b34c07a4d273815b
-  ACM_KERNEL_SHA256: 60841957175f65d7b546d6eae52388a0314d5f2d5b228065bb6402aadf44595c
+  ACM_KERNEL_ARTIFACT_ID: '16826421485'
+  ACM_KERNEL_RUN_ID: '49425261067'
+  ACM_KERNEL_ZIP_SIZE: '8030690'
+  ACM_KERNEL_ZIP_SHA256: 5056578fdf28e3cacd2a55d27bfa0719f914465789399870607753891086ba33
+  ACM_KERNEL_SHA256: 6302c183e02f12e635293ad7854c5055badad54b513c3d8b8c3d09264017d9f4
   # Commitment to a random controller key kept outside the repository. This is
   # neither the controller key nor any part of the user's account credentials.
   RUNTIME_CONTROLLER_SHA256: f76acb958d3ae391f810cc01412f443b99f8ab3291135d73724a1b677891332c

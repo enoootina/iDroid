@@ -180,3 +180,43 @@ All three control batches completed; the independently decrypted final result
 reported **cleanup PASS**, with no unfinished sequence. This trace confirms the
 specific request to target in an isolated empty-context experiment. It does not
 establish successful sign-in, a working credential, or an APK fix.
+
+## Empty-context native result — 2026-12-15
+
+[Runtime 49423757248](https://github.com/enoootina/iDroid/actions/runs/49423757248)
+used source `28524420a2b96f39a2a597dae4aeacab1cc3cb49` (tree
+`cf34774805b5fdd1a470ed45059cad2abb08cd99`) and harness
+`8c14659bb6f588258023d7fb8d2c2047f610c328`. Its isolated context kernel passed
+the real ARM64 core, bridge and IOKit checks in
+[build 49423222211](https://github.com/enoootina/iDroid/actions/runs/49423222211).
+
+The live panel reached Settings and the manual Apple Account form with empty
+fields. No account data was submitted. Retained metadata positively records
+selector-0 Create `0x24` (inline8/capacity21) returning success, followed by
+GetExternalForm `0x13` (inline24/capacity0) returning `kIOReturnUnsupported`.
+Owner Delete `0x02` (inline24/capacity0) also succeeded. This establishes that
+the native client advanced beyond creation; it does not establish a working
+export, key, credential or account session.
+
+At the manual form, private round-0004 evidence still shows
+`LAContext.externalizedContext failed`, CTK `-2`, `SecKeyCreateRandomKey -26276`,
+and `ADIProvisioningEnd -43004` / `AKAnisetteError -8004`. The export boundary is
+therefore the next confirmed compatibility defect. The absence of a particular
+error in a bounded tail alone is not treated as proof of success.
+
+All five control batches completed. The independently decrypted final report
+confirmed `cleanup: PASS` and `unfinished_sequence: null`. Native sign-in remains
+`EXTERNAL_CONTROL_NOT_VERIFIED`; no account attempt or APK update was performed
+by this run.
+
+The narrow follow-up
+[`2b432944ec213c22689f366985066fd161b360a0`](https://github.com/enoootina/iDroid/commit/2b432944ec213c22689f366985066fd161b360a0)
+implements only that observed GetExternalForm shape, requiring an existing live
+context owned by the caller and returning empty MIG outputs. Import, credential,
+policy, key and attestation operations remain unsupported. Its
+[ARM64 build and tests](https://github.com/enoootina/iDroid/actions/runs/49425261067)
+passed; native validation of that follow-up is still pending.
+
+The separate full guest/ABI rerun of production Test155 again ended before
+guest-build acquired an Xcode runner. It does not validate these experimental
+changes or prove that the corrected production guest tests pass.
