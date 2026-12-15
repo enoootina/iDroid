@@ -20,8 +20,8 @@ enum Device {
             "https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/"
                     + "iPhone14,7_27.2.1_24B156_Restore.ipsw",
             11435790353L,
-            new String[] {"Firmware/all_flash/DeviceTree.d27ap.im4p", "141-09773-235.dmg.aea", "141-10327-223.dmg.aea"},
-            new long[] {51588L, 2415919104L, 8388608000L},
+            new String[] {"Firmware/all_flash/DeviceTree.d27ap.im4p", "141-09773-235.dmg.aea", "141-10327-223.dmg.aea", "141-08824-252.dmg"},
+            new long[] {51588L, 2415919104L, 8388608000L, 8965061L},
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */

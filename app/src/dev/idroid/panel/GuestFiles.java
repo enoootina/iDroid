@@ -29,6 +29,41 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
+    // Kernel.boot calls this only after checking for an existing panel and
+    // stopping stale processes. Never touch the guest during the download.
+    private static void installPendingAppOS(Context c, File root) {
+        File image = new File(c.getFilesDir(), "phone-appos.pending");
+        if (!image.isFile()) return;
+        File failed = new File(c.getFilesDir(), "phone-appos.failed");
+        File target = new File(root, "private/preboot/Cryptexes/App");
+        if (target.exists()) {
+            image.renameTo(failed);
+            return;
+        }
+        Process process = null;
+        try {
+            File tool = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            process = new ProcessBuilder(tool.getPath(), "appos", "-root",
+                    new File(c.getFilesDir().getCanonicalFile(), "root").getPath(),
+                    "-image", image.getPath()).redirectErrorStream(true)
+                    .redirectOutput(new File(c.getFilesDir(), "appos.log")).start();
+            if (!process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                process.destroyForcibly().waitFor();
+            } else if (process.exitValue() == 0) {
+                image.delete();
+                failed.delete();
+                return;
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "Cannot start AppOS repair", e);
+        } catch (InterruptedException e) {
+            if (process != null) process.destroyForcibly();
+            Thread.currentThread().interrupt();
+        }
+        image.renameTo(failed);
+        Log.w(TAG, "AppOS repair incomplete, see appos.log");
+    }
+
     static void install(Context c, File root) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
@@ -43,6 +78,7 @@ final class GuestFiles {
             registry(c, root);
             return;
         }
+        if (device == Device.PHONE) installPendingAppOS(c, root);
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);

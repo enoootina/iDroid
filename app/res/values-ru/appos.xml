@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="appos_title">Восстановить компоненты Safari</string>
+    <string name="appos_detail">Скачать около 9 МБ с сервера Apple для iPhone 14 с iOS 27.2.1. Недостающие компоненты установятся при следующем полном запуске iOS. Существующие файлы сохранятся.</string>
+    <string name="appos_download">Скачать</string>
+    <string name="appos_working">Загрузка компонентов Safari…</string>
+    <string name="appos_pending">Загружено. Установка начнётся при следующем запуске iOS.</string>
+    <string name="appos_failed">Ошибка установки. Перед повторной попыткой проверьте appos.log.</string>
+    <string name="appos_download_failed">Ошибка загрузки. Проверьте подключение и свободное место.</string>
+</resources>

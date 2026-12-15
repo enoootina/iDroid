@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import java.io.File;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -219,6 +220,17 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         if (Device.current(this) == Device.PHONE)
             row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+        if (Device.current(this) == Device.PHONE && Kernel.hasFirmware(this)
+                && new File(Kernel.home(this), "root/System/Library/Caches/idroid/DeviceTree").isFile()
+                && !new File(Kernel.home(this), "root/private/preboot/Cryptexes/App").exists()) {
+            boolean pending = new File(getFilesDir(), "phone-appos.pending").exists();
+            boolean failed = new File(getFilesDir(), "phone-appos.failed").exists();
+            int detail = pending ? R.string.appos_pending :
+                    (failed ? R.string.appos_failed : R.string.appos_detail);
+            row(g, getString(R.string.appos_title), getString(detail), v -> {
+                if (!pending) offerAppOS();
+            });
+        }
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
@@ -227,6 +239,38 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean appOSBusy =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    private void offerAppOS() {
+        new android.app.AlertDialog.Builder(this).setTitle(R.string.appos_title)
+                .setMessage(R.string.appos_detail)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.appos_download, (dialog, button) -> {
+                    if (!appOSBusy.compareAndSet(false, true)) return;
+                    FirmwareDownload source = new FirmwareDownload(this);
+                    android.widget.Toast.makeText(this, R.string.appos_working,
+                            android.widget.Toast.LENGTH_SHORT).show();
+                    new Thread(() -> {
+                        int message = R.string.appos_pending;
+                        try {
+                            source.stageAppOS();
+                        } catch (java.io.IOException | RuntimeException e) {
+                            message = R.string.appos_download_failed;
+                        } finally {
+                            appOSBusy.set(false);
+                        }
+                        final int result = message;
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            android.widget.Toast.makeText(this, result,
+                                    android.widget.Toast.LENGTH_LONG).show();
+                            render();
+                        });
+                    }, "appos-stage").start();
+                }).show();
     }
 
     private void chooseTurnipMode(Gpu.TurnipMode current) {

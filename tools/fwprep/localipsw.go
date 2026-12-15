@@ -71,7 +71,15 @@ func (a *localIPSW) section(name string) (io.ReaderAt, int64, error) {
 	return io.NewSectionReader(a.source, off, n), n, nil
 }
 func (a *localIPSW) tree() ([]byte, error) {
-	f := a.members[a.tree_]
+	return a.smallMember(a.tree_)
+}
+
+// parseLocalIPSW already matched the expected uncompressed length.
+func (a *localIPSW) smallMember(name string) ([]byte, error) {
+	f := a.members[name]
+	if f == nil || f.UncompressedSize64 > appSize {
+		return nil, fmt.Errorf("invalid small member %s", name)
+	}
 	r, err := f.Open()
 	if err != nil {
 		return nil, err
@@ -82,7 +90,7 @@ func (a *localIPSW) tree() ([]byte, error) {
 		return nil, err
 	}
 	if uint64(len(b)) != f.UncompressedSize64 {
-		return nil, fmt.Errorf("device tree size mismatch")
+		return nil, fmt.Errorf("%s size mismatch", name)
 	}
 	return b, nil
 }

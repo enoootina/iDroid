@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Host checks for isolation between boot observations."""
+
+import importlib.util
+import io
+import os
+from pathlib import Path
+import plistlib
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import Mock, patch
+
+scripts = Path(__file__).resolve().parents[2] / "scripts"
+sys.path.insert(0, str(scripts))
+spec = importlib.util.spec_from_file_location("adi_host", scripts / "netfix-adi-check.py")
+adi = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(adi)
+
+
+class BootIsolation(unittest.TestCase):
+    def test_guest_probe_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            control = root / "private/var/idroid"
+            cache = root / "System/Library/xpc/launchd.plist"
+            program = root / "usr/libexec/netfix_key_probe"
+            for d in (control, cache.parent, program.parent):
+                d.mkdir(parents=True)
+            cache.write_bytes(plistlib.dumps({"LaunchDaemons": {}}))
+            adi.check_clean(root)
+            for item in (program, control / "netfix-key-probe.go.software_acl", control / "netfix-key-probe.log"):
+                item.touch()
+                with self.assertRaises(ValueError):
+                    adi.check_clean(root)
+                item.unlink()
+            cache.write_bytes(plistlib.dumps({"LaunchDaemons": {"job": {"Label": "dev.netfix.keyprobe"}}}))
+            with self.assertRaises(ValueError):
+                adi.check_clean(root)
+
+    def test_fifo_rejects_regular_file_and_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            pipe = work / "quick-actions.fifo"
+            adi.reset_fifo(work)
+            pipe.touch()
+            with self.assertRaises(ValueError):
+                adi.reset_fifo(work)
+            self.assertTrue(pipe.exists())
+            pipe.unlink()
+            pipe.symlink_to(work / "missing")
+            with self.assertRaises(ValueError):
+                adi.reset_fifo(work)
+            pipe.unlink()
+            os.mkfifo(pipe, 0o600)
+            adi.reset_fifo(work)
+            self.assertFalse(pipe.exists())
+
+    def test_restart_after_failed_registration(self):
+        with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
+              patch.dict(os.environ, GITHUB_WORKSPACE=tmp, SETTINGS_ACM_MODE="normal"),
+              patch.object(adi, "disk_id", return_value=(1, 2, 3)),
+              patch.object(adi, "prepare_restart") as prepare):
+            (Path(tmp) / "work/runtime/root/private/var").mkdir(parents=True)
+            with patch.object(adi, "run_guest", side_effect=[False, True]) as run:
+                self.assertEqual(adi.main(), 1)
+                self.assertEqual([x.args[0] for x in run.call_args_list], ["first", "restart"])
+                self.assertEqual(run.call_args_list[0].args[1:], run.call_args_list[1].args[1:])
+                prepare.assert_called_once()
+            with patch.object(adi, "run_guest", side_effect=RuntimeError) as run:
+                with self.assertRaises(RuntimeError):
+                    adi.main()
+                self.assertEqual(run.call_count, 1)
+                prepare.assert_called_once()
+
+    def test_existing_disk_required_for_refresh(self):
+        with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
+              patch.object(adi.subprocess, "run") as call):
+            root = Path(tmp).resolve() / "root"
+            source = root.parent / "source"
+            kernel = source / "build/android/ikernel"
+            disk = root.parent / "disks/disk0s1"
+            for d in (root / "private/var", kernel.parent, disk.parent):
+                d.mkdir(parents=True)
+            kernel.write_bytes(b"synthetic test")
+            disk.write_bytes(b"temporary")
+            identity, original = adi.data_id(root), adi.disk_id(root)
+            with patch.dict(os.environ, ACM_KERNEL_SHA256=adi.boot.sha256(kernel), LAB_RESTART="job"):
+                adi.prepare_restart(root, source, identity, original)
+                call.assert_not_called()
+                os.environ["LAB_RESTART"] = "bad"
+                with self.assertRaises(ValueError):
+                    adi.prepare_restart(root, source, identity, original)
+                os.environ["LAB_RESTART"] = "data"
+                adi.prepare_restart(root, source, identity, original)
+                self.assertEqual(call.call_args.args[0][1], "data")
+                disk.write_bytes(b"")
+                with self.assertRaises(ValueError):
+                    adi.prepare_restart(root, source, identity, original)
+                disk.unlink()
+                disk.symlink_to(kernel)
+                with self.assertRaises(ValueError):
+                    adi.prepare_restart(root, source, identity, original)
+                call.assert_called_once()
+
+    def test_marker_verifies_guest_write_and_rejects_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            marker = root / "private/var/idroid/home-ready"
+            marker.parent.mkdir(parents=True)
+            self.assertIsNone(adi.home_marker(root))
+            marker.write_bytes(b"1\n")
+            saved = adi.home_marker(root)
+            self.assertIsNotNone(saved)
+            adi.verify_marker(root, saved, "after_stop")
+            backup = marker.with_suffix(".old")
+            marker.rename(backup)
+            marker.write_bytes(b"1\n")
+            with self.assertRaises(RuntimeError):
+                adi.verify_marker(root, saved, "after_prepare")
+            marker.unlink()
+            marker.symlink_to(backup)
+            with self.assertRaises(ValueError):
+                adi.home_marker(root)
+
+    def test_compare_providers_with_original_definitions(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            cache = root / "System/Library/xpc/launchd.plist"
+            original = cache.with_suffix(".plist.orig")
+            overrides = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+            for d in (cache.parent, overrides.parent):
+                d.mkdir(parents=True)
+
+            def put(path, jobs):
+                path.write_bytes(plistlib.dumps({"LaunchDaemons": jobs}))
+
+            jobs = {k: {"Label": owner, "MachServices": {endpoint: {"ResetAtClose": True}},
+                        "ProgramArguments": ["test"]} for k, (owner, endpoint) in adi.SETTINGS_SERVICES.items()}
+            put(original, {k: dict(v, KeepAlive=True, RunAtLoad=True, LaunchEvents={}) for k, v in jobs.items()})
+            put(cache, {})
+            overrides.write_bytes(plistlib.dumps({v["Label"]: True for v in jobs.values()}))
+            self.assertTrue(adi.check_providers(root, "first", "control"))
+            self.assertFalse(adi.check_providers(root, "first", "restored"))
+            put(cache, jobs)
+            self.assertFalse(adi.check_providers(root, "first", "restored"))
+            overrides.write_bytes(plistlib.dumps({}))
+            self.assertTrue(adi.check_providers(root, "restart", "restored"))
+            self.assertFalse(adi.check_providers(root, "restart", "control"))
+            for field in ({"KeepAlive": True}, {"ProgramArguments": ["changed"]}, {"MachServices": {}}):
+                put(cache, dict(jobs, policy=dict(jobs["policy"], **field)))
+                self.assertFalse(adi.check_providers(root, "restart", "restored"))
+            put(cache, dict(jobs, duplicate=jobs["policy"]))
+            self.assertFalse(adi.check_providers(root, "first", "restored"))
+            put(cache, jobs)
+            put(original, dict(jobs, extra=jobs["search"]))
+            self.assertFalse(adi.check_providers(root, "first", "restored"))
+            for name in ("com.apple.corespotlightservice", "com.apple.searchd",
+                         "com.apple.spotlightknowledged.updater", "com.apple.bookassetd"):
+                providers = dict(jobs, search=dict(jobs["search"], Label=name))
+                put(original, providers)
+                put(cache, providers)
+                self.assertEqual(adi.check_providers(root, "first", "restored"), name != "com.apple.bookassetd")
+
+    def test_idle_control_cannot_skip_restart_or_certify_a_form(self):
+        with (patch.object(adi.ui, "reach_form") as reach, patch.object(adi.time, "sleep") as sleep,
+              redirect_stdout(io.StringIO())):
+            self.assertIsNone(adi.observe_screen("first", "home", None, None, None))
+            reach.assert_not_called()
+            sleep.assert_called_once_with(45)
+            reach.return_value = None
+            self.assertIs(adi.observe_screen("restart", "home", None, None, None), False)
+            reach.assert_called_once()
+            reach.return_value = True
+            self.assertIs(adi.observe_screen("first", "settings", None, None, None), True)
+            self.assertIs(adi.observe_screen("restart", "settings", None, None, None), True)
+            self.assertEqual(reach.call_count, 3)
+            with self.assertRaises(ValueError):
+                adi.observe_screen("first", "other", None, None, None)
+
+    def test_stop_policy_retains_pidfd_and_rechecks_executable(self):
+        kernel = Path("/synthetic/ikernel")
+        for immediate, signal in ((False, adi.signal.SIGTERM), (True, adi.signal.SIGKILL)):
+            with (patch.object(adi.boot, "kernel_processes", side_effect=[{456: "a", 457: "b"}, {}]),
+                  patch.object(adi.os, "readlink", side_effect=[str(kernel), "/other"]),
+                  patch.object(adi.os, "pidfd_open", side_effect=[11, 12]),
+                  patch.object(adi.os, "close") as close,
+                  patch.object(adi.time, "sleep"),
+                  patch.object(adi.signal, "pidfd_send_signal") as send):
+                self.assertEqual(adi.boot.stop_kernel(kernel, Mock(), immediate=immediate), 0)
+                send.assert_called_once_with(11, signal)
+                self.assertEqual(close.call_count, 2)
+
+    def test_notification_fallback_requires_traffic_on_one_connection(self):
+        processes = dict(enumerate(("launchd", "backboardd", "SpringBoard", "idroid-installd")))
+        for label, frames, links, minimum, ready in (("first", 1, 1, 400, None), ("restart", 1, 1, 180, False),
+                                                    ("restart", 2, 2, 180, False), ("restart", 2, 1, 135, True)):
+            clock = [0.]
+            def advance(delay):
+                clock[0] += delay
+            proc, panel = Mock(), Mock()
+            proc.poll.return_value = None
+            panel.snapshot.return_value = ((True,), True, True, frames, links, None)
+            reader = adi.Reader(io.BytesIO())
+            with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
+                  patch.object(adi.time, "monotonic", lambda: clock[0]),
+                  patch.object(adi.time, "sleep", advance),
+                  patch.object(adi.netfix_panel_sample, "sample") as sample,
+                  patch.object(adi.boot, "kernel_processes", return_value=processes)):
+                args = (label, Path(tmp) / "home-ready", None, proc, panel, reader)
+                if ready is None:
+                    with self.assertRaises(TimeoutError):
+                        adi.wait_home(*args)
+                else:
+                    self.assertIs(adi.wait_home(*args), ready)
+                self.assertEqual(sample.call_count, int(ready is False))
+                self.assertEqual(clock[0], minimum)
+
+    def test_swap_summary_excludes_decoys(self):
+        line = b"frames: 13 swaps in 1234 ms; behind others 1 ms, for the picture 2 ms each (longest 7);\n"
+        bad = b"framebuffer: swap 1 surface 2 invalid layout\n"
+        reader = adi.Reader(io.BytesIO(line + b"decoy " + line + line + bad))
+        reader.run()
+        self.assertFalse(reader.failed)
+        self.assertEqual(reader.reported_swaps, 26)
+        self.assertEqual(reader.bad_surfaces, 1)
+
+    def test_cpu_sample_excludes_names_and_pids(self):
+        private = b"100 (private) data) S " + b"0 " * 10 + b"43 29 0"
+        with patch.object(Path, "read_bytes", return_value=private) as read:
+            samples = list(adi.cpu_samples({100: "SpringBoard", 123: "private"}))
+        read.assert_called_once()
+        self.assertEqual(samples, ["SpringBoard_ticks=72", "backboardd_ticks=-1",
+                                   "launchd_ticks=-1", "idroid-installd_ticks=-1"])
+
+    def test_no_pass_from_missing_evidence(self):
+        d = adi.Events().snapshot()
+        self.assertFalse(adi.evaluate(d, True, True, 0))
+        d.update(start_http_200=1, start_ok=1, storage_events=3)
+        self.assertFalse(adi.evaluate(d, True, True, 0))
+        d["end_ok"] = 1
+        self.assertFalse(adi.evaluate(d, True, True, 0))
+        d["paired_successes"] = 1
+        self.assertTrue(adi.evaluate(d, True, True, 0))
+        for key in ("paired_successes", "start_ok", "end_ok"):
+            self.assertFalse(adi.evaluate(dict(d, **{key: 2}), True, True, 0))
+        self.assertFalse(adi.evaluate(d, True, True, 1))
+        self.assertFalse(adi.evaluate(d, False, True, 0))
+        for key in ("end_failed", "end_other", "storage_capped", "key_context", "key_decode", "anisette"):
+            self.assertFalse(adi.evaluate(dict(d, **{key: 1}), True, True, 0))
+
+    def test_bounded_output(self):
+        r = adi.Reader(io.BytesIO(b"x" * 80000 + b"ADIProvisioningEnd -43004\n"
+                                  b"not-for-output\nADIProvisioningStart succeeded\n"
+                                  b"ADIProvisioningEnd -43004\n"))
+        r.run()
+        self.assertEqual(r.skipped, 1)
+        self.assertEqual(r.events.snapshot()["end_failed"], 1)
+        self.assertFalse(r.failed)
+        with redirect_stdout(io.StringIO()) as out:
+            adi.metrics("first", "total", r.events.snapshot())
+            with self.assertRaises(ValueError):
+                adi.metrics("first", "total", dict(r.events.snapshot(), unreviewed=1))
+        self.assertNotIn("not-for-output", out.getvalue())
+        self.assertNotIn("unreviewed", out.getvalue())
+        self.assertIn("paired_failures=1", out.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

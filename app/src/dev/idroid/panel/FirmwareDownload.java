@@ -207,6 +207,32 @@ final class FirmwareDownload {
         }
     }
 
+    // Optional, explicit repair for an existing phone. Never start a full install.
+    void stageAppOS() throws IOException {
+        if (device != Device.PHONE) throw new IOException("Wrong device");
+        for (Member m : plan()) {
+            if (!"141-08824-252.dmg".equals(m.name)) continue;
+            if (m.size != 16777216L || m.method != 8 || m.compressedSize != 8965061L)
+                throw new IOException("Unexpected AppOS layout");
+            byte[] data = inflate(get(m.data, (int) m.compressedSize), m.size);
+            if (crc(data) != m.crc) throw new IOException("AppOS CRC mismatch");
+            // fwprep also checks the pinned SHA-256 before extraction.
+            File tmp = File.createTempFile("appos-", ".tmp", context.getFilesDir());
+            try {
+                try (FileOutputStream stream = new FileOutputStream(tmp)) {
+                    stream.write(data);
+                    stream.getFD().sync();
+                }
+                java.nio.file.Files.move(tmp.toPath(), new File(context.getFilesDir(),
+                        "phone-appos.pending").toPath());
+            } finally {
+                tmp.delete();
+            }
+            return;
+        }
+        throw new IOException("Missing AppOS");
+    }
+
     /** Downloads what is missing; returns when it is all there, paused, or failed for good. */
     void run() {
         status.error = null;

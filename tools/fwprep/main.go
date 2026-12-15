@@ -32,6 +32,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "appos":
+		err = appOSCmd(os.Args[2:])
 	case "install":
 		err = install(os.Args[2:])
 	case "ls":
@@ -62,6 +64,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
+       fwprep appos -root DIR -image FILE   (offline, iPhone14,7 24B156)
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT

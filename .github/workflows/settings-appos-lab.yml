@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Settings AppOS restart lab
+on:
+  push:
+    branches: [settings-appos-lab]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: settings-appos-lab-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+
+jobs:
+  fwprep:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/settings-appos-lab'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache: false
+      - name: Check firmware preparation and verify service migration
+        working-directory: tools/fwprep
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l netfix_hsa_test.go netfix_settings_test.go)"
+          go vet ./...
+          go test -count=1 -run '^Test(HSAProvider|NetFixSettings)' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
+          go test -count=1 ./...
+  build:
+    outputs:
+      kernel: ${{ steps.digest.outputs.kernel }}
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/settings-appos-lab'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Android NDK
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          if [ ! -d "$NDK" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null || test -d "$NDK"
+          fi
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null
+      - name: ACM audit metadata and rejected inputs
+        run: |
+          set -euo pipefail
+          mkdir -p build/host
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+            tests/host/acm_audit_test.cpp -o build/host/acm-audit-test
+          build/host/acm-audit-test
+      - name: Authentication trace role and dependency bounds
+        run: |
+          set -euo pipefail
+          mkdir -p build/host
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+            tests/host/auth_trace_test.cpp -o build/host/auth-trace-test
+          build/host/auth-trace-test
+      - name: Check opt-in storage events and parent directory categories
+        run: |
+          set -euo pipefail
+          for unit in auth_storage auth_parent; do
+            c++ -std=c++20 -Wall -Wextra -Werror -O2 "tests/host/${unit}_test.cpp" -o "build/host/${unit}-test"
+            "build/host/${unit}-test"
+          done
+      - name: Locking on open and deferred truncation
+        run: |
+          set -euo pipefail
+          c++ -std=c++20 -Wall -Wextra -Werror -O2 tests/host/open_lock_test.cpp -o build/host/open-lock-test
+          timeout 20 build/host/open-lock-test
+      - name: Build ARM64 IOKit test
+        run: |
+          set -euo pipefail
+          CXX="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+            tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp \
+            kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp kernel/acm_context.cpp -o build/host/iokittest
+      - name: Build ARM64 empty-context core and bridge tests
+        run: |
+          set -euo pipefail
+          CXX="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          for component in acm_context acm_context_bridge; do
+            "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -pthread -fno-exceptions -fno-rtti \
+              "tests/host/${component}_test.cpp" kernel/acm_context.cpp kernel/shm.cpp kernel/log.cpp \
+              -o "build/host/${component}-test"
+          done
+      - name: Build diagnostic ikernel
+        run: scripts/build.sh
+      - name: Record source and binary digest
+        id: digest
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          echo "kernel=$(sha256sum build/android/ikernel | cut -d " " -f1)" >> "$GITHUB_OUTPUT"
+          printf 'Diagnostic source: `%s`. ACM modes are disabled by default; empty-context responses are experimental and sign-in is not evaluated.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: acm-kernel
+          path: |
+            build/android/ikernel
+            build/host/acm-audit-test
+            build/host/iokittest
+            build/host/acm_context-test
+            build/host/acm_context_bridge-test
+          if-no-files-found: error
+          retention-days: 7
+
+  iokit:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: acm-kernel
+          path: build
+      - name: IOKit isolation and empty-context experiment bounds
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          chmod 755 build/host/iokittest build/host/acm_context-test build/host/acm_context_bridge-test
+          build/host/acm_context-test
+          build/host/acm_context_bridge-test
+          build/host/iokittest
+
+  runtime:
+    needs: [build, iokit, fwprep]
+    name: Settings restart (${{ matrix.method }})
+    strategy:
+      fail-fast: false
+      matrix:
+        method: [job, data]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    env:
+      SETTINGS_ACM_MODE: normal
+      SETTINGS_STOP_MODE: immediate
+      SETTINGS_PROFILE: restored
+      SETTINGS_FIRST_SCREEN: settings
+      LAB_RESTART: ${{ matrix.method }}
+      ACM_KERNEL_SHA256: ${{ needs.build.outputs.kernel }}
+      IDROID_TARGET: local
+      IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
+      RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source
+      RUNTIME_PUBLIC_DIR: ${{ github.workspace }}/runtime-public
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 0d6834b2ab18e7890529592e8505993e3cbe2234
+          path: harness
+          persist-credentials: false
+      - name: Apply lab observations to pinned harness
+        run: |
+          cp source/lab/scripts/{netfix-adi-check.py,netfix_adi_events.py} harness/scripts/
+          cp source/lab/tests/host/netfix_adi_{check,events}_test.py harness/tests/host/
+      - name: Check registration counters, isolation and navigation
+        run: |
+          set -euo pipefail
+          python3 harness/tests/host/netfix_adi_events_test.py
+          python3 harness/tests/host/netfix_adi_check_test.py
+          python3 harness/tests/host/netfix_panel_sample_test.py
+          python3 harness/tests/host/netfix_key_probe_test.py
+          python3 harness/tests/host/netfix_runtime_log_test.py
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: acm-kernel
+          path: source/build
+      - name: Verify kernel and guest helpers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: source
+        run: |
+          set -euo pipefail
+          echo "$ACM_KERNEL_SHA256  build/android/ikernel" | sha256sum -c -
+          chmod 755 build/android/ikernel
+          gh api repos/enoootina/iDroid/actions/artifacts/16782264889/zip > "$RUNNER_TEMP/guest.zip"
+          echo "125f57ce3a7cae183adc7265f44dd0c5fc91297da7e6f4677bc3199b687f3562  $RUNNER_TEMP/guest.zip" | sha256sum -c -
+          unzip -j "$RUNNER_TEMP/guest.zip" netfix-installer netfix-dns-bridge -d build/guest
+      - name: Local recognition of blank Settings screens
+        run: |
+          set -euo pipefail
+          if ! command -v tesseract; then
+            sudo apt-get -q update
+            sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          fi
+          tesseract --list-langs | grep -Fx eng
+
+      - name: Native fwprep toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: source/tools/fwprep/go.mod
+          cache: false
+
+      - name: ARM64 host and room for fresh firmware
+        run: |
+          test "$(uname -m)" = aarch64
+          mkdir -p "$IDROID_LOCAL_DIR"
+          df -h "$IDROID_LOCAL_DIR"
+          test "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40
+
+      - name: Build pinned fwprep on Linux ARM64
+        working-directory: source
+        run: scripts/build-fwprep.sh host
+
+      - name: Download fresh firmware from Apple
+        timeout-minutes: 12
+        run: |
+          curl -fL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+            --max-time 600 --retry-max-time 660 -C - \
+            -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
+
+      - name: Prepare disposable iOS root
+        timeout-minutes: 10
+        working-directory: source
+        run: |
+          set -o pipefail
+          build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \
+            -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/build/android/ikernel" \
+            < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -60
+          rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
+          test -f "$IDROID_LOCAL_DIR/root/sbin/launchd"
+          df -h "$IDROID_LOCAL_DIR"
+
+      - name: Check AppOS executables
+        run: python3 source/scripts/check-safari-appos.py "$IDROID_LOCAL_DIR/root"
+
+      - name: Check native registration at first boot and restart
+        timeout-minutes: 32
+        run: |
+          ulimit -c 0
+          python3 -u harness/scripts/netfix-adi-check.py
+
+      - name: Remove disposable firmware
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$IDROID_LOCAL_DIR" = "$GITHUB_WORKSPACE/work/runtime"
+          rm -rf -- "$IDROID_LOCAL_DIR"

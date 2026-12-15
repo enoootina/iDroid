@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="appos_title">Restore Safari components</string>
+    <string name="appos_detail">Download about 9 MB from Apple for iPhone 14 on iOS 27.2.1. Install missing components on the next full iOS startup. Existing files are preserved.</string>
+    <string name="appos_download">Download</string>
+    <string name="appos_working">Downloading Safari components…</string>
+    <string name="appos_pending">Downloaded. Installation will run the next time iOS starts.</string>
+    <string name="appos_failed">Could not install. Check appos.log before retrying.</string>
+    <string name="appos_download_failed">Download failed. Check your connection and free space.</string>
+</resources>
