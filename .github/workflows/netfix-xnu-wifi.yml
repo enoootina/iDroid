@@ -57,3 +57,75 @@ jobs:
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
       - name: Compile the Android interface and run the local checks
         run: bash scripts/build-xnu.sh "$(find build/base -name NetFix-Next-675c5f2.apk -type f)" java-only
+      - uses: actions/checkout@v7
+        with:
+          ref: 9ccb1ab6c1b877b55d9d70485e4d90d5defaef3a
+          path: build/fixture
+          persist-credentials: false
+      - name: Connect the real Android viewer to a synthetic network status
+        run: |
+          set -euo pipefail
+          mkdir -p build/panel
+          ln -s "$PWD/experimental" build/panel/experimental
+          cp -r build/fixture/experimental/xnu/host/{ui_test.py,viewer_test.py,viewer_fixture} experimental/xnu/host/
+          python3 - <<'PY'
+          from pathlib import Path
+          host = Path("experimental/xnu/host")
+          runtime = host/"viewer_fixture/XnuRuntime.java"
+          runtime.write_text(runtime.read_text().replace("    static boolean only2D()", """
+              static String networkState() { return "ASoftware · DHCP OK · 100"; }
+              static boolean only2D()"""))
+          test = host/"viewer_test.py"
+          test.write_text(test.read_text().replace("        before = len(points())", """        tap("Сеть")
+                  find("Сеть iOS")
+                  find("ASoftware · DHCP OK · 100")
+                  tap("Закрыть")
+                  print("PASS network dialog and close")
+                  before = len(points())"""))
+          PY
+      - name: Compile isolated emulator viewer against a synthetic display and input peer
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          bash experimental/xnu/host/viewer_fixture/build.sh
+          if ! /usr/bin/python3 -c 'import PIL'; then
+            sudo apt-get -qq update
+            sudo apt-get -yq --no-install-recommends install python3-pil > /dev/null
+          fi
+      - name: Boot disposable emulator and test Android screens
+        run: |
+          set -euo pipefail
+          mkdir -p screens
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          IMG="system-images;android-35;google_apis;x86_64"
+          sdkmanager --install "emulator" "$IMG" > sdk-progress.txt
+          echo no | avdmanager create avd --name menu --package "$IMG" --device pixel_7
+          if ! test -f "$ANDROID_AVD_HOME/menu.ini"; then
+            ini=$(find "$HOME" "$RUNNER_TEMP" -name menu.ini -type f -print -quit 2>/dev/null || true)
+            if test -n "$ini"; then export ANDROID_AVD_HOME="$(dirname "$ini")"; fi
+          fi
+          avdmanager list avd
+          emulator -list-avds | grep -Fx menu
+          emulator -avd menu -port 5554 -no-audio -no-window -no-boot-anim -no-snapshot -gpu swiftshader -memory 3072 > emulator.txt 2>&1 &
+          ep=$!
+          sleep 6
+          kill -0 "$ep" || { tail -30 emulator.txt; exit 1; }
+          trap 'adb -s emulator-5554 emu kill || true' EXIT
+          timeout 210 adb -s emulator-5554 wait-for-device || { tail -25 emulator.txt; exit 1; }
+          for i in $(seq 1 160); do
+            if adb -s emulator-5554 shell getprop sys.boot_completed | grep -q 1; then break; fi
+            sleep 2
+          done
+          sleep 25
+          adb -s emulator-5554 shell input keyevent 82
+          sleep 5
+          /usr/bin/python3 experimental/xnu/host/viewer_test.py || {
+            adb -s emulator-5554 logcat -d -b crash | tail -36
+            adb -s emulator-5554 logcat -d -s hosted NetFixFixture | tail -40
+            exit 1
+          }
