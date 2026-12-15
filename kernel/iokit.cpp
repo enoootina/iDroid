@@ -2970,9 +2970,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnBadArgument;
           return true;
         }
-        // Observed selector 43 has no implementation. An empty successful
-        // reply from the accepting fallback can be mistaken for valid output.
-        if (method.selector == 43) {
+        // Queries 17 and 35 request structured device state. Returning an
+        // all-zero success claims data this guest cannot provide. Fail with
+        // no result, independently of the caller and without touching buffers.
+        // Interface names: tiann/iDroid #1180 and the read-only state queries
+        // documented by yzddmr6/onepluspad-2pro-macos v0.10.3, KeyStoreStandIn.
+        // 43 remains unsupported as before.
+        if (method.selector == 17 || method.selector == 35 || method.selector == 43) {
+          if (method.selector != 43 && !auth_io_experiment())
+            ILOG(kMissing, "NETFIX_STATE query=%u result=unsupported", method.selector);
           auth_method.handler(AuthIoHandler::Unsupported);
           out.ret = kIOReturnUnsupported;
           return true;

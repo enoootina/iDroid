@@ -682,6 +682,26 @@ static void check_auth_io_legacy(const char* root) {
          trace_method(10, {}, 72, 1), nullptr, mig::Kobj::kIoConnect), 0);
   check_aks_wrap_sizes(connection);
   std::string output(32768, 'x');
+  for (uint32_t query : {17u, 35u}) {
+    const auto request = trace_method(query, {}, 256, 0, {});
+    expect("state query refuses unavailable data",
+           ask(2865, connection, request, &payload, mig::Kobj::kIoConnect), kIOReturnUnsupported);
+    expect("state query has no success body", payload.empty(), 1);
+    const auto large = trace_method(query, {}, 0, 0, {}, false, 0, 0,
+                                    reinterpret_cast<uint64_t>(output.data()), output.size());
+    expect("state query refuses out-of-line output",
+           ask(2865, connection, large, &payload, mig::Kobj::kIoConnect), kIOReturnUnsupported);
+    expect("state query leaves buffer unchanged",
+           payload.empty() && output == std::string(32768, 'x'), 1);
+    expect("malformed state query has no reply body",
+           ask(2865, connection, request.substr(0, request.size() - 1), &payload,
+               mig::Kobj::kIoConnect), acm_context_bridge::kBadArgument);
+    expect("async state query stays unsupported",
+           ask(2866, connection, trace_method(query, {}, 256, 0, {}, true), &payload,
+               mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  }
+  expect("existing read-only state flags still available",
+         ask(2865, connection, trace_method(7, {}, 0, 1, {1}), &payload, mig::Kobj::kIoConnect), 0);
   const auto method43 = trace_method(43, std::string(132, 's'), 0, 0, {1}, false, 0, 0,
                                      reinterpret_cast<uint64_t>(output.data()), output.size());
   expect("default AKS 43 unsupported", ask(2865, connection, method43, &payload,
