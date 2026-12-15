@@ -3,11 +3,11 @@
 # Diagnostic kernel only. This workflow neither builds an APK nor reports a
 # successful sign-in. Both ACM modes remain off unless explicitly enabled by
 # the isolated native-runtime harness. Empty-context responses are experimental.
-name: NetFix Settings link and service startup build
+name: NetFix Settings named semaphore build
 
 on:
   push:
-    branches: [netfix-settings-link]
+    branches: [netfix-settings-ipc]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   fwprep:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-link'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-ipc'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -40,7 +40,7 @@ jobs:
           go test -count=1 -run '^Test(HSAProvider|NetFixSettings)' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
           go test -count=1 ./...
   build:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-link'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-ipc'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -78,6 +78,12 @@ jobs:
             c++ -std=c++20 -Wall -Wextra -Werror -O2 "tests/host/${unit}_test.cpp" -o "build/host/${unit}-test"
             "build/host/${unit}-test"
           done
+      - name: A named semaphore post releases one waiter
+        run: |
+          set -euo pipefail
+          # GCC LTO discards unused arm64 arena locks before assembly on x86 hosts.
+          g++ -std=c++20 -Wall -Wextra -Werror -O2 -flto tests/host/named_sem_test.cpp kernel/shm.cpp -o build/host/named-sem-test
+          timeout 20 build/host/named-sem-test
       - name: Locking on open and deferred truncation
         run: |
           set -euo pipefail

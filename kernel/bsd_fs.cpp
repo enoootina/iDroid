@@ -24,10 +24,12 @@
 #include <cstdio>
 #include <cstring>
 
+#include "auth_trace.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
+#include "named_sem.h"
 #include "path.h"
 #include "trap.h"
 #include "proc.h"
@@ -1245,21 +1247,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (m == MAP_FAILED) { *out = Sys::fail(d::EINVAL_); return true; }
       auto* w = static_cast<std::atomic<uint32_t>*>(m);
       if (n == B_sem_post) {
-        w->fetch_add(1);
-        shm::wake_all(w);
+        named_sem::post(w);
+        auth_trace::named_semaphore(true);
         *out = Sys::ok();
       } else {
-        while (true) {
-          uint32_t v = w->load();
-          if (v > 0) {
-            if (w->compare_exchange_weak(v, v - 1)) { *out = Sys::ok(); break; }
-          } else if (n == B_sem_trywait) {
-            *out = Sys::fail(d::EAGAIN_);
-            break;
-          } else {
-            shm::wait(w, 0, -1);
-          }
-        }
+        auth_trace::named_semaphore(false);
+        int error = named_sem::wait(w, n == B_sem_trywait);
+        *out = error ? Sys::fail(error) : Sys::ok();
       }
       munmap(m, 4096);
       return true;

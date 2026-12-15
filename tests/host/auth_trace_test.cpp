@@ -228,6 +228,27 @@ int main() {
     for(auto& writer:writers) writer.join();
     check(admitted==kLimit,window?"concurrent-window-renewal":"concurrent-window-limit");
   }
+  start("/usr/libexec/adid", 42);
+  idroid::g_log_mask = 0;
+  before = logs;
+  named_semaphore(true);
+  check(logs == before, "sem-default-off");
+  idroid::g_log_mask = static_cast<uint32_t>(idroid::Log::kAuthStorage);
+  named_semaphore(true);
+  named_semaphore(true);
+  check(logs == before + 1 && last_line == "NETFIX AUTH_SEM role=adid op=post", "sem-post-once");
+  named_semaphore(false);
+  named_semaphore(false);
+  check(logs == before + 2 && last_line == "NETFIX AUTH_SEM role=adid op=wait", "sem-wait-once");
+  start("/usr/libexec/akd", 43);
+  before = logs;
+  named_semaphore(true);
+  check(logs == before + 1 && last_line == "NETFIX AUTH_SEM role=akd op=post", "sem-new-process");
+  start("/usr/libexec/securityd", 44);
+  before = logs;
+  named_semaphore(true);
+  check(logs == before, "sem-excludes-other-roles");
+  idroid::g_log_mask = 0;
   start("/usr/libexec/unrelated",11);
   before=logs;
   event(Stage::Connect,98,0,4);

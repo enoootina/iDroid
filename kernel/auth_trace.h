@@ -88,6 +88,7 @@ inline constexpr const char* kStages[] = {
 static_assert(sizeof(kStages)/sizeof(*kStages) == static_cast<unsigned>(Stage::Count));
 inline std::atomic<const char*> g_role{nullptr};
 inline std::atomic<int32_t> g_pid{0};
+inline std::atomic<unsigned> g_sem_ops{0};
 inline constexpr uint32_t kLimit = 256;
 inline constexpr uint64_t kWindowMs = 60000;
 
@@ -143,9 +144,19 @@ inline void event(Stage stage, uint32_t code, uint64_t status, int32_t detail = 
   if (!active()) return;
   event_at(monotonic_ms(), stage, code, status, detail, target);
 }
+// One fixed record for each operation per process image, with no names or values.
+inline void named_semaphore(bool post) {
+  if (!log_on(Log::kAuthStorage)) return;
+  const char* role = active();
+  if (!role || (std::string_view(role) != "akd" && std::string_view(role) != "adid")) return;
+  const unsigned bit = post ? 1u : 2u;
+  if (g_sem_ops.fetch_or(bit, std::memory_order_relaxed) & bit) return;
+  logf("NETFIX AUTH_SEM role=%s op=%s", role, post ? "post" : "wait");
+}
 inline void start(const char* path, int32_t guest_pid) {
   g_role.store(nullptr, std::memory_order_relaxed);
   for (auto& b : g_budgets) b.reset();
+  g_sem_ops.store(0, std::memory_order_relaxed);
   g_pid.store(guest_pid, std::memory_order_relaxed);
   g_role.store(role_for_path(path), std::memory_order_relaxed);
   event(Stage::Start, 0, 0);
