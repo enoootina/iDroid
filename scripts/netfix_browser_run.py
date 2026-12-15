@@ -30,7 +30,7 @@ spec.loader.exec_module(runtime)
 APP_IMAGE = '141-08824-252.dmg'
 APP_SIZE = 16777216
 APP_DIGEST = '9c3cb1579bd2a740191d9c0d3345319ce4f6f960be0e872614fa4cfaee4de011'
-COMMANDS = {'control': b'Y', 'icloud': b'S', 'account': b'B'}
+COMMANDS = {'control': b'Y', 'icloud': b'S', 'account': b'B', 'settings': b'P'}
 PANEL_PORT = 27042
 PAGE = b"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>*{margin:0}body{cursor:pointer;font: bold 28px sans-serif;text-align:center}
@@ -149,6 +149,10 @@ def navigate(fifo, name):
         if exc.errno not in (errno.ENOENT, errno.ENXIO, errno.EPIPE):
             raise
         return False
+
+
+def open_settings(fifo):
+    return 'REQUEST_SENT' if navigate(fifo, 'settings') else 'WAITING_FOR_READER'
 
 
 def install_appos(work, tool, dest):
@@ -321,6 +325,10 @@ def observe(work, source, layout):
                 raise RuntimeError('no Home or panel')
             record('home', sec=int(time.monotonic()-start), layout=layout)
             time.sleep(6)
+            record('requested', page='settings')
+            native = netfix_settings_ui.reach_form(runtime, SettingsNavigation(panel), kernel, work,
+                                                   open_settings=open_settings)
+            record('result', page='settings', field=int(native))
             control = step('control', 90, work, proc, panel, server)
             cloud = step('icloud', 130, work, proc, panel, server)
             # Reopen the local control first so a preceding iCloud field
@@ -328,7 +336,6 @@ def observe(work, source, layout):
             direct = 'SKIPPED'
             if step('control', 50, work, proc, panel, server):
                 direct = int(step('account', 115, work, proc, panel, server))
-            native = netfix_settings_ui.reach_form(runtime, SettingsNavigation(panel), kernel, work)
             record('summary', layout=layout, interactive=int(control), icloud_field=int(cloud),
                    account_field=direct, settings_field=int(native), signin='NOT_RUN')
             return 0 if control and cloud and direct == 1 and native else 1

@@ -46,8 +46,8 @@ def classify(tsv):
     return "unknown", None
 
 
-def recognize(path):
-    out = subprocess.run(["tesseract", str(path), "stdout", "-l", "eng", "--psm", "11", "tsv"],
+def recognize(path, mode=11):
+    out = subprocess.run(["tesseract", str(path), "stdout", "-l", "eng", "--psm", str(mode), "tsv"],
                          env={"PATH": os.defpath, "LANG": "C.UTF-8", "OMP_THREAD_LIMIT": "1"},
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, check=True, timeout=12)
@@ -92,11 +92,16 @@ def transition(expected, screen):
     return None
 
 
-def reach_form(boot, panel, kernel, work):
+def reach_form(boot, panel, kernel, work, *, open_settings=None):
+    # Other probes keep the Wi-Fi shortcut. The public beta display
+    # comparison can launch the Settings app at its normal entry point.
+    direct = open_settings is not None
+    if not direct:
+        open_settings = boot.open_wifi_settings
     end = time.monotonic() + 28
     while time.monotonic() < end:
         sent_after = time.monotonic()
-        state = boot.open_wifi_settings(work / "quick-actions.fifo")
+        state = open_settings(work / "quick-actions.fifo")
         if state == "REQUEST_SENT":
             break
         if state != "WAITING_FOR_READER":
@@ -132,12 +137,14 @@ def reach_form(boot, panel, kernel, work):
             last = count
             boot.write_png(shot, w, h, rgba)
             screen, target = recognize(shot)
+            if direct and screen == "unknown":
+                screen, target = recognize(shot, mode=6)
             shot.unlink()
             inspected += 1
             # The W quick action can render Settings briefly before pushing
             # Wi-Fi. Wait and re-recognize the current frame before acting on
             # a direct Settings entry, even if no new frame has arrived.
-            if expected == "entry" and screen == "settings":
+            if not direct and expected == "entry" and screen == "settings":
                 if first_settings is None:
                     first_settings = time.monotonic()
                 if time.monotonic() - first_settings < 4:
@@ -159,6 +166,9 @@ def reach_form(boot, panel, kernel, work):
                 return True
             if not panel.tap(target, connections):
                 print("NETFIX_SETTINGS panel_changed=1")
+                if direct:
+                    # No input was sent. Recognize a new frame before retrying.
+                    continue
                 return False
             wifi_handled |= screen == "wifi"
             expected = following

@@ -26,7 +26,8 @@ class BrowserRun(unittest.TestCase):
             try:
                 for page in ('control', 'icloud', 'account'):
                     self.assertTrue(probe.navigate(fifo, page))
-                self.assertEqual(os.read(fd, 10), b'YSB')
+                self.assertEqual(probe.open_settings(fifo), 'REQUEST_SENT')
+                self.assertEqual(os.read(fd, 10), b'YSBP')
                 unsafe = Path(td)/'link'
                 unsafe.symlink_to(fifo)
                 with self.assertRaises(RuntimeError):
@@ -73,6 +74,26 @@ class BrowserRun(unittest.TestCase):
         panel.tap_unchanged.assert_not_called()
         adapter.tap((109, 208), 3)
         panel.tap_unchanged.assert_called_once_with(frame, 3, 109/1170, 208/2532)
+
+    def test_direct_settings_requires_manual_form(self):
+        ui = probe.netfix_settings_ui
+        boot, panel, launch = Mock(), Mock(), Mock(return_value='REQUEST_SENT')
+        boot.kernel_processes.return_value = {1: 'Preferences'}
+        boot.write_png.side_effect = lambda path, *_: path.touch()
+        frame = (1170, 2532, 0, b'', 11, 0)
+        panel.snapshot.side_effect = [(frame, True, True, i, 3, None) for i in range(4)]
+        panel.tap.side_effect = [False, True, True]
+        screens = [('unknown', None), ('settings', (320, 500)),
+                   ('settings', (320, 500)), ('account_options', (600, 1810)),
+                   ('manual_form', None)]
+        with tempfile.TemporaryDirectory() as work, patch('builtins.print'), patch.object(ui.time, 'sleep'), \
+                patch.object(ui.time, 'monotonic', return_value=10), \
+                patch.object(ui, 'recognize', side_effect=screens):
+            self.assertTrue(ui.reach_form(boot, panel, None, Path(work), open_settings=launch))
+        launch.assert_called_once()
+        boot.open_wifi_settings.assert_not_called()
+        self.assertEqual([call.args for call in panel.tap.call_args_list],
+                         [((320, 500), 3), ((320, 500), 3), ((600, 1810), 3)])
 
     def test_overlay_requires_expected_drawing_fix(self):
         with tempfile.TemporaryDirectory() as td:

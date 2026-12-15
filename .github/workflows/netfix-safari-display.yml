@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/netfix-safari-display.yml
       - scripts/netfix_browser*.py
+      - scripts/netfix_settings_ui.py
       - tests/host/netfix_browser*_test.py
   workflow_dispatch:
     inputs:
@@ -90,7 +91,7 @@ jobs:
           repository: tiann/iDroid
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
-      - name: Prepare disposable guest services with three fixed navigation commands
+      - name: Prepare disposable guest services with fixed browser and Settings shortcuts
         run: |
           set -eu
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -102,6 +103,13 @@ jobs:
           marker = 'static void runAction(char command) {'
           assert s.count(marker) == 1
           p.write_text(s.replace(marker, marker + """
+            if (command=='P') {
+              dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
+              LSApplicationWorkspace *ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+              if ([ws respondsToSelector:@selector(openApplicationWithBundleID:)])
+                [ws openApplicationWithBundleID:@"com.apple.Preferences"];
+              return;
+            }
             if (command=='Y' || command=='B' || command=='S') {
               dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
               LSApplicationWorkspace *ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
