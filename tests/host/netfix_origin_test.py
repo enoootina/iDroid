@@ -86,6 +86,28 @@ class OriginTest(unittest.TestCase):
         self.check(iter_end=2, iter_valid=1, iter_reset=1, failure_iter_after_match=0,
                    failure_iter_same_thread=0, failure_peer_after_iter=0)
 
+    def test_lab_events_are_ordered_and_restricted_to_adid(self):
+        def ak(event):
+            return record(event, role="akd", pid=42)
+        def lab(event, pid=28):
+            return record(event, "adapter", pid=pid)
+        self.feed(lab("fp_publish"), ak("start"), ak("key_context"), record("iter_item", "iterator"),
+                  lab("fp_open"), lab("fp_method_denied"), lab("fp_close"), ak("end_fail"))
+        self.feed(ak("start"), lab("fp_open_denied"), record("iter_item", "iterator"),
+                  lab("fp_open", pid=29), lab("fp_method_denied"), ak("end_fail"))
+        self.feed(record("fp_open", "adapter", "akd"), record("fp_method_denied", "write"),
+                  lab("unknown"), lab("fp_other_denied"))
+        self.check(fp_publish=1, outside_fp_publish=1, fp_open=2, fp_method_denied=2,
+                   fp_close=1, failure_open_after_item=1, failure_open_denied_after_item=0,
+                   failure_key_before_item=1, failure_method_after_open=1, failure_close_after_method=1,
+                   inside_fp_method_denied=2, outside_fp_other_denied=1, paired_successes=0)
+
+    def test_incomplete_lab_window_never_creates_a_result(self):
+        self.feed("start", record("iter_item", "iterator"), record("fp_open_denied", "adapter"))
+        self.events.boundary()
+        self.feed("end_fail")
+        self.check(fp_open_denied=1, failure_open_denied_after_item=0, paired_failures=0)
+
     def test_strict_records(self):
         start = record("start")
         self.feed(start[:-1], start[:-1] + b"\r\n", start + start, b"guest " + start,

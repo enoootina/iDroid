@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix Settings after concurrent registry and iterator repair
+name: NetFix Settings lab provider comparison
 
 on:
   push:
-    branches: [netfix-settings-iterators-test]
+    branches: [netfix-settings-provider-test]
     paths:
       - .github/workflows/netfix-adi-check.yml
       - scripts/netfix-adi-check.py
@@ -25,33 +25,33 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-settings-iterators-test-${{ github.ref }}
+  group: netfix-settings-provider-test-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: '49de35f820f4c5f5cfbad1785d83946740ca36d6'
-  ACM_KERNEL_ARTIFACT_ID: '16898657645'
-  ACM_KERNEL_RUN_ID: '49577609808'
-  ACM_KERNEL_ZIP_SHA256: 'bdd686a0964a2689d1d3ddd3efb03667b1d30ad1cdf247eb0548ea9dbae5ecd4'
+  PRODUCTION_SHA: '735c40911d906b995d8d1f8d6071d3000280c3e2'
+  ACM_KERNEL_ARTIFACT_ID: '16900936597'
+  ACM_KERNEL_RUN_ID: '49582829332'
+  ACM_KERNEL_ZIP_SHA256: '7836b25a44bfc6ef586354bc7cb31b065002eb1d7ea1660509e9af66a0ec354a'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ZIP_SIZE: '9798285'
-  ACM_KERNEL_SHA256: 'f1b6073baa0a52e089f6a2ce373cbdb675b3c8dffa8c81791e1e50befb8d6881'
+  ACM_KERNEL_ZIP_SIZE: '9824379'
+  ACM_KERNEL_SHA256: 'd10b8aeaabe014c8632d202226cfa0bc6e04efb907c00b03cec663cb8e36a55d'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   runtime:
-    name: Settings manual (delay ${{ matrix.delay }})
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-iterators-test'
+    name: Settings manual (${{ matrix.provider }})
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-provider-test'
     strategy:
       fail-fast: false
       matrix:
         # Use default on-demand dependencies as in the two earlier control boots.
-        delay: ["0", "90"]
+        provider: [control, registry, read-only]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
@@ -60,7 +60,8 @@ jobs:
       SETTINGS_STOP_MODE: immediate
       SETTINGS_PROFILE: restored
       SETTINGS_FIRST_SCREEN: settings
-      SETTINGS_HOME_DELAY: ${{ matrix.delay }}
+      SETTINGS_HOME_DELAY: "90"
+      SETTINGS_IO_PROVIDER: ${{ matrix.provider }}
       SETTINGS_STARTUP: control
       SETTINGS_TARGET: manual_form
       IDROID_TARGET: local

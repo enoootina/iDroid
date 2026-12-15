@@ -528,6 +528,18 @@ class BootIsolation(unittest.TestCase):
         self.assertEqual(data["paired_failures"], 1)
         self.assertEqual(data["origin_paired_failures"], 0)
 
+    def test_provider_mode_is_separate_from_authentication(self):
+        env = dict(SETTINGS_STARTUP="control", SETTINGS_SCOPE="first", SETTINGS_ACM_MODE="normal",
+                   SETTINGS_TARGET="manual_form")
+        self.assertEqual(adi.provider_flags("control", [], "first", {}), [])
+        for mode in ("registry", "read-only"):
+            self.assertEqual(adi.provider_flags(mode, [], "first", env), ["--lab-account-io", mode])
+            for args in ((mode, ["other"], "first", env), (mode, [], "restart", env),
+                         (mode, [], "first", {}), (mode, [], "first", dict(env, SETTINGS_ACM_MODE="other")),
+                         ("unknown", [], "first", env)):
+                with self.assertRaises(ValueError):
+                    adi.provider_flags(*args)
+
     def test_bounded_output(self):
         r = adi.Reader(io.BytesIO(b"x" * 80000 + b"ADIProvisioningEnd -43004\n"
                                   b"not-for-output\nADIProvisioningStart succeeded\n"

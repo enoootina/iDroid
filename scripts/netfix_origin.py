@@ -9,7 +9,10 @@ _MESSAGES = ("start", "start_fail", "end_fail", "end_ok", "end_other",
              "key_context", "key_decode", "reference", "anisette", "incomplete", "ref_prefix")
 _SERVICES = ("service_absent", "acm_absent")
 _ITERATORS = ("iter_end", "iter_item", "iter_reset", "iter_valid")
+_ADAPTER = ("fp_publish", "fp_open", "fp_open_denied", "fp_close", "fp_get_service",
+            "fp_method_denied", "fp_trap_denied", "fp_other_denied", "fp_stale", "fp_exhausted", "fp_read")
 _CHANNELS = {
+    "adapter": _ADAPTER,
     "iterator": _ITERATORS,
     **{channel: _MESSAGES for channel in ("write", "writev", "fallback", "other")},
     "match": _SERVICES, "notify": _SERVICES, "open": ("read_missing",),
@@ -24,12 +27,12 @@ _RECORD = re.compile(
     rb"ms=\d{1,20} channel=([a-z]{1,8}) event=([a-z_]{1,16}) capped=([01])\n"
 )
 _MARKERS = ("key", "service_absent", "read_missing", "acm_absent", "reference",
-            "service_match", "service_notify", *_ITERATORS)
+            "service_match", "service_notify", *_ITERATORS, *_ADAPTER)
 _AUTHORS = ("start", "end_fail", "key", "service_absent", "reference")
 _FIRST_AUTHORS = ("key", "service_absent", "read_missing", "acm_absent", "reference")
 _FIELDS = (
     *(f"channel_{channel}" for channel in _CHANNELS),
-    *_MESSAGES, *_SERVICES, *_ITERATORS, "read_missing", "capped", "crossing", "ambiguous",
+    *_MESSAGES, *_SERVICES, *_ITERATORS, *_ADAPTER, "read_missing", "capped", "crossing", "ambiguous",
     "unpaired_end", "paired_failures", "paired_successes",
     "akd_pairs_ok", "akd_pairs_failed",
     *(f"{event}_{role}" for event in _AUTHORS
@@ -38,6 +41,8 @@ _FIELDS = (
     *(f"failure_{name}_{role}" for name in _FIRST_AUTHORS for role in _ROLES),
     *(f"failure_{name}" for name in _MARKERS),
     "peer_to_adid", "peer_to_akd", "peer_capped", "failure_peer_before_match",
+    "failure_open_after_item", "failure_method_after_open", "failure_close_after_method",
+    "failure_open_denied_after_item", "failure_key_before_item",
     "failure_iter_after_match", "failure_iter_same_thread", "failure_peer_after_iter",
     "failure_peer_after_match", "failure_peer_both", "failure_peer_both_single_key",
     "failure_start_end_same_tid", "failure_start_key_match_end_same_tid",
@@ -118,7 +123,7 @@ class OriginEvents:
             if not match:
                 return
             role, pid, tid, channel, event, capped = (field.decode("ascii") for field in match.groups())
-            if channel == "iterator" and role != "adid":
+            if channel in ("iterator", "adapter") and role != "adid":
                 return
             if role not in _ROLES or event not in _CHANNELS.get(channel, ()):
                 return
@@ -194,6 +199,18 @@ class OriginEvents:
                     if other in first and order.index(name) < order.index(other):
                         counts[f"failure_{name}_before_{label}"] += 1
         counts["failure_start_end_same_tid"] += self._owner == end
+        # Ordering of the first observation per category in a full akd interval.
+        # These are process observations, not proof of an individual request ID.
+        for marker, previous, following in (
+                ("failure_open_after_item", "iter_item", "fp_open"),
+                ("failure_open_denied_after_item", "iter_item", "fp_open_denied"),
+                ("failure_method_after_open", "fp_open", "fp_method_denied"),
+                ("failure_close_after_method", "fp_method_denied", "fp_close")):
+            if (previous in first and following in first and first[previous][:2] == first[following][:2]
+                    and order.index(previous) < order.index(following)):
+                counts[marker] += 1
+        if key and "iter_item" in first and order.index("key") < order.index("iter_item"):
+            counts["failure_key_before_item"] += 1
         direct = first.get("service_match")
         cursor = first.get("iter_end")
         if (direct and cursor and direct[:2] == cursor[:2]

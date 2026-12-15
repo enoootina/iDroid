@@ -453,6 +453,9 @@ STAGE_KEYS = (
     "origin_read_missing", "origin_anisette", "origin_ambiguous", "origin_unpaired_end",
     "match_requests", "match_service", "match_not_found", "match_empty_iterator", "match_found",
     "match_capped", "match_invalid", "match_other",
+    "origin_fp_open", "origin_fp_open_denied", "origin_fp_read", "origin_fp_close",
+    "origin_fp_method_denied", "origin_fp_trap_denied", "origin_fp_other_denied",
+    "origin_fp_exhausted", "origin_fp_stale",
     "origin_iter_end", "origin_iter_item", "origin_iter_valid", "origin_iter_reset",
     "origin_failure_iter_after_match", "origin_failure_peer_after_iter",
     "origin_capped", "origin_incomplete", "lookup_typed", "lookup_pruned", "lookup_pruned_error",
@@ -507,7 +510,21 @@ def action_baseline(events, delay):
     return at_home, checked_snapshot(events.snapshot(boundary=True))
 
 
+def provider_flags(mode, flags, label, env):
+    if mode == "control":
+        return []
+    if (mode not in ("registry", "read-only") or label != "first" or flags
+            or env.get("SETTINGS_STARTUP") != "control" or env.get("SETTINGS_SCOPE") != "first"
+            or env.get("SETTINGS_ACM_MODE") != "normal" or env.get("SETTINGS_TARGET") != "manual_form"
+            or env.get("SETTINGS_ACTIVATION", "original") != "original"):
+        raise ValueError("unreviewed registry experiment")
+    return ["--lab-account-io", mode]
+
+
 def run_guest(label, root, work, source, flags, identity):
+    mode = os.environ.get("SETTINGS_IO_PROVIDER", "control")
+    lab = provider_flags(mode, flags, label, os.environ)
+    print(f"NETFIX_PROVIDER profile={mode} protected_ops=0 signin=NOT_RUN")
     stop_mode = os.environ.get("SETTINGS_STOP_MODE", "term-first")
     if stop_mode not in ("term-first", "immediate"):
         raise ValueError("unknown stop policy")
@@ -543,7 +560,7 @@ def run_guest(label, root, work, source, flags, identity):
         panel = ui.settings_panel(boot, port)
         args = [str(kernel), "--root", str(root), "--scratch", private, "--panel-port", str(port),
                 "--log", "missing,load,trap,auth-storage,auth-origin,frames,link-status", "--only", "akd,adid,ctkd,mobileactivationd",
-                "--guest-env", "OS_ACTIVITY_DT_MODE=1", *flags, "/sbin/launchd"]
+                "--guest-env", "OS_ACTIVITY_DT_MODE=1", *flags, *lab, "/sbin/launchd"]
         proc = subprocess.Popen(args, cwd=work, env=boot.child_environment(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         reader = Reader(proc.stdout)
