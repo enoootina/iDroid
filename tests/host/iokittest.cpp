@@ -642,6 +642,24 @@ static std::string captured_log(FILE* capture) {
   return logs;
 }
 
+static void check_aks_wrap_sizes(uint64_t connection) {
+  std::string payload;
+  for (const unsigned size : {0u, 1u, 64u, 65u}) {
+    const bool valid = size == 1 || size == 64;
+    const auto request = trace_method(10, std::string(size, 's'), 72, 1, {1, 7});
+    expect("AKS wrap input boundary", ask(2865, connection, request, &payload, mig::Kobj::kIoConnect),
+           valid ? 0 : acm_context_bridge::kBadArgument);
+    expect("AKS wrap output boundary", valid ? payload.size() >= 4 && u32At(payload, 0) == size + 8
+                                             : payload.empty(), 1);
+  }
+  expect("oversized AKS wrap rejected before OOL read", ask(2865, connection,
+         trace_method(10, {}, 72, 1, {1, 7}, false, 1, 65), &payload, mig::Kobj::kIoConnect),
+         acm_context_bridge::kBadArgument);
+  expect("AKS wrap short output buffer", ask(2865, connection,
+         trace_method(10, "s", 8, 1, {1, 7}), &payload, mig::Kobj::kIoConnect),
+         static_cast<int32_t>(0xe00002db));
+}
+
 static void check_auth_io_legacy(const char* root) {
   FILE* capture = capture_log(root);
   if (!capture) return;
@@ -655,17 +673,36 @@ static void check_auth_io_legacy(const char* root) {
                                                         mig::Kobj::kIoConnect), 0);
   expect("default-off zero reply shape unchanged", payload.size() == 32 && u32At(payload, 0) == 8 &&
          u32At(payload, 12) == 1 && payload.substr(16) == std::string(16, '\0'), 1);
-  const auto method43 = trace_method(43, std::string(132, 's'), 0, 0, {1});
-  expect("default-off AKS 43 unchanged", ask(2865, connection, method43, &payload, mig::Kobj::kIoConnect), 0);
-  expect("default-off AKS 43 zero reply", payload == std::string(16, '\0'), 1);
-  // The audit-only mode is not the empty-context experiment either.
+  const uint32_t sep = open_trace_service("AppleSEPManager");
+  const uint32_t type1 = open_trace_service("AppleKeyStore", 1);
+  if (!sep || !type1) { fclose(capture); return; }
+  expect("default SEP status unchanged", ask(2865, connection_data(sep), request, nullptr,
+         mig::Kobj::kIoConnect), 0);
+  expect("default AKS type 1 wrap fallback unchanged", ask(2865, connection_data(type1),
+         trace_method(10, {}, 72, 1), nullptr, mig::Kobj::kIoConnect), 0);
+  check_aks_wrap_sizes(connection);
+  std::string output(32768, 'x');
+  const auto method43 = trace_method(43, std::string(132, 's'), 0, 0, {1}, false, 0, 0,
+                                     reinterpret_cast<uint64_t>(output.data()), output.size());
+  expect("default AKS 43 unsupported", ask(2865, connection, method43, &payload,
+         mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("default AKS 43 no output", payload.empty() && output == std::string(32768, 'x'), 1);
+  expect("default async AKS 43 rejects before OOL", ask(2866, connection,
+         trace_method(43, {}, 0, 0, {}, true, 1, 16, 1, 32768), &payload, mig::Kobj::kIoConnect),
+         kIOReturnUnsupported);
+  expect("default truncated AKS request", ask(2865, connection, method43.substr(0, method43.size() - 1),
+         &payload, mig::Kobj::kIoConnect), acm_context_bridge::kBadArgument);
   acm_audit::enabled = true;
-  expect("audit-only AKS 43 unchanged", ask(2865, connection, method43, &payload, mig::Kobj::kIoConnect), 0);
-  expect("audit-only AKS 43 zero reply", payload == std::string(16, '\0'), 1);
+  expect("audit-only AKS 43 unsupported", ask(2865, connection, method43, &payload,
+         mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("audit-only AKS 43 no output", payload.empty() && output == std::string(32768, 'x'), 1);
   expect("audit-only accepting result unchanged", ask(2866, connection,
          trace_method(199, "SYNTHETIC_LEGACY_ONLY", 8, 1, {}, true), nullptr, mig::Kobj::kIoConnect), 0);
   const std::string logs = captured_log(capture);
-  expect("legacy raw logging remains default-off", logs.find("io_connect_method body") != std::string::npos, 1);
+  expect("default security methods retain sizes", logs.find("IOConnectCall AppleKeyStore") != std::string::npos &&
+         logs.find("IOConnectCall AppleSEPManager") != std::string::npos, 1);
+  expect("security services suppress raw bodies", logs.find("io_connect_method body") == std::string::npos &&
+         logs.find(hex_bytes("SYNTHETIC_LEGACY_ONLY")) == std::string::npos, 1);
   expect("legacy modes emit no auth IOKit metadata", logs.find("AUTH_IOKIT") == std::string::npos, 1);
   close(kLogFd);
   fclose(capture);
@@ -685,6 +722,7 @@ static void check_auth_io_metadata(const char* root) {
   if (!aks_port || !sep_port || !other_port || !type1_port || !odd_port) { fclose(capture); return; }
   const uint64_t aks = connection_data(aks_port), sep = connection_data(sep_port);
   const uint64_t other = connection_data(other_port), odd = connection_data(odd_port);
+  check_aks_wrap_sizes(aks);
   // Only synthetic sentinels. Both printable and hexadecimal forms must stay out.
   const std::string secret = "DO_NOT_EXPORT@example.com_1234567";
   const std::vector<uint64_t> scalars{0x1122334455667788ull, 7};

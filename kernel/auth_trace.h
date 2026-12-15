@@ -32,7 +32,7 @@ inline const char* role_for_path(std::string_view p) {
     {"apsd", "apsd"}, {"cloudd", "cloudd"}, {"adid", "adid"},
     {"ctkd", "ctkd"}, {"coreauthd", "coreauthd"},
     {"mobileactivationd", "mobileactivationd"},
-    {"followupd", "followupd"}, {"devicecheckd", "devicecheckd"},
+    {"followupd", "followupd"}, {"devicecheckd", "devicecheckd"}, {"imagent", "imagent"},
     {"identityservicesd", "identityservicesd"},
     {"transparencyd", "transparencyd"}, {"familycircled", "familycircled"},
     {"networkserviceproxy", "networkserviceproxy"}, {"amsengagementd", "amsengagementd"},
@@ -63,6 +63,7 @@ inline const char* dependency(const void* data, size_t size) {
     // Confirmed by the restored firmware job and the NetFix dependency lookup.
     // Do not infer bootstrap names from the coreauthd/mobileactivationd executables.
     {"com.apple.ctkd.token-client", "cryptotoken"},
+    {"com.apple.hsa-authentication-server", "hsa"},
     {"com.apple.aps.", "push"}, {"com.apple.followup", "followup"},
     {"com.apple.devicecheck", "devicecheck"},
     {"com.apple.identityservices", "identityservices"},

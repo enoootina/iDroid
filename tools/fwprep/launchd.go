@@ -17,9 +17,42 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-service-owner9\n"
+const launchdPruneVersion = "p1-2-v12-netfix-hsa-owner10\n"
 
 const netFixIndexService = "com.apple.spotlight.IndexAgent"
+const netFixHSAService = "com.apple.hsa-authentication-server"
+const netFixHSAJob = "com.apple.imagent"
+
+// A device report in tiann/iDroid#1627 identified this Mach service in
+// Settings. Only retain the actual firmware job when it uniquely owns that
+// service and is itself unique. Do not assign new endpoints or change an
+// unexpected provider. A lookup alone says nothing about account verification.
+func netFixHSAOwner(doc map[string]any) string {
+	jobs, _ := doc["LaunchDaemons"].(map[string]any)
+	named, declared := 0, 0
+	for _, raw := range jobs {
+		job, _ := raw.(map[string]any)
+		label, _ := job["Label"].(string)
+		if label == netFixHSAJob {
+			named++
+		}
+		services, _ := job["MachServices"].(map[string]any)
+		value, found := services[netFixHSAService]
+		if !found {
+			continue
+		}
+		_, options := value.(map[string]any)
+		enabled, _ := value.(bool)
+		if label != netFixHSAJob || (!options && !enabled) {
+			return ""
+		}
+		declared++
+	}
+	if named == 1 && declared == 1 {
+		return netFixHSAJob
+	}
+	return ""
+}
 
 // A job's Label is not necessarily one of its MachServices. Resolve the service
 // requested by Settings from the original firmware, rather than inventing a job
@@ -51,9 +84,9 @@ func netFixIndexOwner(doc map[string]any) (string, error) {
 	return owner, nil
 }
 
-func originalNetFixIndexOwner(root string) (string, error) {
+func originalNetFixOwners(root string) (string, string, error) {
 	if isWatch(root) {
-		return "", nil
+		return "", "", nil
 	}
 	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cache + ".orig")
@@ -61,24 +94,25 @@ func originalNetFixIndexOwner(root string) (string, error) {
 		raw, err = os.ReadFile(cache) // Before the first prune, this is the original.
 	}
 	if os.IsNotExist(err) {
-		return "", nil
+		return "", "", nil
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return netFixIndexOwner(doc)
+	index, err := netFixIndexOwner(doc)
+	return index, netFixHSAOwner(doc), err
 }
 
 func disableRootDaemons(root, dir string) error {
-	owner, err := originalNetFixIndexOwner(root)
+	owner, hsa, err := originalNetFixOwners(root)
 	if err != nil {
 		return err
 	}
-	return disableDaemons(dir, isWatch(root), owner)
+	return disableDaemons(dir, isWatch(root), owner, hsa)
 }
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
@@ -587,10 +621,11 @@ func disabledLabels(watch bool) []string {
 func pruneLaunchdDoc(doc map[string]any) error { return pruneLaunchdDocFor(doc, false) }
 
 func pruneLaunchdDocFor(doc map[string]any, watch bool) error {
-	indexOwner := ""
+	indexOwner, hsaOwner := "", ""
 	if !watch {
 		var err error
 		indexOwner, err = netFixIndexOwner(doc)
+		hsaOwner = netFixHSAOwner(doc)
 		if err != nil {
 			return err
 		}
@@ -609,7 +644,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) error {
 			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
 				continue
 			}
-			if disabled[label] && label != indexOwner {
+			if disabled[label] && label != indexOwner && label != hsaOwner {
 				delete(lds, key)
 				continue
 			}
@@ -790,7 +825,7 @@ func reportNetFixAccountJobs(root string) {
 		"com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
 		"com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.StatusKitAgent",
 		"com.apple.chronod", "com.apple.dasd", "com.apple.assistantd",
-		"com.apple.siriactionsd", "com.apple.linkd",
+		"com.apple.siriactionsd", "com.apple.linkd", netFixHSAJob,
 	} {
 		present, services, eager := false, 0, false
 		for _, rawJob := range jobs {
@@ -824,7 +859,7 @@ func reportNetFixAccountJobs(root string) {
 			fmt.Printf("NETFIX ACCOUNT_JOB label=%s present=%t mach_services=%d override=%s\n", label, present, services, override)
 		}
 	}
-	owner, err := originalNetFixIndexOwner(root)
+	owner, _, err := originalNetFixOwners(root)
 	if err != nil {
 		fmt.Printf("NETFIX SERVICE_OWNER service=%s state=unavailable\n", netFixIndexService)
 		return

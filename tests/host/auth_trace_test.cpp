@@ -38,13 +38,16 @@ int main() {
   const char* adid = role_for_path("/System/Library/PrivateFrameworks/Example.framework/Support/adid");
   check(adid && !strcmp(adid,"adid"),"adid-system-role");
   check(!role_for_path("/var/containers/Bundle/Application/123/adid"),"adid-excludes-app");
-  for (const char* role : {"ctkd", "coreauthd", "mobileactivationd"}) {
+  for (const char* role : {"ctkd", "coreauthd", "mobileactivationd", "imagent"}) {
     std::string path=std::string("/usr/libexec/")+role;
     auto found=role_for_path(path);
     check(found && !strcmp(found,role),"key-service-role");
     path=std::string("/var/containers/Bundle/Application/123/")+role;
     check(!role_for_path(path),"key-service-excludes-app");
   }
+  const char hsa_service[]="com.apple.hsa-authentication-server";
+  check(dependency(hsa_service,sizeof hsa_service) &&
+        !strcmp(dependency(hsa_service,sizeof hsa_service),"hsa"),"verification-service-dependency");
   const char token_service[]="com.apple.ctkd.token-client";
   check(dependency(token_service,sizeof token_service) &&
         !strcmp(dependency(token_service,sizeof token_service),"cryptotoken"),"token-client-dependency");

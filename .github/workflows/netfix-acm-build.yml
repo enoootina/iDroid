@@ -3,11 +3,11 @@
 # Diagnostic kernel only. This workflow neither builds an APK nor reports a
 # successful sign-in. Both ACM modes remain off unless explicitly enabled by
 # the isolated native-runtime harness. Empty-context responses are experimental.
-name: NetFix ACM diagnostic kernel
+name: NetFix Settings kernel and service tests
 
 on:
   push:
-    branches: [netfix-acm-probe, netfix-acm-context]
+    branches: [netfix-settings-compat]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
@@ -19,8 +19,28 @@ permissions:
   contents: read
 
 jobs:
+  fwprep:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-compat'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache: false
+      - name: Check firmware preparation and verify service migration
+        working-directory: tools/fwprep
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l netfix_hsa_test.go)"
+          go vet ./...
+          go test -count=1 -run '^TestHSAProvider' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
+          go test -count=1 ./...
   build:
-    if: github.repository == 'enoootina/iDroid' && (github.ref == 'refs/heads/netfix-acm-probe' || github.ref == 'refs/heads/netfix-acm-context')
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-compat'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -51,6 +71,11 @@ jobs:
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
             tests/host/auth_trace_test.cpp -o build/host/auth-trace-test
           build/host/auth-trace-test
+      - name: Locking on open and deferred truncation
+        run: |
+          set -euo pipefail
+          c++ -std=c++20 -Wall -Wextra -Werror -O2 tests/host/open_lock_test.cpp -o build/host/open-lock-test
+          timeout 20 build/host/open-lock-test
       - name: Build ARM64 IOKit test
         run: |
           set -euo pipefail
@@ -86,7 +111,7 @@ jobs:
             build/host/acm_context-test
             build/host/acm_context_bridge-test
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   iokit:
     needs: build

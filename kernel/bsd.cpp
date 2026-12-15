@@ -36,6 +36,7 @@
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
+#include "open_lock.h"
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
@@ -268,11 +269,12 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
-  int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
+  int fd = open_with_lock(host_path, lflags, narrow ? (want | 0600) : want, dflags);
+  Sys result = host(fd);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
-  return host(fd);
+  return result;
 }
 
 Sys do_stat(const char* host_path, bool follow, uint64_t out) {

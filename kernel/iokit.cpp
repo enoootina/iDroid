@@ -2948,7 +2948,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const auto service = event_port ? AuthIoService::None : auth_io_service(rq.kobj_data);
       AuthIoMethodTrace auth_method(service, rq, out);
       bool async = rq.id == 2866;
-      if (auth_io_experiment() && service == AuthIoService::KeyStore && g_conns[rq.kobj_data].type == 0) {
+      const bool aks_type0 = service == AuthIoService::KeyStore && g_conns[rq.kobj_data].type == 0;
+      if (aks_type0) {
         // Validate independently of the trace budget, before generic OOL copies.
         acm_audit::Metadata method;
         if (!acm_audit::inspect(rq.data, rq.data_size, async, method)) {
@@ -2973,6 +2974,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint64_t> scalars = rd.scalars();
       std::string inband = rd.inband();
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
+      // Reject invalid wrap inputs before copying OOL data or reaching the
+      // generic accepting fallback. A struct input uses exactly one transport.
+      if (aks_type0 && selector == 10) {
+        const bool valid = ool_in_size ? ool_in && ool_in_size <= 64 && inband.empty()
+                                       : !inband.empty() && inband.size() <= 64;
+        if (!valid) {
+          auth_method.handler(AuthIoHandler::Implemented);
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+      }
       if (ool_in && ool_in_size && ool_in_size <= (64u << 20))
         inband.assign(reinterpret_cast<const char*>(ool_in), ool_in_size);
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
@@ -3005,10 +3017,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
       if (!auth_io_experiment() && log_on(Log::kMissing) && !gpu_call && !frame_call) {
-        char hex[400] = {};
-        uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
-        for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
-        logf("  io_connect_method body(%u): %s", rq.size, hex);
+        // Security services can carry key material even with tracing disabled.
+        if (service == AuthIoService::None) {
+          char hex[400] = {};
+          uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
+          for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
+          logf("  io_connect_method body(%u): %s", rq.size, hex);
+        }
         logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
              selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       }
