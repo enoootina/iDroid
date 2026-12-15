@@ -9,7 +9,7 @@ permissions:
   actions: read
 jobs:
   emulator:
-    if: github.repository == 'enoootina/iDroid'
+    if: github.repository == 'enoootina/iDroid' && !contains(github.event.head_commit.message, '[ikernel-only]')
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -106,7 +106,7 @@ jobs:
           build/host/fwprep install -local-ipsw -firmware "$PWD/build/ikernel/firmware" \
             -root "$PWD/build/ikernel/root" -ikernel "$PWD/build/ikernel/ikernel" <build/guest.ipsw 2>&1 | grep -v '^progress ' | tail -10
           rm build/guest.ipsw
-      - name: Verify desktop and Settings using the packaged kernel
+      - name: Verify desktop and the empty Settings form without submitting
         run: |
           ulimit -c 0
           python3 -u experimental/xnu/host/ikernel.py

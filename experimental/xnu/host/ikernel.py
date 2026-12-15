@@ -54,9 +54,9 @@ with tempfile.TemporaryDirectory(dir=work) as scratch:
         else:
             raise RuntimeError("no desktop")
         time.sleep(15)
-        if not ui.reach_form(boot,panel,kernel,work,stop_at="settings"):
-            raise RuntimeError("Settings screen not seen")
-        print("IKERNEL settings_seen=1 signin=NOT_RUN")
+        if not ui.reach_form(boot,panel,kernel,work,stop_at="manual_form"):
+            raise RuntimeError("Empty form not seen in Settings")
+        print("IKERNEL settings_seen=1 empty_form_seen=1 typed=0 submitted=0")
     finally:
         panel.stop_event.set()
         if boot.stop_kernel(kernel,proc,immediate=True):
