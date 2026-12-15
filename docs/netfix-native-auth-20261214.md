@@ -839,3 +839,260 @@ or the HTTP result of the completion request follows from these counts.
 All runs recorded `SIGNIN NOT_RUN`. No protected key provider, device
 identity, verification response, or account state was substituted. There
 was no APK build or change to the phone branch.
+
+## Restart and Settings service comparison, 2026-12-15
+
+### Why this comparison was needed
+
+The previous tests counted individual error lines across all failed
+registrations. Ten key creation error lines across ten intervals could also
+mean two errors in one interval and none in another. The
+[revised test](https://github.com/enoootina/iDroid/commit/cf6289c57f1a5104b6307d32bd146477170057bc)
+counts intervals with zero, one or multiple key errors. It records the
+relative order of the first matching key error and zero-service result.
+When two lines both carry recognizable process headers, it also compares
+their numeric process identifiers in memory. An absent or contradictory
+header gives an unknown result. Output consists of fixed counts. The
+ordering is the reader's merged log order. It cannot identify a request
+across a process boundary or establish causality.
+
+The registration check now requires an explicit successful end paired
+with each successful start. It rejects a stray success marker, an
+unmatched start, a recognized error or a truncated trace. The form must
+be recognized in a new frame while Preferences is present. Neither a
+successful registration nor a form conveys a signed-in account.
+
+The panel normally omits duplicate pictures. A single initial frame
+on its own is insufficient evidence of stopped composition. A separate
+read-only connection can compare the current sequence and pixels to the
+primary client's frame. It has a five-second deadline, sends no commands
+and never supplies frames to the UI test. The kernel reports periodic
+swap totals only when swaps continue, so these counts are lower bounds.
+The launcher also checks the guest's own Home Screen file before teardown,
+afterward and after refreshing Data, before the next boot removes the old
+marker. This check covers that particular file only.
+
+On a static restart with live services, the test samples the second link
+after 120 seconds of continuous connection. At 180 seconds it may request
+Wi-Fi Settings once without declaring readiness. The test only taps
+recognized Settings controls and it never submits credentials. A request
+without a fresh recognized form counts as unsuccessful. This changes the
+time and action budget from the earlier 400-second passive timeout.
+
+### Phone observations and scope of the change
+
+Five earlier phone captures from December 14 contained six Settings
+lookup replies for the policy service and 110 for the Spotlight knowledge
+service. All were classified as pruned and carried zero descriptors.
+Another six replies to the App Store concerned Screen Time. The table
+counts log records. It does not measure unique user actions or provide
+decoded service status.
+
+| Capture suffix | Settings policy | Settings search | App Store Screen Time |
+| --- | ---: | ---: | ---: |
+| 134911 | 1 | 12 | 1 |
+| 142805 | 1 | 2 | 3 |
+| 145646 | 2 | 16 | 1 |
+| 184639 | 1 | 16 | 0 |
+| 204824 | 1 | 64 | 1 |
+
+In the same captures there were 428 recorded replies to `akd` for the
+configured `adid` service with one descriptor and unknown status. Thus
+the evidence for a pruned Settings service does not also identify a
+missing launchd entry for ADI. The newer Settings reader reproduced the
+six policy and 110 search counts from the original five phone captures.
+
+[Revision f599e93](https://github.com/enoootina/iDroid/commit/f599e938d4327530ccba6b012eaf3f3e08fc027d)
+keeps the original jobs for `com.apple.dmd.policy`,
+`com.apple.ScreenTimeAgent.private` and `com.apple.spotlightknowledged`
+on demand only when the expected owner and declaration are unique.
+Screen Time additionally requires a verified policy provider. See
+[the upstream widget report](https://github.com/tiann/iDroid/pull/2025)
+and [the follow-up on repeated connections](https://github.com/tiann/iDroid/pull/2088).
+The search updater and the watch configuration retain their previous
+policy. The change leaves the firmware executables and their access
+controls intact.
+
+[Build 49489464200](https://github.com/enoootina/iDroid/actions/runs/49489464200)
+passed the firmware tool tests, kernel build and native IOKit checks.
+The migration test includes reapplying preparation, missing or ambiguous
+owners, an inactive declaration and the watch configuration.
+[The comparison](https://github.com/enoootina/iDroid/commit/bdc0d4bb6b6c7165f591019cc627350e66fd7c60)
+uses two reviewed source trees and independently pinned artifacts. The
+kernel binary in both has SHA-256
+`fa79bdf9cbafb424f9f802445ebc76c193a9dff28cdd85a2185baf9214428c82`.
+The original version uses artifact `16837856570` and the new version
+uses `16855031925`, listed to expire on December 22 at 07:36 UTC.
+The two firmware preparations run on different machines. Their timing
+can vary. Both use the normal kernel settings and immediate guest stop.
+
+### Comparison of the two forced stops
+
+[Run 49488735514](https://github.com/enoootina/iDroid/actions/runs/49488735514)
+used the earlier service configuration and 56 host checks in both jobs.
+The TERM-first job gave the guest processes up to two seconds to close
+before escalation. The immediate job went directly to the stop signal used
+by the Android launcher for guest processes. Both strategies targeted only
+the isolated copies of the test kernel on disposable hosts. Neither
+performs an orderly iOS shutdown.
+
+| Observation | [TERM first](https://github.com/enoootina/iDroid/actions/runs/49488735514/job/152349822716) | TERM restart | [Immediate first](https://github.com/enoootina/iDroid/actions/runs/49488735514/job/152349823121) | Immediate restart |
+| --- | ---: | ---: | ---: | ---: |
+| Time of Settings request, seconds since launch | 127 | 183 | 99 | 182 |
+| Home marker at request | Yes | No | Yes | No |
+| Primary frames at request | 49 | 1 | 47 | 1 |
+| Manual form confirmed | Yes | No | Yes | No |
+| Explicit successful starts | 3 | 4 | 3 | 3 |
+| Matched failures with `-43004` | 3 | 4 | 3 | 3 |
+| Failed ends before / after the request | 2 / 1 | 2 / 2 | 2 / 1 | 1 / 2 |
+| Explicit successful ends | 0 | 0 | 0 | 0 |
+| Intervals with exactly one key error | 3 | 4 | 3 | 3 |
+| First key error before first zero-service result | 3 | 4 | 3 | 3 |
+| Intervals with a missing read-only open | 3 | 4 | 3 | 3 |
+| Reference-key error lines inside the intervals | 6 | 8 | 6 | 6 |
+| Zero-service results inside the intervals | 6 | 8 | 6 | 6 |
+| Recognized URL error lines inside the intervals | 0 | 0 | 0 | 0 |
+
+All thirteen matched failures each contained a single recognized
+`SecKeyCreateRandomKey -26276` line followed by at least one zero-service
+FairPlayIOKit result. No pair had enough header information to associate
+the key line with the end by PID. No successful interval was available
+for comparison. The ordering is consistent with the key error appearing
+earlier in this logging path. The observations cannot prove that the key
+error causes the subsequent events.
+
+Each first boot produced a guest marker that survived both teardown and
+preparation. On each restart the independent connection received the same
+pixels and a changed sequence number, with power on and the original
+connection still open. A sequence change alone can also be generated by
+a settle notification. Each primary connection delivered just one picture,
+including after W. Preferences was absent at the final timeout sample.
+SpringBoard CPU ticks increased between samples, which establishes some
+execution without proving responsiveness. The periodic swap summary stayed
+at zero even on successful first-boot navigation. It cannot distinguish
+a static display from a functioning one in these runs. In
+[`swap_end`](https://github.com/enoootina/iDroid/blob/211d59584085e634e09748548245f37e9c927889/kernel/iokit.cpp#L1462-L1486)
+a direct presentation with no GPU waits or signals can skip the swap
+thread that emits this summary.
+
+Both jobs exited with code 1 after the registration check. Neither the
+observed termination policy nor the marker retention check restored
+second-boot navigation. Each boot reported zero guest processes left.
+Both jobs removed their temporary firmware.
+
+### Comparison with the first provider revision
+
+[Run 49489850026](https://github.com/enoootina/iDroid/actions/runs/49489850026)
+passed 58 host tests per job. The configuration check compares the actual
+job with the original after removing only the three eager launch keys. It
+also verifies the owner's disabled override and rejects duplicate owners.
+The Settings reply counters report only the three selected endpoints.
+
+| Observation | [Control first](https://github.com/enoootina/iDroid/actions/runs/49489850026/job/152357670487) | Control restart | [Restored first](https://github.com/enoootina/iDroid/actions/runs/49489850026/job/152357670971) | Restored restart |
+| --- | ---: | ---: | ---: | ---: |
+| Policy / Screen Time original jobs verified on demand | 0 / 0 | 0 / 0 | 1 / 1 | 1 / 1 |
+| Settings policy replies with descriptor / total | 0 / 1 | 0 / 0 | 1 / 1 | 0 / 0 |
+| Settings search replies marked pruned | 16 | 0 | 16 | 0 |
+| Manual form confirmed | Yes | No | Yes | No |
+| Successful starts | 3 | 2 | 4 | 2 |
+| Matched failures with `-43004` | 3 | 1 | 4 | 2 |
+| Explicit successful ends | 0 | 0 | 0 | 0 |
+| Exactly one key error before the first zero-service result | 3 | 1 | 4 | 2 |
+| Failed ends before / after the request | 2 / 1 | 0 / 1 | 3 / 1 | 0 / 2 |
+| Recognized URL errors within matched intervals | 0 | 0 | 0 | 0 |
+
+The policy lookup changed from pruned and no descriptor to configured
+and one descriptor. The reply status remained unknown. Neither first
+boot recorded a Settings lookup for the Screen Time endpoint. Its job
+configuration was verified independently. The control restart contained
+one successful start with no observed conclusion. None of the ten failed
+intervals provided usable PID attribution. Both restarts retained the
+guest marker through preparation and produced unchanged pixels on a new
+connection. Neither reopened Settings. All boot cleanups and both temporary
+firmware removals completed. Both jobs exited with code 1.
+
+The first version assumed the search endpoint was uniquely declared by a
+job with the same label. The original guest catalog did not satisfy that
+check in either job. The provider check therefore also failed on both
+profiles. The independent ADI end errors remain visible in the counters.
+The two verified provider changes are insufficient for registration on
+these guests.
+
+### Search ownership and first-screen control
+
+[Revision 6884e76](https://github.com/enoootina/iDroid/commit/6884e765e7312c639a7017e650c01f0d20a404f8)
+checks for a single declaration of the exact search endpoint within
+the four previously pruned search jobs. A duplicate declaration, a
+duplicate job label, a disabled declaration or a service declared by an
+unrelated job cannot qualify. The updater can only qualify if it is itself
+the verified owner. No service is reassigned.
+[Build 49493539619](https://github.com/enoootina/iDroid/actions/runs/49493539619)
+passed the new ownership test, the migration tests, the other firmware
+checks and the kernel and ARM64 IOKit jobs. Artifact `16856651437`
+has the same kernel binary digest as above and was listed to expire on
+December 22 at 08:03 UTC.
+
+[The follow-up test](https://github.com/enoootina/iDroid/commit/0d6834b2ab18e7890529592e8505993e3cbe2234)
+compares visiting Settings on boot one with leaving the first boot at
+Home for 45 seconds. The latter records background service activity with
+no Settings request. Its first-boot condition tests preparation only,
+and the form check is explicitly skipped. Both restarts still require
+fresh Settings frames, the manual form and successful ADI completion.
+
+[Run 49493891832](https://github.com/enoootina/iDroid/actions/runs/49493891832)
+passed 59 host checks per job. On all four boots the original firmware
+had one declaration of `com.apple.spotlightknowledged`. Its owner was
+`com.apple.spotlightknowledged.updater`. The current cache retained the
+actual declaring job on demand along with the original policy and Screen
+Time jobs. All twelve ownership and configuration checks passed.
+
+| Observation | [Settings first](https://github.com/enoootina/iDroid/actions/runs/49493891832/job/152366965523) | Settings restart | [Home first](https://github.com/enoootina/iDroid/actions/runs/49493891832/job/152366965972) | Home restart |
+| --- | ---: | ---: | ---: | ---: |
+| Policy replies with descriptor / total | 1 / 1 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Search replies with descriptor / total | 8 / 8 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Manual form confirmed | Yes | No | Skipped | No |
+| Successful starts | 3 | 2 | 2 | 2 |
+| Matched failures with `-43004` | 3 | 2 | 2 | 2 |
+| Explicit successful ends | 0 | 0 | 0 | 0 |
+| Exactly one key error before the first zero-service result | 3 | 2 | 2 | 2 |
+| Recognized URL errors within matched intervals | 0 | 0 | 0 | 0 |
+
+All eight search replies were for a configured endpoint and contained
+one or more descriptors. The previous trial had sixteen replies for the
+pruned endpoint and none with a descriptor. The different numbers of
+requests cannot establish a performance improvement. The status field of
+the new replies could not be decoded. There were no Settings replies for
+Screen Time in this trial. Only its on-disk configuration was verified.
+
+The Home control recorded two failed ends without opening Settings and
+its subsequent boot still did not reach the form. Both restarts had one
+primary frame, identical pixels on the second connection, different
+sequence numbers and no Preferences process at the final sample.
+Neither the earlier visit to Settings nor the missing search endpoint
+is required for the observed restart failure. Both jobs exited with
+code 1, all four boots left zero guest processes and both firmware
+removal steps passed.
+
+### Combined outcome of the three new runs
+
+* The three comparisons cover twelve Linux ARM64 boots on six
+  disposable installations. Five out of five planned first-boot form
+  checks passed. The other first boot was the Home control. No restart
+  reached the form in six attempts. These runs do not establish the
+  restart behavior of a physical phone.
+* All 33 explicit successful starts were counted. There were 32 matched
+  ends with `-43004`, no explicit successful end and one unknown outcome.
+  Each matched interval contained one `-26276` key error before the first
+  zero-service FairPlayIOKit observation. All 32 also contained a missing
+  read-only open. Across those intervals there were 64 reference-key
+  failure lines, 64 zero-service results and no recognized URL error.
+  Eighteen recognized URL error lines occurred elsewhere. These counts
+  do not exclude an unrecognized network error.
+* Of 83 key-creation errors in the full samples, 51 fell outside the
+  matched intervals. No matched interval had enough PID information to
+  pair a key line and its failed end by process. The log sequence alone
+  cannot establish a single cause or distinguish concurrent operations.
+* All twelve snapshots were checked against their pre-action and
+  subsequent deltas. Guest credentials were never entered. The changed
+  launchd lookup results do not demonstrate an authenticated session.
+  The phone branch and APK were left unchanged.
