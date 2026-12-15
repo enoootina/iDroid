@@ -279,3 +279,114 @@ passed [ARM64 build and IOKit checks 49429393545](https://github.com/enoootina/i
 The new runtime pin is intended to test whether that correct error prevents
 the CTK restart loop; native readiness, key generation and sign-in are still
 separate unverified outcomes at this checkpoint.
+
+## Native result with the correct AKS error — 2026-12-15
+
+[Runtime 49429815919, attempt 1](https://github.com/enoootina/iDroid/actions/runs/49429815919)
+used diagnostic source `6ebe6595c3a2c801c209354d18bcce6c160833f2` and harness
+`cb87e1ad77aea2f98fe7b0e37edcb0f3e50213e0`. The exact source tree is
+`b96fd1c4420930417f5ae499869d5def3b4f6fce`. The pinned kernel SHA256 is
+`17048ac0946ee197b1d75b049f5b634433f946bac9c2c509dbebb2719f471bf6`;
+its ARM64 build and IOKit checks passed in run 49429393545.
+
+This time the native readiness gate passed. The panel reached Settings/Wi-Fi,
+the Apple Account entry screen and the manual sign-in form. The email field
+was empty and Continue was inactive, as expected before input. No account data
+was entered and no completed sign-in or two-factor exchange was demonstrated.
+The Actions result `success` refers to this diagnostic execution and cleanup.
+
+The new metadata positively associates the observed AppleKeyStore type 0,
+selector 43 request with `ctkd`. It records the exact 1-scalar/132-inline-byte
+input, no inline or scalar output, OOL output capacity 32768, handler
+`unsupported`, and status `0xe00002c7`. The same CTK process handled multiple
+such requests. The prior `Unexpected aks_key_type 0` exception was not present
+in the retained evidence; the successful native UI progression provides an
+additional positive result beyond that bounded absence. ACM Create and Export
+also returned success in the actual guest.
+
+The private round-0004 log contains three repeated chains:
+
+| Stage | Observed result | Private log lines |
+| --- | --- | --- |
+| AppleKeyStore dispatch from CTK | type 0/selector 43, `kIOReturnUnsupported` (`0xe00002c7`) | 89843, 90669, 93021 |
+| Key generation | `SecKeyCreateRandomKey -26275`, wrapping `CryptoTokenKit -3`; the static failure description carries `AKSError -536870201`, the signed form of the same IOKit status | 89913, 90757, 93097 |
+| DeviceIdentity reference key | `com.apple.MobileActivation.ErrorDomain -1`, describing failure to create a reference key, with the same nested key-generation error | 90330, 91178, 93389 |
+| Attestation-data request | The same nested reference-key error accompanies the data failure | 93430 |
+| ADI provisioning | `ADIProvisioningEnd -43004` | 94644 |
+| Anisette wrapper | `AKAnisetteError -8004`, underlying `AKUnderlyingADIErrors -43004` | 94830, 94836 |
+
+The nested errors establish the key-generation to DeviceIdentity/attestation-data
+failure chain. Matching status and repeated adjacent dispatch support the
+selector 43 association, though there is no end-to-end operation identifier.
+The ADI failure occurs during the same provisioning attempt but does not contain
+a nested link to the CTK/DeviceIdentity error. Its exclusive cause is therefore
+not established, and implementing selector 43 alone cannot be claimed to fix ADI
+or complete Apple Account authentication.
+
+The bounded IOKit prefix preserves the first matching request shape even after
+tail eviction and deduplicates shapes without considering PID. It must not be
+used to count unique calls or process restarts. The row above uses the three
+separate later trace occurrences, not the extra retained-prefix copy.
+
+Five control batches completed. The independently decrypted final report
+confirmed `cleanup: PASS`, `unfinished_sequence: null`, and
+`signin: EXTERNAL_CONTROL_NOT_VERIFIED`. The runner's private-state and firmware
+removal step also succeeded. No new APK was produced; the phone build remains
+separate from this default-off diagnostic experiment.
+
+### Remaining implementation boundary
+
+The explicit error fixes an incorrect success response; it does not implement
+the missing key operation. The reviewed open Apple Security implementation
+selects CTK when `kSecAttrTokenID` is set and returns failure when key creation
+fails; its software-key generation is a separate branch, not an automatic retry
+([SecKey.m, pinned source](https://github.com/apple-oss-distributions/Security/blob/db15acbe6a7f257a859ad9a3bb86097bfe0679d9/OSX/sec/Security/SecKey.m)).
+This is a fact about that published implementation, not proof that every Apple
+Account path requires a Secure Enclave or BAA.
+
+A targeted check of other open compatibility projects found interface clues but
+no verified replacement provider. [s8-ios documents selector 43 as the DER-based
+`aks_ref_key_*` family](https://github.com/WiktorWdowiak/s8-ios/blob/ca6b8951adb3ca1409a528548a8f94794a6981a0/docs/ios27/KEYSTORE.md)
+and leaves it unsupported; [PureDarwin PDKeyStore](https://github.com/PureDarwin/PureDarwin/blob/e708b7645c2c8625916f56d27a3414cde4d1e530/src/Kernel/Extensions/PDKeyStore/PDKeyStore.cpp)
+does not implement it; [Darling libaks](https://github.com/darlinghq/darling/blob/1995c3d11a57c2d3b646a0b67f9111f7f9e75a0d/src/libaks/libaks.c)
+leaves reference-key creation/reopening/public-key functions as stubs. These
+sources do not supply a verified complete wire contract, real compatible key
+lifecycle/signing implementation, or Apple Account sign-in proof. No code,
+synthetic certificate, identity or authentication result was imported from them.
+
+The current confirmed boundary is the missing reference-key path required by
+the observed native DeviceIdentity request. The complete sign-in goal remains
+unresolved; this checkpoint does not label the account credentials invalid or
+claim that a valid software P-256 key alone would satisfy attestation.
+
+### Separate FairPlay service observation
+
+In each of the following six native traces, the guest queried the IOKit provider
+class `com_apple_driver_FairPlayIOKit` twice before `ADIProvisioningEnd -43004`.
+Both queries returned zero matching services in each trace. In this kernel the
+number after the IOKit match message is the length of the result list.
+The baseline capture included an actual form submission. The last five
+were gathered before entering any account data.
+
+| Native run | Private capture | Matching-service query lines | ADI end error line |
+| --- | --- | --- | --- |
+| [49364353810](https://github.com/enoootina/iDroid/actions/runs/49364353810) | round 11 | 103720, 103721 | 103735 |
+| [49369821366](https://github.com/enoootina/iDroid/actions/runs/49369821366) | round 4 | 55381, 55398 | 55448 |
+| [49385303863](https://github.com/enoootina/iDroid/actions/runs/49385303863) | final | 56602, 56619 | 56668 |
+| [49388388060](https://github.com/enoootina/iDroid/actions/runs/49388388060) | final | 82358, 82375 | 82431 |
+| [49423757248](https://github.com/enoootina/iDroid/actions/runs/49423757248) | round 4 | 62093, 62110 | 62157 |
+| [49429815919](https://github.com/enoootina/iDroid/actions/runs/49429815919) | round 4 | 94579, 94596 | 94644 |
+
+In the last five captures the nearest surrounding Mach traps on each side
+of both queries identify the main thread of `adid` by comparison with the
+host PID in its trace. Each lookup is followed by a matching-services reply
+for MIG 2881. The baseline lacks that detailed attribution. This repeated
+ordering is evidence of an unmet service lookup. It does not establish that
+a missing driver is the source of the private ADI error. A user-space launchd
+job cannot supply an absent kernel driver just by being enabled.
+
+The last capture also reports missing device identifiers and an absent ADI
+state file on a fresh data volume. The observed read attempts do not request
+creation. They do not prove that a write failed. The evidence does not justify
+changing identifiers, fabricating service matches or reporting authentication
+success.
