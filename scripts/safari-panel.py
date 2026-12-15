@@ -24,14 +24,36 @@ def words(frame,mode):
     return entries
 
 def identify(entries):
-    allowed=set('icloud icloudcom sign in safari apple account email phone number password continue settings apps private address search welcome cancel next later suggestions contacts photos maps mail notes weather clock reminders start use browser terms open not now new verification internet page server cannot unable error failed connect reload create default setup'.split())
+    allowed=set('icloud icloudcom sign in safari apple account email phone number password continue settings apps private address search example examplecom domain documentation learn more download unsupported javascript disabled privacy enabled cookies blocked offline connection internet securely page safari sign signin cancel next later suggestions contacts photos maps mail notes weather clock reminders start use browser terms open not now new verification internet page server cannot unable error failed connect reload create default setup'.split())
     tags={x[0] for x in entries}&allowed
     button=None
+    for a,x,y in entries:
+        if a=='signin' and .27<y<.85 and abs(x-.5)<.10:button=(x,y)
     for (a,x,y),(b,u,v) in zip(entries,entries[1:]):
         if a=='sign' and b=='in' and abs(y-v)<.015 and 0<u-x<.17 and .27<y<.85 and abs((x+u)/2-.5)<.12:
             button=((x+u)/2,(y+v)/2)
     field=('email' in tags and ('phone' in tags or 'account' in tags) and ('apple' in tags or 'icloud' in tags or 'icloudcom' in tags))
     return tags,button,field
+
+def body(frame):
+    w,h,seq,pix=frame
+    # Ignore system bars and the address field. Keep only the centre area in memory.
+    top=int(h*.19); bottom=int(h*.79)
+    crop=pix[top*w*4:bottom*w*4]
+    samples=crop[0::76]
+    from collections import Counter
+    common=Counter(samples).most_common(1)[0]
+    return (w,bottom-top,seq,crop),(common[0],round(common[1]/len(samples),3),len(set(samples)))
+
+def summary(path):
+    counts={}
+    for line in path.open('rb'):
+        event=re.search(rb'AUTH_TRACE role=(safari|webkit-content|webkit-gpu|webkit-networking|auth-services|browserkit|webkit-enhanced) .*stage=(start|exit|connect|signature-error|socket-error) .*status=([0-9]+)',line)
+        if event:
+            k=':'.join(t.decode() for t in event.groups())
+            counts[k]=counts.get(k,0)+1
+        if b'WebKit' in line and b'host signal' in line: counts['webkit_signal']=counts.get('webkit_signal',0)+1
+    return counts
 
 def main():
     work=WS/'work/local'
@@ -81,26 +103,46 @@ def main():
             if frames.last is not None:log('screen',frames.last[:3],sorted(identify(words(frames.last,11))[0]))
             else:log('no_initial_frame')
             opened=elapsed()
-            def launch():
+            def launch(action):
                 fd=os.open(fifo,os.O_WRONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
-                try:os.write(fd,b'S')
+                try:os.write(fd,action)
                 finally:os.close(fd)
-                log('public_url_requested')
-            launch()
+                log('public_url_requested',action)
+            launch(b'E')
+            control_ok=False
+            while elapsed()-opened<125:
+                pause(8)
+                f=frames.last
+                if f is None:continue
+                crop,palette=body(f)
+                seen=roles()
+                tags,_,_=identify(words(f,11))
+                centre,_,_=identify(words(crop,6))
+                log('control',f[2],sorted(tags),sorted(centre),'palette',palette,'roles',sorted(seen))
+                if 'safari' in seen and {'example','domain'} <= (tags|centre):
+                    control_ok=True;break
+                if elapsed()-opened>75 and 'safari' in seen:break
+            log('CONTROL_TEXT',control_ok)
+            opened=elapsed()
+            launch(b'S')
             clicked=retry=False
             lastseq=-1
-            while elapsed()-opened<210:
+            while elapsed()-opened<135:
                 pause(7)
                 f=frames.last
                 seen=roles()
                 if not retry and elapsed()-opened>55 and 'safari' not in seen:
-                    retry=True;launch()
+                    retry=True;launch(b'S')
                 if f is None or f[2]==lastseq:
                     log('waiting_frame',frames.count,'roles',sorted(seen));continue
                 lastseq=f[2]
+                crop,palette=body(f)
+                centre,_,_=identify(words(crop,11))
+                log('centre',lastseq,sorted(centre),'palette',palette)
                 for mode in [11,6]:
-                    tags,button,field=identify(words(f,mode))
-                    log('frame',lastseq,'mode',mode,'roles',sorted(seen),'labels',sorted(tags))
+                    words_cache=words(f,mode)
+                    tags,button,field=identify(words_cache)
+                    log('frame',lastseq,'mode',mode,'roles',sorted(seen),'labels',sorted(tags),'word_count',len(words_cache))
                     if 'safari' not in seen:continue
                     if field:
                         log('PUBLIC_FIELD_LABELS_FOUND','submitted=0');return 0
@@ -114,5 +156,5 @@ def main():
             try:os.killpg(proc.pid,signal.SIGKILL)
             except ProcessLookupError:pass
             proc.wait(timeout=12)
-        log('finished','roles',sorted(roles()))
+        log('finished','roles',sorted(roles()),'events',summary(trace))
 if __name__=='__main__':sys.exit(main())

@@ -27,7 +27,7 @@ jobs:
           set -eu
           xcrun --sdk iphoneos --show-sdk-version
           mkdir -p build/guest
-          # Modify only this runner's disposable helper, accepting one fixed HTTPS page.
+          # Modify only this runner's disposable helper, accepting two fixed public pages.
           python3 - <<'PYTHON'
           from pathlib import Path
           p=Path('guest/installer/idroid-installd.m')
@@ -35,11 +35,11 @@ jobs:
           key='static void runAction(char command) {'
           assert s.count(key)==1
           p.write_text(s.replace(key,key+"""
-            if(command=='S') {
+            if(command=='S' || command=='E') {
               dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
               LSApplicationWorkspace *ws=[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
               if([ws respondsToSelector:@selector(openSensitiveURL:withOptions:)])
-                [ws openSensitiveURL:[NSURL URLWithString:@"https://www.icloud.com/"] withOptions:@{}];
+                [ws openSensitiveURL:[NSURL URLWithString:(command=='S'?@"https://www.icloud.com/":@"https://example.com/")] withOptions:@{}];
               return;
             }
           """))
