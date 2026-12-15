@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check and extract only the pinned runtime binaries for Linux ARM64 CI."""
+
+import hashlib, json, os, pathlib, re, stat, subprocess, tempfile, zipfile
+
+source = pathlib.Path(os.environ['RUNTIME_SOURCE_DIR']).resolve()
+output = pathlib.Path(os.environ['RUNTIME_PUBLIC_DIR']).resolve()
+output.mkdir(parents=True, exist_ok=True)
+production = os.environ['PRODUCTION_SHA']
+baseline = os.environ['BASELINE_PRODUCTION_SHA']
+guest_source = os.environ['GUEST_SOURCE_SHA']
+runtime_kind = os.environ['RUNTIME_KIND']
+modes = {'acm-audit-only': 'netfix-acm-probe',
+         'acm-empty-context-experiment': 'netfix-acm-context'}
+if runtime_kind not in modes:
+    raise SystemExit('Unreviewed ACM runtime mode')
+kernel_branch = modes[runtime_kind]
+kernel_digest = os.environ['ACM_KERNEL_SHA256']
+zip_digest = os.environ['ACM_KERNEL_ZIP_SHA256']
+if not all(re.fullmatch(r'[0-9a-f]{64}', value) for value in (kernel_digest, zip_digest)):
+    raise SystemExit('Invalid diagnostic binary pin')
+def positive_pin(name):
+    value = os.environ[name]
+    if not re.fullmatch(r'[1-9][0-9]{0,19}', value):
+        raise SystemExit('Invalid diagnostic artifact pin')
+    return int(value)
+repo = 'enoootina/iDroid'
+# Independently reviewed PR 17 merge used by the phone APK gf596594.
+apk_build = 'f59659432b5c837c5cdd6b1d0910938aba45533a'
+apk_tree = '47081caa41d530e7f1ed502f7cf16f162715474f'
+
+def git(*args):
+    return subprocess.check_output(['git', '-C', str(source), *args], text=True).strip()
+
+def api(path):
+    return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + repo + '/' + path]))
+
+if git('rev-parse', 'HEAD') != production:
+    raise SystemExit('Diagnostic checkout is not the pinned revision')
+production_tree = git('rev-parse', production + '^{tree}')
+if git('rev-parse', baseline + '^{tree}') != apk_tree or production_tree == apk_tree:
+    raise SystemExit('Baseline/probe tree relationship differs from the reviewed change')
+subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', baseline, production], check=True)
+probe_changes = git('diff', '--name-only', baseline, production).splitlines()
+probe_allowed = {'.github/workflows/netfix-acm-build.yml', 'docs/development.md', 'kernel/acm_audit.h', 'kernel/iokit.cpp', 'kernel/main.cpp', 'tests/host/acm_audit_test.cpp', 'tests/host/iokittest.cpp'}
+if runtime_kind == 'acm-empty-context-experiment':
+    probe_allowed |= {'CMakeLists.txt', 'scripts/test-host.sh',
+                      'kernel/acm_context.cpp', 'kernel/acm_context.h', 'kernel/acm_context_bridge.h',
+                      'tests/host/acm_context_test.cpp', 'tests/host/acm_context_bridge_test.cpp',
+                      'kernel/auth_trace.h', 'tests/host/auth_trace_test.cpp'}
+if set(probe_changes) != probe_allowed:
+    raise SystemExit('Diagnostic source differs from the reviewed paths for its mode')
+subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', guest_source, baseline], check=True)
+changed = git('diff', '--name-only', guest_source, baseline).splitlines()
+allowed = {'scripts/test-guest.sh', 'tests/guest/portsets.c', 'tests/guest/settid.c'}
+if set(changed) != allowed:
+    raise SystemExit('Guest artifact source comparison differs from the reviewed test-only changes')
+
+specs = [
+    {'name': 'acm-kernel', 'id': positive_pin('ACM_KERNEL_ARTIFACT_ID'),
+     'run': positive_pin('ACM_KERNEL_RUN_ID'), 'branch': kernel_branch,
+     'source': production, 'job': 'build', 'size': positive_pin('ACM_KERNEL_ZIP_SIZE'),
+     'workflow': '.github/workflows/netfix-acm-build.yml',
+     'sha256': zip_digest,
+     'files': {'android/ikernel': 'build/android/ikernel'}},
+    {'name': 'guest', 'id': 16782264889, 'run': 49334798544,
+     'branch': 'netfix-stability-bundle',
+     'source': guest_source, 'job': 'guest-build', 'size': 369369,
+     'workflow': '.github/workflows/test.yml',
+     'sha256': '125f57ce3a7cae183adc7265f44dd0c5fc91297da7e6f4677bc3199b687f3562',
+     'files': {'netfix-dns-bridge': 'build/guest/netfix-dns-bridge',
+               'netfix-installer': 'build/guest/netfix-installer'}},
+]
+report = {'production_source': production, 'production_tree': production_tree,
+          'runtime_kind': runtime_kind, 'baseline_production_source': baseline,
+          'phone_apk_source_equivalent': False, 'probe_source_diff': probe_changes,
+          'phone_apk_build': apk_build, 'phone_apk_source_tree': apk_tree,
+          'guest_source': guest_source, 'guest_source_diff': changed,
+          'harness_source': subprocess.check_output(
+              ['git', '-C', 'harness', 'rev-parse', 'HEAD'], text=True).strip(),
+          'full_guest_gate': 'NOT_RUN', 'signin_result': 'NOT_EVALUATED', 'artifacts': []}
+with tempfile.TemporaryDirectory(prefix='netfix-artifacts-', dir=os.environ['RUNNER_TEMP']) as temp:
+    for spec in specs:
+        metadata = api('actions/artifacts/' + str(spec['id']))
+        origin = metadata.get('workflow_run', {})
+        if (metadata.get('id') != spec['id'] or metadata.get('name') != spec['name']
+            or metadata.get('expired') is not False or metadata.get('size_in_bytes') != spec['size']
+            or metadata.get('digest') != 'sha256:' + spec['sha256']
+            or origin.get('id') != spec['run'] or origin.get('head_sha') != spec['source']
+            or origin.get('head_branch') != spec['branch']
+            or origin.get('repository_id') != 1493751078
+            or origin.get('head_repository_id') != 1493751078):
+            raise SystemExit('Pinned artifact metadata mismatch: ' + spec['name'])
+        run = api('actions/runs/' + str(spec['run']))
+        if (run.get('head_sha') != spec['source'] or run.get('status') != 'completed'
+            or run.get('head_branch') != spec['branch']
+            or run.get('repository', {}).get('full_name') != repo
+            or run.get('head_repository', {}).get('full_name') != repo
+            or run.get('path') != spec['workflow']):
+            raise SystemExit('Artifact workflow provenance mismatch: ' + spec['name'])
+        if spec['name'] == 'acm-kernel' and run.get('conclusion') != 'success':
+            raise SystemExit('Diagnostic kernel build and ARM64 IOKit checks must both succeed')
+        jobs = api('actions/runs/' + str(spec['run']) + '/jobs?per_page=100')['jobs']
+        if not any(j.get('name') == spec['job'] and j.get('conclusion') == 'success' for j in jobs):
+            raise SystemExit('Artifact producer job did not succeed: ' + spec['name'])
+        if spec['name'] == 'acm-kernel' and not any(
+                j.get('name') == 'iokit' and j.get('conclusion') == 'success' for j in jobs):
+            raise SystemExit('The pinned diagnostic must pass its native ARM64 IOKit checks')
+        archive_path = pathlib.Path(temp) / (str(spec['id']) + '.zip')
+        with archive_path.open('wb') as stream:
+            subprocess.run(['gh', 'api', 'repos/' + repo + '/actions/artifacts/' + str(spec['id']) + '/zip'],
+                           stdout=stream, check=True)
+        with archive_path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if digest != spec['sha256'] or archive_path.stat().st_size != spec['size']:
+            raise SystemExit('Artifact ZIP digest/size mismatch: ' + spec['name'])
+        files = []
+        with zipfile.ZipFile(archive_path) as archive:
+            names = archive.namelist()
+            for member, relative in spec['files'].items():
+                if names.count(member) != 1:
+                    raise SystemExit('Missing or duplicate pinned artifact member: ' + member)
+                info = archive.getinfo(member)
+                mode = info.external_attr >> 16
+                if info.is_dir() or stat.S_ISLNK(mode) or not 0 < info.file_size < 256 * 1024 * 1024:
+                    raise SystemExit('Invalid artifact member: ' + member)
+                destination = source / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                file_hash = hashlib.sha256()
+                with archive.open(info) as inp, destination.open('wb') as out:
+                    while chunk := inp.read(1024 * 1024):
+                        out.write(chunk)
+                        file_hash.update(chunk)
+                destination.chmod(0o755)
+                with destination.open('rb') as binary:
+                    header = binary.read(32)
+                if member == 'android/ikernel':
+                    valid = header[:6] == b'\x7fELF\x02\x01' and int.from_bytes(header[18:20], 'little') == 183
+                else:
+                    valid = header[:4] == b'\xcf\xfa\xed\xfe' and int.from_bytes(header[4:8], 'little') == 0x100000c
+                if not valid:
+                    raise SystemExit('Artifact is not the expected ARM64 binary: ' + member)
+                if member == 'android/ikernel' and file_hash.hexdigest() != kernel_digest:
+                    raise SystemExit('Diagnostic kernel binary digest mismatch')
+                files.append({'path': relative, 'sha256': file_hash.hexdigest(), 'size': info.file_size})
+        report['artifacts'].append({'id': spec['id'], 'name': spec['name'], 'run': spec['run'],
+                                    'source': spec['source'], 'zip_sha256': digest, 'files': files,
+                                    'producer_job': spec['job'], 'producer_job_conclusion': 'success',
+                                    'full_workflow_conclusion': run.get('conclusion')})
+        print('NETFIX_RUNTIME artifact_verified name=' + spec['name'] + ' id=' + str(spec['id']))
+(output / 'artifact-provenance.json').write_text(json.dumps(report, indent=2) + '\n')
+with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+    summary.write('## Pinned iDroid runtime diagnostic\n\n')
+    summary.write('ACM diagnostic source: `' + production + '`; mode `' + runtime_kind + '`. This is a diagnostic change from the phone APK, not the same source tree.\n\n')
+    summary.write('Verified production baseline: `' + baseline + '`. Audit mode rejects every method; empty-context mode tests only the context interface and does not implement credential, key or attestation success.\n\n')
+    summary.write('Guest source: `' + guest_source + '`; only unchanged DNS and installer binaries reused.\n\n')
+    summary.write('ZIP digests, producer jobs and extracted binary hashes verified. Full guest/ABI gates are not run; interactive results require review and do not automatically prove sign-in.\n')

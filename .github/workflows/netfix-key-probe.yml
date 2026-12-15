@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Credential-free comparison of two public Security API paths on one disposable guest.
+name: NetFix native P-256 comparison
+
+on:
+  push:
+    branches: [netfix-key-probe]
+    paths:
+      - .github/workflows/netfix-key-probe.yml
+      - scripts/netfix-key-probe.py
+      - scripts/netfix-verify-runtime-pins.py
+      - tests/probes/netfix_key_probe.m
+      - tests/host/netfix_key_probe_test.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: netfix-key-probe-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PRODUCTION_SHA: 6ebe6595c3a2c801c209354d18bcce6c160833f2
+  BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
+  GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
+  # Update this complete pin set only after its build and native IOKit checks
+  # pass. The mode controls both the reviewed source paths and the kernel flag.
+  RUNTIME_KIND: acm-empty-context-experiment
+  ACM_KERNEL_ARTIFACT_ID: '16827643465'
+  ACM_KERNEL_RUN_ID: '49429393545'
+  ACM_KERNEL_ZIP_SIZE: '8050939'
+  ACM_KERNEL_ZIP_SHA256: 063374a9c68e8e4d90cbc0d418b95eabf64e9565bba809213ef7444b1c888dc2
+  ACM_KERNEL_SHA256: 17048ac0946ee197b1d75b049f5b634433f946bac9c2c509dbebb2719f471bf6
+  IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+
+jobs:
+  keyprobe:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-key-probe'
+    runs-on: macos-26
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+      artifact: ${{ steps.build.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build a standalone iPhoneOS guest command
+        id: build
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos --show-sdk-version
+          mkdir -p build
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -fobjc-arc \
+            -framework Foundation -framework Security tests/probes/netfix_key_probe.m -o build/netfix_key_probe
+          codesign -f -s - --identifier dev.netfix.ci.keyprobe build/netfix_key_probe
+          codesign --verify --strict build/netfix_key_probe
+          sha256=$(shasum -a 256 build/netfix_key_probe | awk '{print $1}')
+          [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "artifact=key-probe-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.artifact }}
+          path: build/netfix_key_probe
+          if-no-files-found: error
+          retention-days: 1
+
+  runtime:
+    needs: keyprobe
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-key-probe'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 38
+    env:
+      IDROID_TARGET: local
+      IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
+      RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source
+      RUNTIME_PUBLIC_DIR: ${{ github.workspace }}/runtime-public
+    steps:
+      - name: Runtime harness
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+
+      - name: Pinned ACM diagnostic source
+        uses: actions/checkout@v7
+        with:
+          repository: enoootina/iDroid
+          ref: ${{ env.PRODUCTION_SHA }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check host result parser and decoding rules
+        run: python3 harness/tests/host/netfix_key_probe_test.py
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.keyprobe.outputs.artifact }}
+          path: probe
+
+      - name: Verify and retrieve pinned binary artifacts
+        timeout-minutes: 5
+        env:
+          # This read-only token is scoped to this download step. It is not in
+          # the environment of fwprep, launchd, or the panel diagnostic.
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: enoootina/iDroid
+        run: |
+          python3 harness/scripts/netfix-verify-runtime-pins.py
+
+      - name: Native fwprep toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: source/tools/fwprep/go.mod
+          cache: false
+
+      - name: ARM64 host and room for fresh firmware
+        run: |
+          test "$(uname -m)" = aarch64
+          mkdir -p "$IDROID_LOCAL_DIR"
+          df -h "$IDROID_LOCAL_DIR"
+          test "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40
+
+      - name: Build pinned fwprep on Linux ARM64
+        working-directory: source
+        run: scripts/build-fwprep.sh host
+
+      - name: Download fresh firmware from Apple
+        timeout-minutes: 12
+        run: |
+          curl -fL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+            --max-time 600 --retry-max-time 660 -C - \
+            -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
+
+      - name: Prepare disposable iOS root
+        timeout-minutes: 10
+        working-directory: source
+        run: |
+          set -o pipefail
+          build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \
+            -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/build/android/ikernel" \
+            < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -60
+          rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
+          test -f "$IDROID_LOCAL_DIR/root/sbin/launchd"
+          df -h "$IDROID_LOCAL_DIR"
+
+      - name: Run both key checks after boot and require valid signatures
+        timeout-minutes: 12
+        env:
+          NETFIX_PROBE_SHA256: ${{ needs.keyprobe.outputs.sha256 }}
+        run: |
+          ulimit -c 0
+          python3 -u harness/scripts/netfix-key-probe.py
+
+      - name: Remove disposable firmware and probe
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$IDROID_LOCAL_DIR" = "$GITHUB_WORKSPACE/work/runtime"
+          rm -rf -- "$IDROID_LOCAL_DIR" "$GITHUB_WORKSPACE/probe"

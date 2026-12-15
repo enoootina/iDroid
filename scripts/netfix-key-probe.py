@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Compare transient keys in a disposable guest without a user session."""
+
+import importlib.util
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+
+
+spec = importlib.util.spec_from_file_location("netfix_boot", Path(__file__).with_name("netfix-runtime-probe.py"))
+boot = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(boot)
+
+MODES = ("software", "enclave")
+RESULT = re.compile(
+    rb"NETFIX_KEY RESULT mode=(software|enclave) "
+    rb"stage=(access|create|attributes|public|sign|verify|negative|ok|exception) "
+    rb"domain=(none|osstatus|ctk|other) code=(-?[0-9]{1,19}) token=(yes|no|unknown)")
+READY = b"NETFIX_KEY READY"
+DONE = b"NETFIX_KEY DONE"
+PORT = 27042
+
+
+def parse(data):
+    """Emit only complete, strictly typed fields. Never return arbitrary guest text."""
+    lines = [line for line in data.splitlines() if line.startswith(b'NETFIX_KEY')]
+    if not lines or DONE not in lines:
+        return None
+    if len(lines) != 6 or lines[0] != READY or lines[-1] != DONE:
+        raise ValueError("invalid guest message framing")
+    results = []
+    for i, mode in enumerate(MODES):
+        if lines[1 + 2*i] != ("NETFIX_KEY BEGIN mode=" + mode).encode():
+            raise ValueError("wrong order")
+        m = RESULT.fullmatch(lines[2 + 2*i])
+        if not m or m[1].decode() != mode:
+            raise ValueError("invalid guest result")
+        stage, domain, code, token = m[2].decode(), m[3].decode(), int(m[4]), m[5].decode()
+        if not -(2**63) <= code < 2**63:
+            raise ValueError("code outside signed range")
+        if stage == "ok" and (domain, code, token) != ("none", 0, ("no", "yes")[i]):
+            raise ValueError("inconsistent success")
+        results.append((mode, stage, domain, code, token))
+    return results
+
+
+def read_status(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            raise ValueError("invalid control file")
+        return f.read(65536)
+
+
+def register(root, probe, digest):
+    if (probe.is_symlink() or not probe.is_file() or probe.stat().st_size > 4*1024*1024
+            or not re.fullmatch(r"[a-f0-9]{64}", digest) or boot.sha256(probe) != digest):
+        raise ValueError("probe digest")
+    with probe.open("rb") as f:
+        if f.read(8) != b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01":
+            raise ValueError("expected ARM64 Mach-O")
+    program = "/usr/libexec/netfix_key_probe"
+    target = root / program[1:]
+    cache = root / "System/Library/xpc/launchd.plist"
+    tmp = root / "private/var/tmp"
+    if any(p.resolve() != p for p in (target, cache, tmp)) or target.exists():
+        raise ValueError("invalid guest layout")
+    tmp.mkdir(mode=0o1777, exist_ok=True)
+    status = tmp / "netfix-key-probe.log"
+    trigger = tmp / "netfix-key-probe.go"
+    if trigger.is_symlink() or trigger.exists():
+        raise ValueError("stale trigger")
+    with status.open("xb"):
+        pass
+    status.chmod(0o666)
+    shutil.copyfile(probe, target)
+    target.chmod(0o755)
+    blob = plistlib.loads(cache.read_bytes())
+    jobs = blob["LaunchDaemons"]
+    name = "/System/Library/LaunchDaemons/dev.netfix.keyprobe.plist"
+    if name in jobs:
+        raise ValueError("duplicate job")
+    jobs[name] = {"Label": "dev.netfix.keyprobe", "ProgramArguments": [program],
+                  "UserName": "mobile", "RunAtLoad": True, "POSIXSpawnType": "Interactive",
+                  "StandardOutPath": "/private/var/tmp/netfix-key-probe.log"}
+    cache.write_bytes(plistlib.dumps(blob, fmt=plistlib.FMT_BINARY, sort_keys=False))
+    return status, trigger
+
+
+class Counters(threading.Thread):
+    """Discard raw boot output. Counts cover all callers and cannot prove causality."""
+    def __init__(self, stream):
+        super().__init__(daemon=True)
+        self.stream = stream
+        self.unsupported = self.shape132 = 0
+
+    def run(self):
+        while line := self.stream.readline(65536):
+            if (b"AUTH_IOKIT method host_pid=" in line and
+                    b"dispatch=AppleKeyStore type=0 async=0 selector=43 " in line and
+                    b"handler=unsupported status=0xe00002c7" in line):
+                self.unsupported += 1
+                if b"scalar_in=1 inline_in=132 ool_in=0 " in line:
+                    self.shape132 += 1
+
+
+def prepare(root, source):
+    if root.resolve() != root or not all((root / p).is_file() for p in
+            (".system-volume", "private/var/.data-volume", "sbin/launchd")):
+        raise ValueError("prepared root required")
+    for src, name in (("netfix-dns-bridge", "idroid-dns"), ("netfix-installer", "idroid-installd")):
+        dest = root / "usr/libexec" / name
+        if dest.resolve() != dest:
+            raise ValueError("invalid guest path")
+        shutil.copyfile(source / "build/guest" / src, dest)
+        dest.chmod(0o755)
+    subprocess.run([str(source / "build/host/fwprep"), "job", "-root", str(root)],
+                   env=boot.child_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=True, timeout=180)
+    home = root / "private/var/idroid/home-ready"
+    if home.resolve() != home:
+        raise ValueError("invalid home path")
+    home.unlink(missing_ok=True)
+    return home
+
+
+def compare(proc, kernel, home, status, trigger, counters):
+    started = time.monotonic()
+    report_at = 0
+    ready_at = None
+    while (elapsed := time.monotonic() - started) < 310:
+        if proc.poll() is not None:
+            raise RuntimeError("boot exited")
+        names = set(boot.kernel_processes(kernel).values())
+        service = "securityd" in names
+        desktop = home.is_file() and read_status(home) == b"1\n"
+        loaded = READY in read_status(status).splitlines()
+        if elapsed >= report_at:
+            print(f"NETFIX_KEY boot={int(elapsed)} home={int(desktop)} securityd={int(service)} "
+                  f"command={int(loaded)} ctkd={int('ctkd' in names)} probe_live={int('netfix_key_prob' in names)}")
+            report_at += 30
+        if loaded and desktop and "launchd" in names:
+            if ready_at is None:
+                ready_at = elapsed
+            elif elapsed - ready_at >= (5 if service else 45):
+                break
+        else:
+            ready_at = None
+        time.sleep(0.5)
+    else:
+        raise TimeoutError("guest readiness")
+    print(f"NETFIX_KEY HOME_READY securityd={int(service)} command=1 boot_seconds={int(elapsed)}")
+    before, initial132 = counters.unsupported, counters.shape132
+    with trigger.open("xb") as f:
+        f.write(b"1\n")
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        data = read_status(status)
+        if (results := parse(data)) is not None:
+            break
+        if proc.poll() is not None:
+            raise RuntimeError("guest exited")
+        time.sleep(.2)
+    else:
+        print("NETFIX_KEY INCOMPLETE", *(f"{m}_begun={int(('NETFIX_KEY BEGIN mode='+m).encode() in data.splitlines())}"
+                                         for m in MODES))
+        raise TimeoutError("incomplete command")
+    time.sleep(.5)
+    print(f"NETFIX_KEY AKS43_UNSUPPORTED before={before} interval={counters.unsupported-before} "
+          f"input132_before={initial132} input132_interval={counters.shape132-initial132}")
+    for mode, stage, domain, code, token in results:
+        print(f"NETFIX_KEY RESULT mode={mode} stage={stage} domain={domain} code={code} token={token}")
+    return all(r[1] == "ok" for r in results)
+
+
+def main():
+    ws = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+    work, source = ws / "work/runtime", ws / "source"
+    if work.resolve() != work or source.resolve() != source:
+        raise ValueError("expected disposable workspace")
+    root = work / "root"
+    print("NETFIX_KEY SIGNIN NOT_RUN")
+    home = prepare(root, source)
+    status, trigger = register(root, ws / "probe/netfix_key_probe", os.environ["NETFIX_PROBE_SHA256"])
+    with tempfile.TemporaryDirectory(dir=work) as private:
+        kernel = Path(private) / "ikernel"
+        shutil.copyfile(source / "build/android/ikernel", kernel)
+        kernel.chmod(0o700)
+        if boot.sha256(kernel) != os.environ["ACM_KERNEL_SHA256"]:
+            raise ValueError("kernel digest")
+        panel = boot.Panel(PORT)
+        proc = subprocess.Popen([str(kernel), "--root", str(root), "--panel-port", str(PORT),
+                                 "--log", "missing,load", "--experimental-acm-context", "/sbin/launchd"],
+                                cwd=work, env=boot.child_environment(), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            counters = Counters(proc.stdout)
+            counters.start()
+            panel.start()
+            passed = compare(proc, kernel, home, status, trigger, counters)
+        finally:
+            panel.stop_event.set()
+            remaining = boot.stop_kernel(kernel, proc)
+            print(f"NETFIX_KEY CLEANUP remaining={remaining}")
+            if remaining:
+                raise RuntimeError("cleanup failed")
+            proc.stdout.close()
+        return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, boot.interrupt)
+    try:
+        rc = main()
+    except Exception as exc:
+        # Only the exception class and our own source line may appear in public CI.
+        trace = exc.__traceback__
+        while trace.tb_next and trace.tb_next.tb_frame.f_code.co_filename == __file__:
+            trace = trace.tb_next
+        print(f"NETFIX_KEY INFRA_ERROR type={type(exc).__name__} line={trace.tb_lineno}")
+        rc = 2
+    raise SystemExit(rc)
