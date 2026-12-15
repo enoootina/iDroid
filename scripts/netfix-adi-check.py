@@ -73,6 +73,32 @@ def data_id(root):
     return info.st_dev, info.st_ino
 
 
+def disk_id(root):
+    image = root.parent / "disks/disk0s1"
+    if image.resolve() != image:
+        raise ValueError("unexpected disk path")
+    info = image.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+        raise ValueError("existing disk required")
+    return info.st_dev, info.st_ino, info.st_size
+
+
+def prepare_restart(root, source, identity, disk):
+    # Match the computer boot scripts' preparation of an existing Data volume.
+    # Never invoke 'data' if its disk has disappeared or would be formatted.
+    binary = source / "build/android/ikernel"
+    if binary.resolve() != binary or boot.sha256(binary) != os.environ["ACM_KERNEL_SHA256"]:
+        raise ValueError("unverified kernel")
+    if data_id(root) != identity or disk_id(root) != disk:
+        raise RuntimeError("volume changed")
+    subprocess.run([str(source / "build/host/fwprep"), "data", "-root", str(root), "-ikernel", str(binary)],
+                   env=boot.child_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=True, timeout=100)
+    if data_id(root) != identity or disk_id(root) != disk:
+        raise RuntimeError("volume replaced by data preparation")
+    print("NETFIX_ADI restart data_prepared=1 same_disk=1")
+
+
 def check_clean(root):
     if root.resolve() != root:
         raise ValueError("invalid root")
@@ -103,30 +129,50 @@ def reset_fifo(work):
 def wait_home(label, home, kernel, proc, panel, reader):
     start = time.monotonic()
     stable = None
+    connected_since = None
+    connection = 0
+    observed = {name: set() for name in ("SpringBoard", "backboardd", "idroid-installd", "notifyd", "PosterBoard")}
     next_report = 0
-    while (now := time.monotonic()) - start < 330:
+    while (now := time.monotonic()) - start < 400:
         if proc.poll() is not None or reader.failed:
             raise RuntimeError("guest or event reader stopped")
-        names = set(boot.kernel_processes(kernel).values())
-        frame, on, connected, _, _, error = panel.snapshot()
+        processes = boot.kernel_processes(kernel)
+        names = set(processes.values())
+        for pid, name in processes.items():
+            if name in observed:
+                observed[name].add(pid)
+        frame, on, connected, count, connections, error = panel.snapshot()
         if error or "netfix_key_prob" in names:
             raise RuntimeError("unexpected panel or guest state")
         desktop = host.read_status(home) == b"1\n"
-        ready = bool(desktop and on and connected and frame and
+        if not connected or connection != connections:
+            connected_since = now if connected else None
+            stable = None
+            connection = connections
+        # PanelView.java can display a phone after 120 seconds of an intact
+        # connection without the notification. Here that only allows one W
+        # request. Require a new frame and recognized UI to prove progress.
+        fallback = (connected_since is not None and now - connected_since >= 120 and count > 1)
+        ready = bool((desktop or fallback) and on and connected and frame and
                      {"launchd", "backboardd", "SpringBoard", "idroid-installd"}.issubset(names))
         elapsed = int(now - start)
         if elapsed >= next_report:
             print(f"NETFIX_ADI {label} boot_seconds={elapsed} home={int(desktop)} ready={int(ready)} "
-                  f"adid={int('adid' in names)} akd={int('akd' in names)}")
+                  f"adid={int('adid' in names)} akd={int('akd' in names)} "
+                  f"connected={int(connected)} on={int(bool(on))} frames={count} links={connections} "
+                  f"partial={int(home.with_suffix('.part').is_file())}",
+                  *(f"{name}={int(name in names)}/{len(seen)}" for name, seen in observed.items()))
             next_report += 45
         if not ready:
             stable = None
         elif stable is None:
             stable = now
         elif now - stable >= 15:
-            print(f"NETFIX_ADI {label} home_ready={elapsed} securityd={int('securityd' in names)}")
+            print(f"NETFIX_ADI {label} action_at={elapsed} marker={int(desktop)} frames={count} "
+                  f"securityd={int('securityd' in names)}")
             return
         time.sleep(0.5)
+    metrics(label, "timeout", reader.events.snapshot())
     raise TimeoutError("home readiness")
 
 
@@ -151,7 +197,7 @@ def run_guest(label, root, work, source, flags, identity):
         raise ValueError("unexpected state before boot")
     retained = host.service_installed(root)
     print(f"NETFIX_ADI {label} same_data=1 key_probe=absent signin=NOT_RUN experimental_acm={int(bool(flags))}")
-    port = host.PORT if label == "first" else host.PORT + 1
+    port = host.PORT if label == "first" else host.PORT + 2
     with socket.socket() as check:
         check.bind(("127.0.0.1", port))
     with tempfile.TemporaryDirectory(dir=work) as private:
@@ -210,9 +256,11 @@ def main():
         raise ValueError("invalid workspace")
     flags = host.acm_flags(os.environ["SETTINGS_ACM_MODE"])
     identity = data_id(root)
+    disk = disk_id(root)
     # A registration failure must not suppress the second observation. An
     # infrastructure exception or incomplete teardown must prevent a restart.
     first = run_guest("first", root, work, source, flags, identity)
+    prepare_restart(root, source, identity, disk)
     second = run_guest("restart", root, work, source, flags, identity)
     print(f"NETFIX_ADI complete=1 first_gate={int(first)} restart_gate={int(second)} signin=NOT_RUN")
     return 0 if first and second else 1

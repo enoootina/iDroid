@@ -103,7 +103,39 @@ class EventsTest(unittest.TestCase):
                    trace(stage="exit"), trace(stage="exit", role="akd"),
                    b"NSURLErrorDomain Code=-1001\n", b"NSURLErrorDomain Code=0\n",
                    lookup_replies=4, lookup_descriptor=2, lookup_known=2, lookup_errors=1,
-                   adid_socket_error=1, adid_exit=1, url_error=1)
+                   adid_socket_error=1, adid_exit=1, url_error=1, url_error_1001=1)
+
+    def test_url_codes_are_fixed(self):
+        codes = (999, 1001, 1003, 1004, 1005, 1006, 1009, 1200, 1201, 1202,
+                 1203, 1204, 1205, 1206)
+        before = self.events.snapshot()
+        for code in codes:
+            self.events.feed(f"NSURLErrorDomain Code=-{code}\n".encode())
+        self.events.feed(b"NSURLErrorDomain Code=-10010 NSURLErrorDomain Code=-999\n")
+        self.events.feed(b"NSURLErrorDomain Code=-1207\n")
+        self.events.feed(b"NSURLErrorDomain Code=1001\n")
+        self.events.feed(b"OtherDomain Code=-1001\n")
+        after = self.events.snapshot()
+        self.assertEqual(before.keys(), after.keys())
+        self.assertEqual(after["url_error"], len(codes) + 2)
+        self.assertEqual(after["url_error_other"], 2)
+        for code in codes:
+            self.assertEqual(after[f"url_error_{code}"], 1)
+
+    def test_paired_network_and_key_markers(self):
+        markers = (b"NSURLErrorDomain Code=-999\n", b"SecKeyCreateRandomKey -26276\n",
+                   b"SecKeyCreateRandomKey -26275\n", b"Failed to create reference key\n",
+                   trace(stage="socket-error", status=61),
+                   LOOKUP + b"error_known=1 error=-1 descriptors=1\n",
+                   b"com_apple_driver_FairPlayIOKit -> 0\n")
+        for line in (*markers, START, *markers, FAIL, *markers):
+            self.events.feed(line)
+        snap = self.events.snapshot()
+        for name in ("url_error", "key_context", "key_decode", "reference",
+                     "adid_socket_error", "lookup_descriptor", "lookup_errors",
+                     "service_absent"):
+            self.assertEqual(snap[name], 3, name)
+            self.assertEqual(snap["paired_" + name], 1, name)
 
     def test_independent_markers(self):
         self.check(b"AKAnisetteError -8004 -43004\n", b"SecKeyCreateRandomKey -26275\n",

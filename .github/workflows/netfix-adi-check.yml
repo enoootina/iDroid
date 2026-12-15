@@ -133,7 +133,7 @@ jobs:
           df -h "$IDROID_LOCAL_DIR"
 
       - name: Check native registration at first boot and restart
-        timeout-minutes: 26
+        timeout-minutes: 32
         run: |
           ulimit -c 0
           python3 -u harness/scripts/netfix-adi-check.py

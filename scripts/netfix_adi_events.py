@@ -16,9 +16,16 @@ _LOOKUP = re.compile(
     rb"error_known=([01]) error=(-?\d+) descriptors=(\d+)$"
 )
 _HTTP = re.compile(rb"\bstart provisioning response code:\s*(\d{3})\b", re.I)
-_URL_FAILURE = re.compile(rb"\bNSURLErrorDomain\s+Code=-[1-9]\d*\b")
+_URL_FAILURE = re.compile(rb"\bNSURLErrorDomain\s+Code=-([1-9]\d*)\b")
+_URL_CODES = {
+    str(code).encode(): f"url_error_{code}"
+    for code in (999, 1001, 1003, 1004, 1005, 1006, 1009, *range(1200, 1207))
+}
 _END_ERROR = re.compile(rb"-43004\b")
 _CHECKS = {
+    "panel_listen_error": (b"ikernel: panel link: cannot listen",),
+    "poster_error": (b"descriptors must have descriptorIdentifiers",
+                     b"com.apple.ClockPoster.ClockPosterExtension", b"/PRPosterRoleAmbient/"),
     "service_absent": (b"com_apple_driver_FairPlayIOKit", b"-> 0"),
     "anisette": (b"AKAnisetteError", b"-8004"),
     "key_context": (b"SecKeyCreateRandomKey", b"-26276"),
@@ -35,6 +42,8 @@ _TARGETS = {
 _ERRORS = {b"2": "missing", b"13": "denied", b"1": "denied", b"35": "busy"}
 _TRACK_ERRORS = ("open_write", "open_create", "write", "fileport_makefd", "fileport_makeport")
 _WINDOW = (
+    "url_error", "key_context", "key_decode", "reference", "adid_socket_error",
+    "lookup_descriptor", "lookup_errors",
     "service_absent", "open_read", "read", "mkdir", "rename", "unlink", "sync",
     "storage_events", "storage_capped", "open_read_missing", "stat", "stat_missing",
     "parent_present", "parent_missing", "parent_unknown", "open_write", "open_create",
@@ -46,7 +55,7 @@ _FIELDS = frozenset((
     "start_http_200", "start_http_other", "start_ok", "start_without_http_200",
     "end_ok", "end_failed", "end_other", "paired_failures",
     "lookup_replies", "lookup_descriptor", "lookup_known", "lookup_errors",
-    "adid_socket_error", "adid_exit", "url_error", *_CHECKS,
+    "adid_socket_error", "adid_exit", "url_error", "url_error_other", *_URL_CODES.values(), *_CHECKS,
     *_TARGETS.values(), "storage_missing", *_WINDOW,
     *("paired_" + name for name in _WINDOW),
 ))
@@ -96,8 +105,10 @@ class Events:
         for name, markers in _CHECKS.items():
             if all(marker in line for marker in markers):
                 counts[name] += 1
-        if _URL_FAILURE.search(line):
+        # Count once per line, classifying only the first matching negative code.
+        if failure := _URL_FAILURE.search(line):
             counts["url_error"] += 1
+            counts[_URL_CODES.get(failure[1], "url_error_other")] += 1
         if response := _HTTP.search(line):
             self._http_ok = response[1] == b"200"
             counts["start_http_200" if self._http_ok else "start_http_other"] += 1
