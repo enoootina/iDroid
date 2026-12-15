@@ -37,6 +37,22 @@ class EventsTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in result.items() if v}, expected)
         self.assertTrue(all(type(v) is int for v in result.values()))
 
+    def test_device_errors_only_recognize_named_statuses(self):
+        self.check(b"ADIGetIDMSRouting failed! Error: -45059\n",
+                   b"AKAnisetteError Code=-8025\n",
+                   b"Failed to determine FairPlay device type Code 655\n",
+                   b"LAContext.externalizedContext failed\n",
+                   b"Failed to generate stableId\n",
+                   b"Failed to get ChipID (0) or ECID (0)\n",
+                   b"Error getting attestations data\n", b"URL Bag Fetched!\n",
+                   routing_failed=1, anisette_8025=1, type_unknown=1, context_export_failed=1,
+                   stable_id_failed=1, chip_unavailable=1, attestation_failed=1, bag_fetched=1)
+
+    def test_unrelated_numbers_are_not_device_errors(self):
+        self.check(b"unrelated -45059 -8025 655\n", b"AKAnisetteError -80250\n",
+                   b"ADIGetIDMSRouting failed -450590\n",
+                   b"Failed to determine FairPlay device type 1655\n")
+
     def test_boundary_does_not_reassign_an_open_pair(self):
         e = self.events
         e.feed(START)

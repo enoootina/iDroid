@@ -228,7 +228,9 @@ def wait_home(label, home, kernel, proc, panel, reader):
     connection = 0
     first_frame = None
     traffic = sampled = False
-    observed = {name: set() for name in ("SpringBoard", "backboardd", "idroid-installd", "notifyd", "PosterBoard")}
+    observed = {name: set() for name in ("SpringBoard", "backboardd", "idroid-installd", "notifyd", "PosterBoard",
+        "lsd", "cfprefsd", "runningboardd", "frontboardd", "chronod", "securityd", "akd",
+        "imagent", "adid", "ctkd", "mobileactivationd", "accountsd", "identityservice")}
     next_report = 0
     while (now := time.monotonic()) - start < 400:
         if proc.poll() is not None or reader.failed:
@@ -277,10 +279,12 @@ def wait_home(label, home, kernel, proc, panel, reader):
                   *cpu_samples(processes),
                   *(f"{name}={int(name in names)}/{len(seen)}" for name, seen in observed.items()))
             next_report += 45
+        # Observe beyond the 240 and 300 second watchdog windows described
+        # in docs/development.md before asking the guest to open Preferences.
         # A panel can suppress repeated identical images. After a long static
         # restart send one supported W request, with no readiness claim. Only a
         # new frame with Preferences and the recognized UI can establish progress.
-        if label == "restart" and live and not ready and age >= 180:
+        if label == "restart" and live and not ready and age >= 330:
             print(f"NETFIX_ADI restart static_probe_at={elapsed} ready=0 frames={count}")
             return False
         if not ready:

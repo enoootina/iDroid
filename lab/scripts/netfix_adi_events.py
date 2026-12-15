@@ -58,7 +58,19 @@ def _relation(first, second):
     return "same" if first == second else "different"
 
 
+# Compare only fixed status categories with public device report tiann/iDroid#1627.
+# A matching line establishes neither a shared caller nor the cause of an ADI failure.
+_DEVICE_ERRORS = {
+    "routing_failed": (b"ADIGetIDMSRouting failed", re.compile(rb"(?<![\w-])-45059\b")),
+    "anisette_8025": (b"AKAnisetteError", re.compile(rb"(?<![\w-])-8025\b")),
+    "type_unknown": (b"Failed to determine FairPlay device type", re.compile(rb"\b655\b")),
+}
 _CHECKS = {
+    "context_export_failed": (b"LAContext.externalizedContext failed",),
+    "stable_id_failed": (b"Failed to generate stableId",),
+    "chip_unavailable": (b"Failed to get ChipID (0) or ECID (0)",),
+    "attestation_failed": (b"Error getting attestations data",),
+    "bag_fetched": (b"URL Bag Fetched!",),
     "panel_listen_error": (b"ikernel: panel link: cannot listen",),
     "poster_error": (b"descriptors must have descriptorIdentifiers",
                      b"com.apple.ClockPoster.ClockPosterExtension", b"/PRPosterRoleAmbient/"),
@@ -100,7 +112,7 @@ _FIELDS = frozenset((
     "start_http_200", "start_http_other", "start_ok", "start_without_http_200",
     "end_ok", "end_failed", "end_other", "paired_failures",
     "lookup_replies", "lookup_descriptor", "lookup_known", "lookup_errors",
-    "adid_socket_error", "adid_exit", "url_error", "url_error_other", *_URL_CODES.values(), *_CHECKS,
+    "adid_socket_error", "adid_exit", "url_error", "url_error_other", *_URL_CODES.values(), *_CHECKS, *_DEVICE_ERRORS,
     *_TARGETS.values(), "storage_missing", *_WINDOW,
     *("paired_" + name for name in _WINDOW),
 ))
@@ -172,6 +184,9 @@ class Events:
                     counts[prefix + "errors"] += error != b"0"
             return
 
+        for name, (marker, pattern) in _DEVICE_ERRORS.items():
+            if marker in line and pattern.search(line):
+                counts[name] += 1
         for name, markers in _CHECKS.items():
             if all(marker in line for marker in markers):
                 counts[name] += 1

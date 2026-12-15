@@ -195,8 +195,8 @@ class BootIsolation(unittest.TestCase):
 
     def test_notification_fallback_requires_traffic_on_one_connection(self):
         processes = dict(enumerate(("launchd", "backboardd", "SpringBoard", "idroid-installd")))
-        for label, frames, links, minimum, ready in (("first", 1, 1, 400, None), ("restart", 1, 1, 180, False),
-                                                    ("restart", 2, 2, 180, False), ("restart", 2, 1, 135, True)):
+        for label, frames, links, minimum, ready in (("first", 1, 1, 400, None), ("restart", 1, 1, 330, False),
+                                                    ("restart", 2, 2, 330, False), ("restart", 2, 1, 135, True)):
             clock = [0.]
             def advance(delay):
                 clock[0] += delay

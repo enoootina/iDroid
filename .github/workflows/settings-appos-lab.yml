@@ -141,7 +141,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        method: [job, data]
+        method: [job]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
