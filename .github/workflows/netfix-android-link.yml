@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: NetFix original verification service and open locks
+name: NetFix mobile on-demand service migration and Android checks
 on:
   push:
-    branches: [netfix-oneplus-link, netfix-settings-service-candidate]
+    branches: [netfix-oneplus-link, netfix-settings-on-demand]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 permissions:
@@ -25,10 +25,10 @@ jobs:
           set -euo pipefail
           test -z "$(gofmt -l netfix_hsa_test.go)"
           go vet ./...
-          go test -count=1 -run '^TestHSAProvider' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
+          go test -count=1 -run '^Test(HSAProvider|NetFixAccountJobs)' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
           go test -count=1 ./...
   build:
-    if: github.repository == 'enoootina/iDroid' && (github.ref == 'refs/heads/netfix-oneplus-link' || github.ref == 'refs/heads/netfix-settings-service-candidate')
+    if: github.repository == 'enoootina/iDroid' && (github.ref == 'refs/heads/netfix-oneplus-link' || github.ref == 'refs/heads/netfix-settings-on-demand')
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:

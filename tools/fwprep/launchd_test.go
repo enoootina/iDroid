@@ -517,7 +517,7 @@ func TestSharingdServesTheShareSheet(t *testing.T) {
 	}
 }
 
-// Check migration from the preceding Lab build without changing the firmware's job attributes.
+// Migrate the previous mobile profile. Only the three eager triggers may change.
 func TestNetFixAccountJobsMigration(t *testing.T) {
 	root := t.TempDir()
 	xpc := filepath.Join(root, "System/Library/xpc")
@@ -527,13 +527,21 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	labels := []string{"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd"}
+	labels := []string{
+		"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd",
+		"com.apple.apsd", "com.apple.cdpd", "com.apple.adid", "com.apple.ctkd",
+		"com.apple.identityservicesd", "com.apple.followupd", "com.apple.cloudd",
+		"com.apple.syncdefaultsd", "com.apple.findmy.findmylocated",
+		"com.apple.icloud.findmydeviced", "com.apple.icloud.searchpartyd",
+	}
 	jobs := map[string]any{}
 	disabled := map[string]any{"com.apple.bookassetd": true, "com.example.userDisabled": true}
 	for _, label := range labels {
 		key := "/System/Library/LaunchDaemons/" + label + ".plist"
 		jobs[key] = map[string]any{
 			"Label": label, "RunAtLoad": true, "KeepAlive": true,
+			"LaunchEvents": map[string]any{"example": true},
+			"Program":      "/usr/libexec/test",
 			"MachServices": map[string]any{label + ".test": true},
 		}
 		disabled[label] = true
@@ -545,14 +553,16 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("p1-2-v11\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("p1-2-v12-netfix-mobile-hsa13\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := writePlist(filepath.Join(db, "disabled.plist"), disabled); err != nil {
 		t.Fatal(err)
 	}
-	if err := jobCmd([]string{"-root", root}); err != nil {
-		t.Fatal(err)
+	for i := 0; i < 2; i++ {
+		if err := jobCmd([]string{"-root", root}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var doc map[string]any
 	raw, err := os.ReadFile(cache)
@@ -563,9 +573,13 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := doc["LaunchDaemons"].(map[string]any)
-	for key, want := range jobs {
+	for key, original := range jobs {
+		want := original.(map[string]any)
+		for _, trigger := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+			delete(want, trigger)
+		}
 		if !reflect.DeepEqual(got[key], want) {
-			t.Errorf("account job not restored unchanged: %s: %#v", key, got[key])
+			t.Errorf("unexpected on-demand account job: %s: %#v", key, got[key])
 		}
 	}
 	raw, err = os.ReadFile(filepath.Join(db, "disabled.plist"))
@@ -584,6 +598,25 @@ func TestNetFixAccountJobsMigration(t *testing.T) {
 	for _, label := range []string{"com.apple.bookassetd", "com.example.userDisabled"} {
 		if overrides[label] != true {
 			t.Errorf("unrelated override changed: %s", label)
+		}
+	}
+}
+
+func TestNetFixAccountJobsWatchPolicy(t *testing.T) {
+	jobs := map[string]any{}
+	for _, label := range []string{"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd",
+		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced", "com.apple.icloud.searchpartyd"} {
+		jobs[label] = map[string]any{"Label": label, "RunAtLoad": true}
+	}
+	if err := pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 3 {
+		t.Fatalf("unexpected watch job count %d", len(jobs))
+	}
+	for _, label := range []string{"com.apple.akd", "com.apple.appleaccountd", "com.apple.appleidsetupd"} {
+		if job, ok := jobs[label].(map[string]any); !ok || job["RunAtLoad"] != true {
+			t.Errorf("watch activation changed for %s", label)
 		}
 	}
 }

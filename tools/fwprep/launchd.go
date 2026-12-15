@@ -17,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-mobile-hsa13\n"
+const launchdPruneVersion = "p1-2-v12-netfix-mobile-account14\n"
 
 const netFixIndexService = "com.apple.spotlight.IndexAgent"
 const netFixHSAService = "com.apple.hsa-authentication-server"
@@ -267,12 +267,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
-	// Routine / Find My / Maps Push / Health.
+	// Routine / Maps Push / Health.
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
-	"com.apple.findmy.findmylocated",
-	"com.apple.icloud.findmydeviced",
-	"com.apple.icloud.searchpartyd",
 	"com.apple.healthd",
 
 	// Screen Time / Family Controls / MDM / Device Configuration.
@@ -389,6 +386,11 @@ var launchdReenabledLabels = []string{
 	"com.apple.ctkd",
 	"com.apple.identityservicesd",
 	"com.apple.followupd",
+	// Complete the mobile on-demand account set from tiann/iDroid#1627.
+	// Restore definitions only. Leave settings, permissions and account state alone.
+	"com.apple.findmy.findmylocated",
+	"com.apple.icloud.findmydeviced",
+	"com.apple.icloud.searchpartyd",
 	// On-demand wallpaper gallery dependencies, upstream #1048 (1fb39fb).
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
@@ -454,10 +456,6 @@ var launchdEagerLabels = map[string]bool{
 // RunAtLoad/KeepAlive/LaunchEvents preserved). Includes hardware-adjacent daemons whose
 // clients spin-loop or stall backboardd if disabled or deferred.
 var launchdCoreKeepLabels = map[string]bool{
-	// NetFix Lab: preserve the firmware job attributes for account sign-in.
-	"com.apple.akd": true,
-	"com.apple.appleaccountd": true,
-	"com.apple.appleidsetupd": true,
 	"com.apple.SpringBoard":                    true,
 	"com.apple.backboardd":                     true,
 	"com.apple.runningboardd":                  true,
@@ -568,6 +566,10 @@ func pruneLaunchdCache(root string) error {
 // touch with its watch are the watch's own: they stay.
 var watchKeepLabels = map[string]bool{
 	"com.apple.Carousel": true,
+	// Keep the existing watch activation policy.
+	"com.apple.akd":           true,
+	"com.apple.appleaccountd": true,
+	"com.apple.appleidsetupd": true,
 }
 var watchOwnLabels = map[string]bool{
 	"com.apple.nanoprefsyncd.2":            true,
@@ -586,6 +588,10 @@ var watchOwnLabels = map[string]bool{
 var watchDisabledLabels = []string{
 	"com.apple.healthlited",
 	"com.apple.locationd",
+	// Only phone and tablet guests get the new on-demand jobs.
+	"com.apple.findmy.findmylocated",
+	"com.apple.icloud.findmydeviced",
+	"com.apple.icloud.searchpartyd",
 }
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
@@ -826,6 +832,7 @@ func reportNetFixAccountJobs(root string) {
 		"com.apple.ctkd", "com.apple.identityservicesd", "com.apple.followupd", "com.apple.cloudd",
 		"com.apple.amsengagementd", "com.apple.familycircled", "com.apple.transparencyd",
 		"com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
+		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced", "com.apple.icloud.searchpartyd",
 		"com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.StatusKitAgent",
 		"com.apple.chronod", "com.apple.dasd", "com.apple.assistantd",
 		"com.apple.siriactionsd", "com.apple.linkd", netFixHSAJob,
