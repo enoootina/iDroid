@@ -7,7 +7,7 @@ import java.util.Arrays;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Only session-local link events and numeric counters from the ASoftware
+/** Only session-local job settings, link events and numeric counters from the ASoftware
  * bridge at 1fdda34 (user_net.c, frames.c) and the hosted en0 driver.
  * The service polls off the UI thread. No raw lines leave the reader. */
 final class XnuNetwork {
@@ -16,6 +16,7 @@ final class XnuNetwork {
     private static final String USER = "wifi: user: ";
     private final byte[] block = new byte[16384];
     private final byte[] line = new byte[1024];
+    private final XnuJobs jobs = new XnuJobs();
     private int used;
     private long offset;
     private boolean joined, lease, unavailable;
@@ -27,6 +28,7 @@ final class XnuNetwork {
             if (in.length() < offset) {
                 offset = used = 0;
                 joined = lease = unavailable = false;
+                jobs.clear();
                 metric = -1;
                 queries = answers = 0;
                 Arrays.fill(line,(byte)0);
@@ -52,15 +54,16 @@ final class XnuNetwork {
             Arrays.fill(block,(byte)0);
         }
         if (unavailable) return "Виртуальный сетевой адаптер не запустился.";
-        if (!joined) return "Подключение не подтверждено. В iOS откройте Settings → Wi-Fi и выберите ASoftware.";
+        if (!joined) return "Подключение не подтверждено. В iOS откройте Settings → Wi-Fi и выберите ASoftware.\n\n" + jobs.status();
         String q = metric == -1 ? "нет данных" : metric == -2 ? "отключён" : Integer.toString(metric);
         return "ASoftware подключена\n" + (lease ? "Адрес получен по DHCP" : "Жду подтверждения DHCP")
                 + "\nКачество линии в iOS — " + q
                 + "\n\nDNS за этот запуск\nЗапросов — " + queries + " · Успешных ответов — " + answers
-                + "\n\nСтатистика DNS обновляется примерно раз в 30 секунд. Доступность сервисов Apple проверяется отдельно.";
+                + "\n\n" + jobs.status();
     }
 
     private void observe(String s) {
+        jobs.accept(s);
         int start = s.indexOf(USER);
         if (start >= 0) {
             int p = start + USER.length();

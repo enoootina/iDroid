@@ -33,6 +33,7 @@ public final class SessionTest {
             fails(()->x.command(0));
             List<String> command = x.command(4096);
             require(command.contains("overlay") && !command.contains("takeover"));
+            require(command.contains(XnuJobs.ORIGINAL) && !command.contains(XnuJobs.REQUEST));
             require(command.contains("wifi=user") && command.contains("input-socket=1"));
             require(!command.contains(other.getParent().toString()));
             require(x.image.mkdirs());

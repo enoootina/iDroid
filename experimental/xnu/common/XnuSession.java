@@ -82,6 +82,6 @@ final class XnuSession {
                 "--mode", "overlay", "--image", image.getAbsolutePath(), "--data", data.getAbsolutePath(),
                 "--session", session.getAbsolutePath(), "--ram", ramMiB + "M", "--display", "shm",
                 "--no-input", "--set", "input-socket=1", "--set", "wifi=user",
-                "--set", "boot-args-add=oneios-actuator=0"));
+                "--set", XnuJobs.option(image)));
     }
 }

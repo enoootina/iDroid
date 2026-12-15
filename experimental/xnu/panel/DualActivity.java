@@ -68,7 +68,7 @@ public final class DualActivity extends Activity {
         scroll.addView(body,new FrameLayout.LayoutParams(Math.min(getResources().getDisplayMetrics().widthPixels,dp(560)),
                 -2, Gravity.CENTER_HORIZONTAL));
         setContentView(scroll);
-        TextView badge = text("NETFIX    /    ЭКСПЕРИМЕНТ",12,MINT,0);
+        TextView badge = text("NETFIX    /    СЛУЖБЫ 0.5",12,MINT,0);
         badge.setLetterSpacing(0.13f);
         text("Запуск iOS",32,PAPER,10).setTypeface(Typeface.DEFAULT_BOLD);
         text("Каждый режим хранит систему и приложения отдельно. Одновременно работает один движок.",15,SUB,6);
@@ -78,7 +78,7 @@ public final class DualActivity extends Activity {
             if (!XnuRuntime.busy()) startActivity(new Intent(this,MainActivity.class));
         });
         text("XNU   ·   iOS 27.0.1",23,MINT,25).setTypeface(Typeface.DEFAULT_BOLD);
-        text("В iOS откройте Settings → Wi-Fi и выберите ASoftware. Кнопка «Сеть» показывает состояние подключения. Вход в Apple Account не подтверждён.",15,PAPER,6);
+        text("В iOS выберите Settings → Wi-Fi → ASoftware. Нажмите «Сеть» для проверки четырёх служб. Вход в Apple Account не подтверждён. Личные данные не вводите.",15,PAPER,6);
         xnu=button("Подготовить XNU",MINT,v->startXnu());
         check=button("Проверить без загрузки",0xffc7d7e9,v->{
             openWhenReady=false;
@@ -117,7 +117,7 @@ public final class DualActivity extends Activity {
         String available = String.format(java.util.Locale.getDefault(),"%.1f",getFilesDir().getUsableSpace()/1e9);
         String setup=installed?"":"Загрузка с серверов Apple займёт около 11,4 ГБ, также понадобятся файлы с GitHub. " +
                 "Для первой установки ориентируйтесь на 25 ГБ свободного места. Сейчас доступно " +
-                available + " ГБ. У этой версии отдельное хранилище. Данные NetFix XNU 0.3 сохранятся.";
+                available + " ГБ. У этой версии отдельное хранилище. Данные версий 0.3 и 0.4 сохранятся.";
         java.util.List<String> notes=new java.util.ArrayList<>();
         if (!setup.isEmpty()) notes.add(setup);
         if (!graphics.isEmpty()) notes.add(graphics);

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: NetFix XNU Android Wi-Fi
+name: NetFix XNU 0.5 Services
 on:
   push:
-    branches: [netfix-xnu-driver]
+    branches: [netfix-xnu-services]
     paths:
       - '.github/workflows/netfix-xnu-wifi.yml'
       - 'experimental/xnu/android/**'
@@ -17,7 +17,7 @@ permissions:
   actions: read
 jobs:
   package:
-    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-driver'
+    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-services'
     runs-on: ubuntu-24.04
     timeout-minutes: 28
     steps:
@@ -68,6 +68,16 @@ jobs:
           cd build/phone
           echo 'c550adab3c25d9f843aa2f11e606d2cf94a92b715ca9e78ac962ad6359c4988b  netfix-phone.tar' | sha256sum -c
           echo '7e310e0c522a3b7e6f7bb58a1088b07716b9572ed17f06c553f0aa8561b17d6f  hosted27.json' | sha256sum -c
+          python3 - <<'PY'
+          import json, pathlib
+          plan=json.loads(pathlib.Path("hosted27.json").read_text())
+          seed=plan["seed"]
+          opt=next(v for v in seed["expect"] if v["roottweakArgs"] == seed["roottweakArgs"])
+          contract=next(v for v in opt["overlay"] if v["path"] == "overlay/userland/boot-contract.json")
+          assert contract["size"] == 14024
+          assert contract["sha256"] == "2466d1c08713398ba6337b2f535eb5178c0c66c77836fb02a2cc297656cc0c90"
+          print("PASS policy pinned to the guest used by ARM64 comparison 49674038787")
+          PY
           cd ../..
           bash scripts/build-xnu.sh "$(find build/base -name NetFix-Next-675c5f2.apk -type f)"
           cp build/verified/NetFix-XNU.apk .
@@ -90,15 +100,15 @@ jobs:
           from pathlib import Path
           host = Path("experimental/xnu/host")
           ui = host/"ui_test.py"
-          ui.write_text(ui.read_text().replace('PKG = "dev.enoootina.netfix.xnu"','PKG = "dev.enoootina.netfix.xnu.wifi"'))
+          ui.write_text(ui.read_text().replace('PKG = "dev.enoootina.netfix.xnu"','PKG = "dev.enoootina.netfix.xnu.services"'))
           runtime = host/"viewer_fixture/XnuRuntime.java"
           runtime.write_text(runtime.read_text().replace("    static boolean only2D()", """
-              static String networkState() { return "ASoftware · DHCP OK · 100"; }
+              static String networkState() { return "ASoftware · DHCP OK · 100 · Службы iOS · проверено 4 из 4"; }
               static boolean only2D()"""))
           test = host/"viewer_test.py"
           test.write_text(test.read_text().replace("        before = len(points())", """        tap("Сеть")
                   find("Сеть iOS")
-                  find("ASoftware · DHCP OK · 100")
+                  find("ASoftware · DHCP OK · 100 · Службы iOS · проверено 4 из 4")
                   tap("Закрыть")
                   print("PASS network dialog and close")
                   before = len(points())"""))
@@ -155,7 +165,7 @@ jobs:
           path: |
             build/verified/NetFix-XNU.apk
             build/verified/NetFix-XNU.apk.sha256
-          name: NetFix-XNU-WiFi-0.4
+          name: NetFix-XNU-Services-0.5
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -166,7 +176,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: NetFix-XNU-WiFi-0.4
+          name: NetFix-XNU-Services-0.5
       - name: Verify the two binaries from the final package
         run: |
           set -euo pipefail
