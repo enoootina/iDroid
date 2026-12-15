@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dev.idroid.panel;
+
+import android.app.*;
+import android.content.Intent;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.os.*;
+import android.view.*;
+import android.widget.*;
+import com.asoft.ios.XnuRuntime;
+import com.asoft.ios.XnuViewer;
+
+/** Entry point only for the separately packaged dual-engine build. */
+public final class DualActivity extends Activity {
+    private static final int PAPER=0xfff0f3f8, SUB=0xffaeb9ca, BLUE=0xff8ebfff, MINT=0xff77e1c4;
+    private LinearLayout body;
+    private TextView message;
+    private ProgressBar bar;
+    private Button normal, xnu, shutdown;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private boolean openWhenReady;
+
+    private int dp(int d) { return Math.round(d*getResources().getDisplayMetrics().density); }
+    private TextView text(String value, int size, int color, int top) {
+        TextView t = new TextView(this);
+        t.setText(value);
+        t.setTextColor(color);
+        t.setTextSize(size);
+        t.setPadding(0,dp(top),0,0);
+        t.setLineSpacing(0,1.10f);
+        body.addView(t);
+        return t;
+    }
+    private Button button(String value,int color, View.OnClickListener action) {
+        Button b = new Button(this);
+        b.setText(value);
+        b.setTextSize(17);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(0xff081623);
+        b.setAllCaps(false);
+        b.setPadding(dp(16),dp(10),dp(16),dp(10));
+        b.setMinimumHeight(dp(54));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(15));
+        b.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x33ffffff),bg,null));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1,-2);
+        lp.topMargin = dp(14);
+        body.addView(b,lp);
+        b.setOnClickListener(action);
+        return b;
+    }
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        if (state!=null) openWhenReady = state.getBoolean("open");
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(0xff0d1521);
+        scroll.setFitsSystemWindows(true);
+        body = new LinearLayout(this);
+        body.setPadding(dp(24),dp(34),dp(24),dp(32));
+        body.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(body,new FrameLayout.LayoutParams(Math.min(getResources().getDisplayMetrics().widthPixels,dp(560)),
+                -2, Gravity.CENTER_HORIZONTAL));
+        setContentView(scroll);
+        TextView badge = text("NETFIX    /    ЭКСПЕРИМЕНТ",12,MINT,0);
+        badge.setLetterSpacing(0.13f);
+        text("Запуск iOS",32,PAPER,10).setTypeface(Typeface.DEFAULT_BOLD);
+        text("Каждый режим хранит систему и приложения отдельно. Одновременно работает один движок.",15,SUB,6);
+        text("iKernel",23,BLUE,26).setTypeface(Typeface.DEFAULT_BOLD);
+        text("Обычный режим iDroid с настройкой устройства и выбором прошивки.",15,PAPER,6);
+        normal=button("Открыть iKernel",BLUE,v->{
+            if (!XnuRuntime.busy()) startActivity(new Intent(this,MainActivity.class));
+        });
+        text("XNU   ·   iOS 27.0.1",23,MINT,25).setTypeface(Typeface.DEFAULT_BOLD);
+        text("Запуск ядра XNU внутри Android без root. Вход в Apple ID не подтверждён.",15,PAPER,6);
+        xnu=button("Подготовить XNU",MINT,v->startXnu());
+        message=text("",14,SUB,14);
+        bar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        body.addView(bar,new LinearLayout.LayoutParams(-1,dp(20)));
+        shutdown=button("Остановить",0xffffb9ad,v->stopGuest());
+        text("Настройки iKernel",15,BLUE,24).setOnClickListener(v->{
+            if (!XnuRuntime.busy()) startActivity(new Intent(this,SettingsActivity.class));
+        });
+        text("Компоненты и лицензии",14,SUB,17).setOnClickListener(v->
+            new AlertDialog.Builder(this).setTitle("NetFix XNU")
+              .setMessage("Основано на iDroid, ASoftware и OneiOS. В APK есть лицензии и ссылки на исходники в assets/xnulicenses и assets/NOTICES.txt.")
+              .setPositiveButton("Закрыть",null).show());
+    }
+    private void startXnu() {
+        if (XnuRuntime.hasScreen()) { openViewer(); return; }
+        if (XnuRuntime.busy()) return;
+        if (XnuRuntime.installed(this)) { begin(); return; }
+        String available = String.format(java.util.Locale.getDefault(),"%.1f",getFilesDir().getUsableSpace()/1e9);
+        new AlertDialog.Builder(this).setTitle("Подготовить iOS для XNU?")
+            .setMessage("Около 11,4 ГБ загрузки с серверов Apple и дополнительные файлы с GitHub. Для распаковки понадобится ещё место. Сейчас свободно " + available + " ГБ. Лучше подключить Wi-Fi и зарядку.\n\nДанные iKernel останутся на месте.")
+            .setNegativeButton("Отмена",null).setPositiveButton("Продолжить",(d,w)->begin()).show();
+    }
+    private void begin() {
+        if (DownloadService.running()) { message.setText("Дождитесь загрузки iKernel."); return; }
+        openWhenReady=true;
+        XnuRuntime.request(this,false);
+    }
+    private void openViewer() {
+        openWhenReady=false;
+        startActivity(new Intent(this,XnuViewer.class));
+    }
+    private void stopGuest() {
+        boolean hosted = XnuRuntime.busy();
+        new AlertDialog.Builder(this).setTitle(hosted?"Остановить XNU?":"Остановить iKernel?")
+            .setMessage("Несохранённые изменения могут потеряться. Образы системы останутся на месте.")
+            .setNegativeButton("Отмена",null).setPositiveButton("Остановить",(d,w)->{
+                openWhenReady=false;
+                if (hosted) XnuRuntime.request(this,true);
+                else new Thread(()->{
+                    ModeLock.stopIKernel(getApplicationContext());
+                    ui.post(()->{ if (!isFinishing() && !isDestroyed()) begin(); });
+                },"stop-iKernel").start();
+            }).show();
+    }
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            boolean running=XnuRuntime.busy(), shown=XnuRuntime.hasScreen(), clash=XnuRuntime.conflict();
+            normal.setEnabled(!running);
+            normal.setAlpha(running?0.42f:1f);
+            String label=shown?"Вернуться в iOS":running?"Подождите…":XnuRuntime.installed(DualActivity.this)?"Запустить XNU":"Подготовить XNU";
+            xnu.setText(label);
+            xnu.setEnabled(shown||!running);
+            shutdown.setVisibility(running||clash?View.VISIBLE:View.GONE);
+            shutdown.setText(running?"Остановить XNU":"Остановить iKernel и запустить XNU");
+            int pct=XnuRuntime.progress();
+            String info=XnuRuntime.status();
+            message.setText(info.isEmpty()?"При первом запуске потребуется загрузка около 11,4 ГБ.":info+(pct>=0?"  "+pct+"%":""));
+            bar.setVisibility(running&&!shown?View.VISIBLE:View.GONE);
+            bar.setIndeterminate(pct<0);
+            if (pct>=0) bar.setProgress(pct);
+            if (openWhenReady && shown) openViewer();
+            ui.postDelayed(this,500);
+        }
+    };
+    @Override protected void onResume() { super.onResume(); ui.post(tick); }
+    @Override protected void onPause() { ui.removeCallbacks(tick); super.onPause(); }
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putBoolean("open",openWhenReady);
+        super.onSaveInstanceState(state);
+    }
+}

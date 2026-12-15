@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix XNU dual Android
+on:
+  push:
+    branches: [netfix-xnu-dual]
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-dual'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: alpersamur3/asoft-ios-android
+          ref: c6d9f02de10e47fccddaf26c2d2969dfe38102f5
+          path: build/adapter
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: alpersamur3/asoft-hosted
+          ref: 1fdda34971a6e85e234e20c5048365165d9d9fed
+          path: build/hosted
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: 16780182559
+          run-id: 49334798714
+          github-token: ${{ github.token }}
+          path: build/base
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache: false
+      - name: Pinned public engine and Android toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 180 'https://github.com/alpersamur3/asoft-ios-android/releases/download/v0.1.9.3/ASoftware-iOS-Android-0.1.9.3.apk' -o build/engine.apk
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          if ! test -d "$NDK" || ! test -f "$ANDROID_HOME/platforms/android-36/android.jar" || ! test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.0.0"
+          fi
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+      - name: Build and verify isolated APK
+        run: bash scripts/build-xnu.sh "$(find build/base -name NetFix-Next-675c5f2.apk -type f)"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: |
+            build/verified/NetFix-XNU.apk
+            build/verified/NetFix-XNU.apk.sha256
+          name: NetFix-XNU
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+  arm64:
+    needs: package
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: NetFix-XNU
+      - name: Verify the two binaries from the final package
+        run: |
+          set -euo pipefail
+          sha256sum -c NetFix-XNU.apk.sha256
+          unzip -q NetFix-XNU.apk 'lib/arm64-v8a/libxnuhost.so' 'lib/arm64-v8a/libikernel.so'
+          cd lib/arm64-v8a
+          echo '24372a1f5dea3794e97d3d5cd7ee42a9f9ecccab3dcef9e42e25ef999ab7ccf6  libxnuhost.so' | sha256sum -c
+          chmod 755 libikernel.so libxnuhost.so
+          readelf -h libikernel.so | grep AArch64
+          timeout 45 ./libxnuhost.so --selftest
