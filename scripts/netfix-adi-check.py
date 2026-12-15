@@ -3,6 +3,8 @@
 """Observe the unmodified account form or an idle control on a disposable volume."""
 
 import importlib.util
+import ipaddress
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -199,11 +201,12 @@ def account_profile(root, source, policy):
     print(f"NETFIX_ADI activation demand={int(policy == 'demand')} configurable={changed} verified=1")
 
 
-STARTUP_GROUPS = {"control": (), "push": ("apsd",), "providers": ("adid", "ctkd")}
+STARTUP_GROUPS = {"control": (), "push": ("apsd",), "push-media": ("apsd",),
+                  "providers": ("adid", "ctkd")}
 
 
 def startup_profile(root, source, profile):
-    """Only original activation fields can differ from on-demand jobs."""
+    """Compare exact job definitions and reject unrelated override changes."""
     if profile not in STARTUP_GROUPS:
         raise ValueError("unrecognized startup profile")
     cache = root / "System/Library/xpc/launchd.plist"
@@ -217,6 +220,21 @@ def startup_profile(root, source, profile):
     expected = plistlib.loads(cache.read_bytes())
     jobs = expected["LaunchDaemons"]
     changed = 0
+    media = "com.apple.fairplayd.H2"
+    owners = [k for k, v in prior.items() if isinstance(v, dict) and v.get("Label") == media]
+    media_current = any(isinstance(v, dict) and v.get("Label") == media for v in jobs.values())
+    print(f"NETFIX_MEDIA owners={len(owners)} pruned={int(not media_current)} "
+          f"disabled_override={int(disabled.get(media) is True)}")
+    if profile == "push-media":
+        if len(owners) != 1 or media_current or owners[0] in jobs or disabled.get(media) is not True:
+            raise ValueError("unexpected media baseline")
+        key = owners[0]
+        media_job = prior[key]
+        endpoints = media_job.get("MachServices")
+        if media_job.get("Disabled") is True or not isinstance(endpoints, dict) or not endpoints:
+            raise ValueError("no enabled stock job")
+        jobs[key] = {k: v for k, v in media_job.items() if k not in ACTIVATION}
+        del disabled[media]
     for role in ("apsd", "adid", "ctkd"):
         label = "com.apple." + role
         owners = [k for k, v in prior.items() if isinstance(v, dict) and v.get("Label") == label]
@@ -244,6 +262,8 @@ def startup_profile(root, source, profile):
             or plistlib.loads(overrides.read_bytes()) != disabled):
         raise ValueError("unexpected startup differences")
     print(f"NETFIX_STARTUP profile={profile} changed={changed} verified=1")
+    if profile == "push-media":
+        print("NETFIX_MEDIA retained=1 on_demand=1 stock_services=1 forced_launch=0")
 
 
 def check_clean(root):
@@ -500,13 +520,50 @@ def observe_screen(label, first_screen, panel, kernel, work, *, stages=None, tar
     return form
 
 
-def action_baseline(events, delay):
+def route_prefix():
+    # Read the runner's selected local route without transmitting packets.
+    # Only the quality class is a fixture. Never print the local addresses.
+    def ip(*args):
+        return json.loads(subprocess.check_output(["ip", "-j", "-4", *args], timeout=5,
+                                                  stderr=subprocess.DEVNULL))
+    route, = ip("route", "get", "192.0.2.1")
+    source = ipaddress.IPv4Address(route["prefsrc"])
+    interface, = ip("address", "show", "dev", route["dev"])
+    prefix, = [a["prefixlen"] for a in interface["addr_info"] if a.get("local") == str(source)]
+    mask = ipaddress.IPv4Network((source, prefix), strict=False).netmask
+    return source.packed + mask.packed + ipaddress.IPv4Address(route.get("gateway", "0.0.0.0")).packed
+
+
+def link_fixture(work):
+    dest = work / "network-v4"
+    if dest.exists() or dest.is_symlink():
+        raise ValueError("panel already present")
+    prefix = route_prefix()
+    def publish(metric):
+        if metric not in (100, 50, 20) or prefix != route_prefix():
+            raise ValueError("changed route or unsupported fixture")
+        with tempfile.NamedTemporaryFile(dir=work, delete=False) as tmp:
+            tmp.write(prefix + (0x4c510000 | metric).to_bytes(4, "big"))
+        os.replace(tmp.name, dest)
+        print(f"NETFIX_WIFI simulated_metric={metric}")
+    publish(100)
+    return publish
+
+
+def action_baseline(events, delay, publish=None):
     if delay not in ("0", "90"):
         raise ValueError("unreviewed home delay")
     at_home = checked_snapshot(events.snapshot(boundary=True))
     if delay == "0":
         return at_home, at_home
-    time.sleep(90)
+    if publish is None:
+        time.sleep(90)
+    else:
+        start = time.monotonic()
+        for offset, metric in ((15, 50), (30, 50), (45, 20), (60, 100)):
+            time.sleep(max(0, start + offset - time.monotonic()))
+            publish(metric)
+        time.sleep(max(0, start + 90 - time.monotonic()))
     return at_home, checked_snapshot(events.snapshot(boundary=True))
 
 
@@ -545,6 +602,12 @@ def run_guest(label, root, work, source, flags, identity):
         raise ValueError("unexpected state before boot")
     retained = host.service_installed(root)
     verified = check_providers(root, label, os.environ["SETTINGS_PROFILE"])
+    signal_profile = os.environ.get("SETTINGS_WIFI", "steady")
+    if signal_profile not in ("steady", "cycle") or signal_profile == "cycle" and (
+            os.environ.get("SETTINGS_SCOPE") != "first" or label != "first" or
+            os.environ.get("SETTINGS_HOME_DELAY") != "90" or mode != "control" or flags):
+        raise ValueError("isolated wireless comparison required")
+    publish = link_fixture(work) if signal_profile == "cycle" else None
     print(f"NETFIX_ADI {label} same_data=1 key_probe=absent signin=NOT_RUN experimental_acm={int(bool(flags))}")
     port = host.PORT if label == "first" else host.PORT + 2
     with socket.socket() as check:
@@ -569,7 +632,12 @@ def run_guest(label, root, work, source, flags, identity):
             panel.start()
             ready = wait_home(label, home, kernel, proc, panel, reader)
             delay = os.environ.get("SETTINGS_HOME_DELAY", "0") if label == "first" else "0"
-            at_home, baseline = action_baseline(reader.events, delay)
+            at_home, baseline = action_baseline(reader.events, delay, publish)
+            if publish:
+                delivered = [baseline["transition_" + k] - at_home["transition_" + k]
+                             for k in ("poor", "minimal", "good", "off")]
+                print("NETFIX_WIFI idle", *(f"{k}={v}" for k, v in zip(
+                    ("poor", "minimal", "good", "off"), delivered)))
             if proc.poll() is not None or reader.failed or not reader.is_alive():
                 raise RuntimeError("observation stopped before navigation")
             observed_at = time.monotonic()

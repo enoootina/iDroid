@@ -9,11 +9,11 @@ from pathlib import Path
 _STATE_READ = re.compile(rb"IOConnectCall AppleKeyStore type [0-9]{1,10} selector (7|17|35) "
                          rb"\(in [0-9]+/[0-9]+, out [0-9]+/[0-9]+/[0-9]+\)")
 _LINK = re.compile(
-    rb"NETFIX_LINK query=(quality|state) result=(good|off|fault|unhandled) "
+    rb"NETFIX_LINK query=(quality|state) result=(good|poor|minimal|off|fault|unhandled) "
     rb"role=(push|account|other) capped=([01])"
 )
 _LIFECYCLE = re.compile(
-    rb"NETFIX AUTH_TRACE role=(akd|appleaccountd|appleidsetupd|adid|ctkd|mobileactivationd|apsd) "
+    rb"NETFIX AUTH_TRACE role=(akd|appleaccountd|appleidsetupd|adid|ctkd|mobileactivationd|apsd|media) "
     rb"pid=[1-9]\d{0,9} host=[1-9]\d{0,9} ms=\d{1,20} stage=(start|exit) code=\d+ "
     rb"status=\d+ detail=-?\d+ target=[a-z-]+ capped=[01]$"
 )
@@ -185,14 +185,16 @@ _FIELDS = frozenset((
     *("pruned_" + name for name in (*_FAMILIES.values(), "other")),
     *("pruned_caller_" + name for name in ("akd", "adid", "ctkd", "coreauthd", "securityd",
                                            "appleaccountd", "appleidsetupd")),
-    "link_capped", "link_invalid", "subscriber_good", "subscriber_off",
+    "link_capped", "link_invalid",
+    *(prefix + quality for prefix in ("subscriber_", "transition_")
+      for quality in ("good", "poor", "minimal", "off")),
     "state_read_7", "state_read_17", "state_read_35",
     *("link_" + role + "_" + outcome for role in ("push", "account", "other")
-      for outcome in ("good", "off", "fault", "unhandled")),
+      for outcome in ("good", "poor", "minimal", "off", "fault", "unhandled")),
     *("settings_" + alias + "_" + suffix for alias in SETTINGS_SERVICES
       for suffix in ("configured", "pruned", "unknown", "descriptor", "known", "errors")),
     *("lifecycle_" + role + "_" + stage
-      for role in ("akd", "appleaccountd", "appleidsetupd", "adid", "ctkd", "mobileactivationd", "apsd")
+      for role in ("akd", "appleaccountd", "appleidsetupd", "adid", "ctkd", "mobileactivationd", "apsd", "media")
       for stage in ("start", "exit")),
     *("source_" + marker + "_" + family for marker in ("start", "end", "key")
       for family in ("writev", "write", "wrapper", "process", "other")),
@@ -290,10 +292,9 @@ class Events:
                 counts["sem_" + m[1].decode("ascii") + "_" + m[2].decode("ascii")] += 1
             return
         if line.startswith(b"NETFIX_EVENT "):
-            if line == b"NETFIX_EVENT subscribed=1 initial=good":
-                counts["subscriber_good"] += 1
-            elif line == b"NETFIX_EVENT subscribed=1 initial=off":
-                counts["subscriber_off"] += 1
+            if m := re.fullmatch(rb"NETFIX_EVENT (subscribed=1 initial|transition)=(good|poor|minimal|off)", line):
+                prefix = "transition_" if m[1] == b"transition" else "subscriber_"
+                counts[prefix + m[2].decode("ascii")] += 1
             else:
                 counts["link_invalid"] += 1
             return
@@ -303,7 +304,7 @@ class Events:
             return
         if line.startswith(b"NETFIX_LINK "):
             m = _LINK.fullmatch(line)
-            if not m or (m[1] == b"state") != (m[2] == b"unhandled"):
+            if not m or (m[1] == b"quality" and m[2] == b"unhandled"):
                 counts["link_invalid"] += 1
             else:
                 counts["link_" + m[3].decode("ascii") + "_" + m[2].decode("ascii")] += 1

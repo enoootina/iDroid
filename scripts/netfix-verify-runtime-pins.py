@@ -59,7 +59,9 @@ volume_build = '9d57dfa860126d36acbf1a63e542cc162eedc446'
 matching_build = 'bd085ac15e2b4225925a659cc6f8cc6f1fc0ff65'
 iterator_build = '49de35f820f4c5f5cfbad1785d83946740ca36d6'
 lab_build = '735c40911d906b995d8d1f8d6071d3000280c3e2'
+oneplus_build = '460b9cffeab471d6f29009f160be41e00eee4565'
 profiles = {
+    oneplus_build: ('restored', '7b287859ed794f1b218f9aa3166928c2d3d0da18'),
     lab_build: ('restored', 'e80ed4b9f0435a2d8109ddf7d6388aa8ddf6957d'),
     iterator_build: ('restored', 'b56020ad78e986bfda2b6b0c87d3704669f61594'),
     matching_build: ('restored', '5b0b1bace1553bcd245e8d3b1da2975ad08258a4'),
@@ -83,29 +85,34 @@ if production in profiles and runtime_kind == 'acm-empty-context-experiment':
         probe_allowed.add('tools/fwprep/netfix_settings_test.go')
     probe_allowed |= {'kernel/auth_parent.h', 'kernel/auth_storage.h', 'kernel/log.cpp', 'kernel/log.h',
                       'kernel/trap.cpp', 'tests/host/auth_parent_test.cpp', 'tests/host/auth_storage_test.cpp'}
-    if production in (event_build, type_build, ipc_build, volume_build, matching_build, iterator_build, lab_build):
+    if production in (event_build, type_build, ipc_build, volume_build, matching_build, iterator_build, lab_build, oneplus_build):
         probe_allowed |= {'docs/architecture.md', 'kernel/bsd_net.cpp', 'kernel/trap.h', 'tests/host/socktest.cpp'}
-    if production in (link_build, event_build, type_build, ipc_build, volume_build, matching_build, iterator_build, lab_build):
+    if production in (link_build, event_build, type_build, ipc_build, volume_build, matching_build, iterator_build, lab_build, oneplus_build):
         kernel_branch = 'netfix-settings-link'
         probe_allowed.add('kernel/bsd_if.cpp')
-    if production in (link_build, event_build, type_build, ipc_build, volume_build, matching_build, iterator_build, lab_build, '424636cfab81fc8a2b3f8509d4f95c2b96a77216',
+    if production in (link_build, event_build, type_build, ipc_build, volume_build, matching_build, iterator_build, lab_build, oneplus_build, '424636cfab81fc8a2b3f8509d4f95c2b96a77216',
                        'd374be53d5aaafa08c94a4522993ebcb9b2ef310',
                        '3d7484f7d3ffab7f28c40d901c2aa6845a2ab66f'):
         probe_allowed.add('kernel/auth_origin.h')
-    if production in (ipc_build, volume_build, matching_build, iterator_build, lab_build):
+    if production in (ipc_build, volume_build, matching_build, iterator_build, lab_build, oneplus_build):
         kernel_branch = 'netfix-settings-ipc'
         probe_allowed |= {'kernel/bsd_fs.cpp', 'kernel/named_sem.h', 'tests/host/named_sem_test.cpp'}
-    if production in (volume_build, matching_build, iterator_build, lab_build):
+    if production in (volume_build, matching_build, iterator_build, lab_build, oneplus_build):
         kernel_branch = 'netfix-settings-volumes'
         probe_allowed |= {'tools/fwprep/registry.go', 'tools/fwprep/netfix_volume_test.go'}
-    if production in (matching_build, iterator_build, lab_build):
+    if production in (matching_build, iterator_build, lab_build, oneplus_build):
         kernel_branch = 'netfix-settings-iokit'
-    if production in (iterator_build, lab_build):
+    if production in (iterator_build, lab_build, oneplus_build):
         kernel_branch = 'netfix-settings-iterators'
         probe_allowed.add('kernel/object_list.h')
-    if production == lab_build:
+    if production in (lab_build, oneplus_build):
         kernel_branch = 'netfix-settings-provider'
         probe_allowed |= {'kernel/fp_service_lab.h', 'kernel/ipc.cpp'}
+    if production == oneplus_build:
+        kernel_branch = 'netfix-settings-oneplus'
+        probe_allowed |= {'docs/netfix-settings-provider.ru.md', 'kernel/network_link.h',
+                          'app/src/dev/idroid/panel/NetworkLink.java', 'app/src/dev/idroid/panel/LinkQuality.java',
+                          'tests/host/LinkQualityTest.java', 'tests/host/network_link_test.cpp'}
 if production_tree != reviewed_tree:
     raise SystemExit('Unexpected kernel and fwprep tree')
 if set(probe_changes) != probe_allowed:

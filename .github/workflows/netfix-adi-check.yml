@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix Settings lab provider comparison
+name: NetFix Settings OnePlus dependency comparison
 
 on:
   push:
-    branches: [netfix-settings-provider-test]
+    branches: [netfix-settings-oneplus-test]
     paths:
       - .github/workflows/netfix-adi-check.yml
       - scripts/netfix-adi-check.py
@@ -25,33 +25,36 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-settings-provider-test-${{ github.ref }}
+  group: netfix-settings-oneplus-test-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: '735c40911d906b995d8d1f8d6071d3000280c3e2'
-  ACM_KERNEL_ARTIFACT_ID: '16900936597'
-  ACM_KERNEL_RUN_ID: '49582829332'
-  ACM_KERNEL_ZIP_SHA256: '7836b25a44bfc6ef586354bc7cb31b065002eb1d7ea1660509e9af66a0ec354a'
+  PRODUCTION_SHA: '460b9cffeab471d6f29009f160be41e00eee4565'
+  ACM_KERNEL_ARTIFACT_ID: '16905478249'
+  ACM_KERNEL_RUN_ID: '49592940019'
+  ACM_KERNEL_ZIP_SHA256: '2c15500b1a812cfc3ff129f2a60488a14ca4b3b76f52da0d6e58646883ff094c'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ZIP_SIZE: '9824379'
-  ACM_KERNEL_SHA256: 'd10b8aeaabe014c8632d202226cfa0bc6e04efb907c00b03cec663cb8e36a55d'
+  ACM_KERNEL_ZIP_SIZE: '11340464'
+  ACM_KERNEL_SHA256: 'ec5c2d6983f4b6d2628daaca38f5eb728d638f8491712048c7b10c78978cd785'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   runtime:
-    name: Settings manual (${{ matrix.provider }})
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-provider-test'
+    name: Settings (${{ matrix.startup }}, ${{ matrix.wifi }})
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-oneplus-test'
     strategy:
       fail-fast: false
       matrix:
-        # Use default on-demand dependencies as in the two earlier control boots.
-        provider: [control, registry, read-only]
+        include:
+          - {startup: control, wifi: steady}
+          - {startup: push, wifi: steady}
+          - {startup: push, wifi: cycle}
+          - {startup: push-media, wifi: cycle}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
@@ -61,8 +64,9 @@ jobs:
       SETTINGS_PROFILE: restored
       SETTINGS_FIRST_SCREEN: settings
       SETTINGS_HOME_DELAY: "90"
-      SETTINGS_IO_PROVIDER: ${{ matrix.provider }}
-      SETTINGS_STARTUP: control
+      SETTINGS_IO_PROVIDER: control
+      SETTINGS_WIFI: ${{ matrix.wifi }}
+      SETTINGS_STARTUP: ${{ matrix.startup }}
       SETTINGS_TARGET: manual_form
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
@@ -135,7 +139,7 @@ jobs:
         timeout-minutes: 12
         run: |
           curl -fL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
-            --max-time 600 --retry-max-time 660 -C - \
+            --speed-time 45 --speed-limit 100000 --max-time 300 --retry-max-time 600 -C - \
             -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
 
       - name: Prepare disposable iOS root

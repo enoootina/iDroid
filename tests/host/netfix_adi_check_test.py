@@ -73,10 +73,46 @@ class BootIsolation(unittest.TestCase):
         events.feed(b"NETFIX_LINK query=quality result=off role=account capped=1\n")
         events.feed(b"NETFIX_LINK query=state result=unhandled role=push capped=0\n")
         events.feed(b"NETFIX_LINK query=state result=good role=push capped=0\n")
+        events.feed(b"NETFIX_LINK query=quality result=poor role=other capped=0\n")
+        events.feed(b"NETFIX_LINK query=state result=minimal role=other capped=0\n")
+        events.feed(b"NETFIX_LINK query=quality result=unhandled role=other capped=0\n")
         events.feed(b"NETFIX_LINK query=quality result=good role=push capped=0 extra\n")
         self.assertEqual({k: v for k, v in events.snapshot().items() if v},
                          {"lifecycle_apsd_start": 1, "link_other_good": 1, "link_account_off": 1,
-                          "link_push_unhandled": 1, "link_capped": 1, "link_invalid": 2})
+                          "link_push_unhandled": 1, "link_push_good": 1, "link_other_poor": 1,
+                          "link_other_minimal": 1, "link_capped": 1, "link_invalid": 2})
+
+    def test_quality_events(self):
+        events = adi.Observations()
+        for value in (b"good", b"poor", b"minimal", b"off", b"poor extra"):
+            events.feed(b"NETFIX_EVENT transition=" + value + b"\n")
+        self.assertEqual({k: v for k, v in events.snapshot().items() if v},
+                         {"transition_good": 1, "transition_poor": 1, "transition_minimal": 1,
+                          "transition_off": 1, "link_invalid": 1})
+
+    def test_panel_fixture_does_not_replace_an_existing_route(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            work = Path(tmp)
+            route = work / "network-v4"
+            prefix = bytes(range(12))
+            with patch.object(adi, "route_prefix", return_value=prefix):
+                publish = adi.link_fixture(work)
+                self.assertEqual(route.read_bytes(), prefix + b"LQ\x00\x64")
+                with self.assertRaises(ValueError):
+                    adi.link_fixture(work)
+                publish(50)
+                self.assertEqual(route.read_bytes(), prefix + b"LQ\x00\x32")
+                with self.assertRaises(ValueError):
+                    publish(10)
+            with patch.object(adi, "route_prefix", return_value=bytes(12)), self.assertRaises(ValueError):
+                publish(20)
+            self.assertEqual(route.read_bytes(), prefix + b"LQ\x00\x32")
+
+    def test_real_route_uses_prefix_and_direct_gateway(self):
+        with patch.object(adi.subprocess, "check_output", side_effect=[
+                b'[{"prefsrc":"192.0.2.3","dev":"lo"}]',
+                b'[{"addr_info":[{"local":"192.0.2.3","prefixlen":24}]}]']):
+            self.assertEqual(adi.route_prefix(), bytes([192, 0, 2, 3, 255, 255, 255, 0, 0, 0, 0, 0]))
 
     def test_event_and_read_categories(self):
         events = adi.Observations()
@@ -128,17 +164,44 @@ class BootIsolation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     adi.startup_profile(root, root, "providers")  # unrelated changes
 
+    def test_native_media_is_only_restored_on_demand(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            original = root / "System/Library/xpc/launchd.plist.orig"
+            cache = original.with_suffix("")
+            overrides = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+            original.parent.mkdir(parents=True)
+            overrides.parent.mkdir(parents=True)
+            label = "com.apple.fairplayd.H2"
+            jobs = {k: {"Label": "com.apple." + k, "MachServices": {"test." + k: True}}
+                    for k in ("apsd", "ctkd", "adid")}
+            cache.write_bytes(plistlib.dumps({"LaunchDaemons": jobs}))
+            overrides.write_bytes(plistlib.dumps({"example.other": True, label: True}))
+            stock = dict(jobs, media={"Label": label, "MachServices": {"test.media": True},
+                                      "Program": "/system/test", "KeepAlive": True})
+            original.write_bytes(plistlib.dumps({"LaunchDaemons": stock}))
+            with patch.object(adi.subprocess, "run"), self.assertRaises(ValueError):
+                adi.startup_profile(root, root, "push-media")
+            def deferred(args, **kw):
+                self.assertEqual(args[-2:], ["-settings-startup", "push-media"])
+                stock["media"].pop("KeepAlive")
+                overrides.write_bytes(plistlib.dumps({"example.other": True}))
+                cache.write_bytes(plistlib.dumps({"LaunchDaemons": stock}))
+            with patch.object(adi.subprocess, "run", side_effect=deferred):
+                adi.startup_profile(root, root, "push-media")
+
     def test_role_activation_traces_use_fixed_names(self):
         events = adi.Observations()
         line = b"NETFIX AUTH_TRACE role=akd pid=27 host=202 ms=8 stage=start code=0 status=0 detail=0 target=none capped=0\n"
         events.feed(line)
         events.feed(line.replace(b"start", b"exit"))
         events.feed(line.replace(b"akd", b"appleaccountd"))
+        events.feed(line.replace(b"akd", b"media"))
         events.feed(b"untrusted " + line)
         events.feed(line.replace(b"akd", b"not-a-role"))
         result = {k: v for k, v in events.snapshot().items() if v}
         self.assertEqual(result, {"lifecycle_akd_start": 1, "lifecycle_akd_exit": 1,
-                                  "lifecycle_appleaccountd_start": 1})
+                                  "lifecycle_appleaccountd_start": 1, "lifecycle_media_start": 1})
 
     def test_idle_delay_excludes_background_from_action(self):
         events = adi.Observations()
