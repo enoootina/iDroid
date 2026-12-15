@@ -1096,3 +1096,185 @@ removal steps passed.
   subsequent deltas. Guest credentials were never entered. The changed
   launchd lookup results do not demonstrate an authenticated session.
   The phone branch and APK were left unchanged.
+
+## Settings registration writers and activation policy, 2026-12-15
+
+### Which process reports each failure
+
+The [kernel build](https://github.com/enoootina/iDroid/actions/runs/49498718994)
+and [comparison harness](https://github.com/enoootina/iDroid/commit/9afecdd5ca4747530d3c891f88e0fce1473492b7)
+add an opt-in stream of fixed event types for four system roles. The collector
+uses the writer's guest process ID and host thread ID internally, then publishes
+aggregate counts. It keeps existing text counters separately as a coverage
+check. A forwarded message can describe work done elsewhere. The writer is the
+process issuing the system call.
+
+[Run 49499219317](https://github.com/enoootina/iDroid/actions/runs/49499219317)
+used two fresh data volumes and the same Linux ARM64 kernel. Neither job
+submitted an account, enabled the ACM experiment or launched an extra key
+probe. The form check used local screen recognition. The idle control
+completed its observation without requesting Settings. Its workflow status
+only describes the control, with the registration gate marked `NOT_RUN`.
+
+| Observation | [Settings](https://github.com/enoootina/iDroid/actions/runs/49499219317/job/152385096302) | [Idle](https://github.com/enoootina/iDroid/actions/runs/49499219317/job/152385096806) |
+| --- | ---: | ---: |
+| Home ready, seconds | 99 | 137 |
+| Time after readiness, seconds | 96.01 | 90.03 |
+| Manual sign-in form | Reached | Not requested |
+| Paired failures before readiness | 2 | 3 |
+| Paired failures after readiness | 1 | 0 |
+| Explicit successful ends | 0 | 0 |
+| Start HTTP 200 / other | 3 / 1 | 3 / 0 |
+| Start and failed end written by akd | 3 | 3 |
+| Key error in the same process as the failed end | 3 | 3 |
+| Key error in the same thread as the failed end | 1 | 1 |
+| Key errors outside the matched intervals | 6 | 4 |
+| Direct FairPlayIOKit queries returning zero, from adid | 6 | 6 |
+| Zero results from notification subscriptions | 0 | 0 |
+| adid service lookup replies with a descriptor | 24 / 24 | 21 / 21 |
+| Recognized URL error lines within the intervals | 0 | 0 |
+
+All six matched starts and failed ends were written by `akd`. Each interval
+included a key-creation error `-26276` written by that same process, then a
+missing read by `adid` and an empty direct service match by `adid`.
+The failure code was `-43004` throughout. The temporal order cannot establish
+that one error caused the other. The file observation does not identify a
+specific file, and a descriptor does not guarantee a successful service reply.
+No per-reply status was decoded for these 45 bootstrap replies.
+
+The source of the text markers was the existing writev preview. Both samples
+had zero skipped records, ambiguous intervals, writer rate caps, phase
+crossings or unmatched ends. All 255 totals in each sample equalled the
+pre-action count plus the later increment. Both guests shut down with no
+remaining process and both firmware removal steps succeeded. The Settings
+window exceeded the target by six seconds to preserve the minimum post-form
+wait. The presence of the same error at idle is meaningful, but comparing
+rates across these samples would give an unreliable result.
+
+### Controlled change to the startup rules
+
+The [next kernel and firmware preparation build](https://github.com/enoootina/iDroid/actions/runs/49500012163)
+retains the default profile and offers a reversible job activation test on a
+disposable phone root. Only the original job owners of three known endpoints
+qualify. The variant applies the existing on-demand policy to `akd`,
+`appleaccountd` and `appleidsetupd`. It keeps each executable and its
+MachServices intact. A separate cache stamp prevents one policy from being
+reused for the other. The firmware tests exercise original → demand → demand
+→ original and reject missing, duplicate, inactive and misplaced owners, as
+well as Watch and Mac roots. Validation runs before any write to the disabled
+job overrides.
+
+The [second harness](https://github.com/enoootina/iDroid/commit/5e23d5396f084f815536fab9aac2992bb017d0ee)
+compares the entire resulting job cache with the expected change, checks the
+preserved source and disabled overrides, and gives both samples a 135-second
+target after readiness. The writer check distinguishes direct service matches
+from notifications and excludes recognized truncated records. It compares
+the sending and receiving processes for successful Mach enqueues on either
+side of a service lookup. These observations contain no transaction ID or
+reply payload. Enqueue traces alone cannot prove that a reply belongs to a
+particular request.
+
+[Run 49500849878](https://github.com/enoootina/iDroid/actions/runs/49500849878)
+verified that the only relevant start field present in all three original
+jobs was `LaunchEvents`. The two installed caches passed the intended
+comparison. Both boots used normal security settings.
+
+| Observation | [Original jobs](https://github.com/enoootina/iDroid/actions/runs/49500849878/job/152391451651) | [On demand](https://github.com/enoootina/iDroid/actions/runs/49500849878/job/152391451231) |
+| --- | ---: | ---: |
+| Home ready, seconds | 111 | 113 |
+| Time after readiness, seconds | 135.01 | 135.00 |
+| Manual sign-in form | Reached | Reached |
+| akd / appleaccountd / appleidsetupd start records | 1 / 1 / 1 | 1 / 1 / 0 |
+| HTTP 503 at boot / during navigation and wait | 1 / 0 | 1 / 0 |
+| HTTP 200 at boot / during navigation and wait | 2 / 1 | 2 / 1 |
+| End failures from akd at boot / during navigation and wait | 2 / 1 | 2 / 1 |
+| Explicit successful ends | 0 | 0 |
+| Key errors reported by akd | 9 | 9 |
+| Empty direct service matches from adid | 6 | 6 |
+| akd → adid / adid → akd peer records | 25 / 24 | 27 / 24 |
+| Bootstrap replies with a descriptor | 24 / 24 | 24 / 24 |
+| Truncated marker previews | 18 | 18 |
+
+The change affected observed process startup. It did not prevent the three
+failed registrations per sample. No new HTTP 503 was recorded after the
+Home boundary, where each sample still recorded an HTTP 200 for a start
+and a failed end. The results do not establish which server or intermediary
+produced a 503. They do not justify promoting the startup change to the phone
+build.
+
+All 330 totals per sample reconcile. Both shutdown and firmware cleanup
+checks passed. The text counter found three intervals per sample. The
+stricter writer parser discarded all six intervals because the preview
+limit was reached on related messages. Its zero strict pairs do not imply
+a lack of reported failures. The individual start and end records remain
+observable. These samples cannot be used to claim a per-attempt IPC chain.
+
+### Time between Home readiness and opening Settings
+
+The [revised diagnostic](https://github.com/enoootina/iDroid/actions/runs/49502868280)
+counts a fully delimited reference-key failure phrase in a truncated
+description as auxiliary evidence. It blocks a positive verdict. Any
+truncated tail with an ADI provisioning, key-generation API or Anisette
+marker invalidates the interval even if the visible digits look complete.
+The [timing harness](https://github.com/enoootina/iDroid/commit/b847b1b0069ccf5227d7cc4fd953d1517ab4abf5)
+separates the initial boot, an optional Home wait, and Settings navigation.
+It records whether the next recognized start response immediately after
+a 503 is a 200, without inferring an HTTP request identifier.
+
+[Run 49503116638](https://github.com/enoootina/iDroid/actions/runs/49503116638)
+used the original account job profile in both cases. Both new installations
+reached the manual form. Both guest shutdowns and firmware cleanups passed.
+
+| Observation | [Immediate](https://github.com/enoootina/iDroid/actions/runs/49503116638/job/152398330540) | [Wait 90 seconds](https://github.com/enoootina/iDroid/actions/runs/49503116638/job/152398331046) |
+| --- | ---: | ---: |
+| Home ready, seconds | 109 | 106 |
+| Time from navigation start to observation end, seconds | 135.00 | 135.00 |
+| Failed pairs at Home readiness | 3 | 3 |
+| New failed pairs during extra Home wait | No wait | 0 |
+| New failed pairs during Settings and observation | 1 | 1 |
+| Start responses HTTP 200 / other | 4 / 0 | 4 / 0 |
+| Ends with -43004 / explicit successful ends | 4 / 0 | 4 / 0 |
+| Key error before first empty direct service match | 4 / 4 | 4 / 4 |
+| First reference phrase after key error and before direct match | 4 / 4 | 4 / 4 |
+| First missing read before direct match | 4 / 4 | 4 / 4 |
+| Key writer and end writer in same process / same thread | 4 / 1 | 4 / 0 |
+| akd → same adid PID between key error and first direct match | 4 / 4 | 4 / 4 |
+| Same adid PID → akd after first direct match and before end | 4 / 4 | 3 / 4 |
+| Bootstrap replies with a descriptor | 28 / 28 | 28 / 28 |
+
+Both samples had 20 complete reference error phrases in truncated descriptions.
+There were zero uncertain marker records, unmatched ends, overlaps, phase
+crossings, skipped records or reported writer and peer caps. For each of the
+332 fields, Home plus the idle increment matched the pre-action count, and
+that count plus the UI increment matched the final value.
+
+The initial errors recurred without any observed 503. Waiting at Home did
+not prevent an additional failed registration during the Settings window.
+The matching process observations show active communication, with both
+directions in seven of the eight failure windows. The trace is emitted after
+enqueue, so the absence of one direction within a window does not establish
+a lost message. The two processes can exchange unrelated messages. The test
+did not inspect IPC payloads or infer a transaction ID.
+
+### Combined interpretation of these six installations
+
+Five planned manual forms opened and one control stayed at Home. Across
+the three comparisons there were 20 successful starts, 20 explicit
+`-43004` ends reported by `akd`, and zero explicit successful ends.
+The writer and phase checks retained 14 failure intervals. The six remaining
+ends came from the activation comparison with incomplete previews.
+All 149 bootstrap replies observed for `akd` looking up `adid` carried at
+least one descriptor. The traces also contained 40 direct zero-result
+FairPlayIOKit matches issued by `adid` and 54 key-creation errors reported
+by `akd`. Only 20 key error records occurred inside start/end windows.
+Counting every key error as a separate sign-in attempt would overstate
+the failures.
+
+The evidence supports two unresolved compatibility issues. The earlier
+isolated test failed to create the requested protected key, and the
+registration service repeatedly found no matching IOKit provider. Apple
+[documents the hardware requirement for the requested Secure Enclave key](https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave).
+These observations do not establish which requirement was decisive for
+each failed end. No test submitted a password, challenged a second factor,
+or confirmed an authenticated session. The diagnostic flags remain opt-in,
+and the phone build was left unchanged.
