@@ -25,6 +25,8 @@
 #include <ctime>
 #include <utility>
 
+#include "auth_parent.h"
+#include "auth_storage.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "bsd_aio.h"
@@ -271,6 +273,12 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
                                    (lflags & O_NONBLOCK) != 0));
   int fd = open_with_lock(host_path, lflags, narrow ? (want | 0600) : want, dflags);
   Sys result = host(fd);
+  if (result.err == d::ENOENT_ && auth_storage::active()) {
+    const int saved = errno;
+    const char* state = auth_storage::parent_state(host_path, path::root());
+    auth_trace::event(auth_trace::Stage::Storage, 0, result.err, 0, state);
+    errno = saved;
+  }
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);

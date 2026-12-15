@@ -2,6 +2,7 @@
 
 #include "trap.h"
 #include "auth_trace.h"
+#include "auth_storage.h"
 #include "darwin.h"
 
 #include <atomic>
@@ -26,6 +27,10 @@ namespace {
 void trace_auth_bsd(int n, const uint64_t* a, const Sys& r) {
   if (!auth_trace::active()) return;
   using S = auth_trace::Stage;
+  if (auth_storage::active()) {
+    if (const char* label = auth_storage::label(n, a))
+      auth_trace::event(S::Storage, 0, r.err, 0, label);
+  }
   using namespace gen;
   switch (n) {
     case B_connect: case B_connect_nocancel: case B_connectx:

@@ -71,6 +71,13 @@ jobs:
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
             tests/host/auth_trace_test.cpp -o build/host/auth-trace-test
           build/host/auth-trace-test
+      - name: Check opt-in storage events and parent directory categories
+        run: |
+          set -euo pipefail
+          for unit in auth_storage auth_parent; do
+            c++ -std=c++20 -Wall -Wextra -Werror -O2 "tests/host/${unit}_test.cpp" -o "build/host/${unit}-test"
+            "build/host/${unit}-test"
+          done
       - name: Locking on open and deferred truncation
         run: |
           set -euo pipefail

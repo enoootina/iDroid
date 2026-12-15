@@ -79,11 +79,11 @@ inline const char* dependency(const void* data, size_t size) {
 }
 
 enum class Stage : unsigned {
-  Start, Exit, Bootstrap, Peer, IpcError, Connect, SocketError, Necp, SignatureError, IpcProbe, Count
+  Start, Exit, Bootstrap, Peer, IpcError, Connect, SocketError, Necp, SignatureError, IpcProbe, Storage, Count
 };
 inline constexpr const char* kStages[] = {
   "start", "exit", "bootstrap", "peer", "ipc-error", "connect",
-  "socket-error", "necp", "signature-error", "ipc-probe"
+  "socket-error", "necp", "signature-error", "ipc-probe", "storage"
 };
 static_assert(sizeof(kStages)/sizeof(*kStages) == static_cast<unsigned>(Stage::Count));
 inline std::atomic<const char*> g_role{nullptr};
