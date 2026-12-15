@@ -10,7 +10,7 @@ import time
 ROOT = Path("build/test-guest/hosted27")
 BOOT = ROOT / "boot.txt"
 NAMES = ("launchd SpringBoard Preferences configd networkd mDNSResponder trustd securityd secd "
-         "accountsd akd adid apsd authkituiservice identityservicesd cloudd bird amsaccountsd "
+         "accountsd akd adid apsd followupd appleidsetupd authkituiservice identityservicesd cloudd bird amsaccountsd "
          "appstored fairplayd mobileactivationd lockdownd containermanagerd").split()
 ISSUES = {
     "crash": rb"\b(?:crashed|crash|corpse|segfault|sigabrt|sigsegv|exc_bad_access|exc_crash)\b",
@@ -25,7 +25,7 @@ LABELS = set("about settings general model serial name number coverage storage s
 
 
 def summary(data):
-    lines = data.splitlines()
+    lines = [line for line in data.splitlines() if b"oneios-jobs:" not in line and b"oneios-enable-jobs=" not in line]
     result = {}
     for name in NAMES:
         pattern = re.compile(rb"(?<![a-zA-Z0-9_])" + name.encode() + rb"(?![a-zA-Z0-9_])", re.I)

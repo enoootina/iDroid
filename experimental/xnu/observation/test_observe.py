@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import unittest
+from policy import selected
 from observe import summary, unavailable, page
 
 
@@ -13,6 +14,13 @@ class Filter(unittest.TestCase):
         self.assertTrue(unavailable("N/A\n"))
         for raw in ("", "noise", "na", "N/A extra"):
             self.assertFalse(unavailable(raw))
+
+    def test_defaults(self):
+        plan = {"disable_jobs":["com.apple.adid", "com.apple.appleidsetupd", "com.apple.test"],
+                "force_enabled":["com.apple.adid"]}
+        self.assertEqual(selected(plan), ["appleidsetupd"])
+        self.assertEqual(summary(b"oneios-jobs: com.apple.adid: test"), {})
+        self.assertEqual(summary(b"oneios-enable-jobs=com.apple.adid"), {})
 
     def test_ui(self):
         context = [("about",(50,100,26)),("model",(91,240,26)),("serial",(91,300,26))]

@@ -31,6 +31,7 @@ prepare)
     done
     cp "$base/link/wifi_setup.py" "$base/observation/observe.py" experimental/xnu/host/
     /usr/bin/python3 -B experimental/xnu/host/observe.py prepare
+    python3 -B "$base/observation/policy.py" stage
     javac --release 17 -cp /usr/share/java/com.android.json.jar -d build/classes build/check/src/*.java
     JDK=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")
     C=build/adapter/app/src/main/cpp
@@ -44,10 +45,12 @@ image)
         phase "$stage"
     done
     echo "$kc  $GUEST/hosted27/image/kernel.kc" | sha256sum -c
+    python3 -B "$base/observation/policy.py" confirm
     ;;
 sample)
     echo "$kc  $GUEST/hosted27/image/kernel.kc" | sha256sum -c
     phase boot || result=$?
+    python3 -B "$base/observation/policy.py" evidence || result=1
     /usr/bin/python3 -B experimental/xnu/host/observe.py report
     exit "${result:-0}"
     ;;

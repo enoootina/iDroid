@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: NetFix XNU 0.4 read-only Settings observations
+name: NetFix XNU 0.4 isolated service comparison
 on:
   push:
     branches: [netfix-xnu-diagnostics]
@@ -39,10 +39,10 @@ jobs:
       - name: Check observation filters and match published APK inputs
         working-directory: build/control
         run: bash ../../experimental/xnu/observation/observe.sh prepare
-      - name: Stage a disposable guest and match the original kernel hash
+      - name: Match the kernel and check actual launch exclusions before testing
         working-directory: build/control
         run: bash ../../experimental/xnu/observation/observe.sh image
-      - name: Check About, Wi-Fi and the empty form without credentials
+      - name: Check on-demand migration in a fresh guest without credentials
         working-directory: build/control
         run: bash ../../experimental/xnu/observation/observe.sh sample
       - name: Discard the guest, frames, private output and inputs
