@@ -71,6 +71,7 @@ public final class XnuRuntime extends Service {
         }
         if (started || !ACTIVE.compareAndSet(false,true)) return START_NOT_STICKY;
         started = true;
+        cancel.set(false);
         conflict = screen = false;
         lastPhase = "";
         update("Проверка совместимости",-1);

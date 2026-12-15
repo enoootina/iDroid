@@ -23,6 +23,9 @@ python3 -B experimental/xnu/package.py "$1"
 "$BT/aapt2" link -I "$JAR" --manifest "$A/AndroidManifest.xml" --java "$O/gen" \
     --version-name "0.1-$(git rev-parse --short HEAD)" --version-code 1 -o "$O/base.apk" "$O/res.zip"
 javac --release 17 -cp "$JAR" -d "$O/classes" $(find "$A/src" "$O/src" "$O/gen" -name '*.java')
+mkdir -p "$O/tests"
+javac --release 17 -cp "$O/classes:$JAR" -d "$O/tests" experimental/xnu/tests/SessionTest.java
+java -cp "$O/classes:$O/tests:$JAR" com.asoft.ios.SessionTest
 "$BT/d8" --lib "$JAR" --min-api 33 --output "$O/dex" $(find "$O/classes" -name '*.class')
 (cd "$O/dex" && zip -q -j ../base.apk classes*.dex)
 if [ "${2:-}" = java-only ]; then exit; fi
