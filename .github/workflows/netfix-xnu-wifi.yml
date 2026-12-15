@@ -19,7 +19,7 @@ jobs:
   package:
     if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-driver'
     runs-on: ubuntu-24.04
-    timeout-minutes: 22
+    timeout-minutes: 28
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,8 +55,26 @@ jobs:
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.0.0"
           fi
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
-      - name: Compile the Android interface and run the local checks
-        run: bash scripts/build-xnu.sh "$(find build/base -name NetFix-Next-675c5f2.apk -type f)" java-only
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: 16935952757
+          run-id: 49656620018
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: build/phone
+      - name: Require the audited phone kit and build the separate Android app
+        run: |
+          set -euo pipefail
+          cd build/phone
+          echo 'c550adab3c25d9f843aa2f11e606d2cf94a92b715ca9e78ac962ad6359c4988b  netfix-phone.tar' | sha256sum -c
+          echo '7e310e0c522a3b7e6f7bb58a1088b07716b9572ed17f06c553f0aa8561b17d6f  hosted27.json' | sha256sum -c
+          cd ../..
+          bash scripts/build-xnu.sh "$(find build/base -name NetFix-Next-675c5f2.apk -type f)"
+          cp build/verified/NetFix-XNU.apk .
+          unzip -p NetFix-XNU.apk assets/setup/netfix-phone.tar | cmp - build/phone/netfix-phone.tar
+          unzip -p NetFix-XNU.apk assets/setup/hosted27.json | cmp - build/phone/hosted27.json
+          unzip -p NetFix-XNU.apk assets/xnulicenses/xnu.macho.build.json | cmp - build/phone/notices/xnu.macho.build.json
+          tar -xOf build/phone/netfix-phone.tar kernel/xnu.macho | sha256sum | grep -F 'a85a9e7015af876a180d669ed6b4a81ad1aa2f8b8b3ac135e21f80f6be2da6a3'
       - uses: actions/checkout@v7
         with:
           ref: 9ccb1ab6c1b877b55d9d70485e4d90d5defaef3a
@@ -71,6 +89,8 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           host = Path("experimental/xnu/host")
+          ui = host/"ui_test.py"
+          ui.write_text(ui.read_text().replace('PKG = "dev.enoootina.netfix.xnu"','PKG = "dev.enoootina.netfix.xnu.wifi"'))
           runtime = host/"viewer_fixture/XnuRuntime.java"
           runtime.write_text(runtime.read_text().replace("    static boolean only2D()", """
               static String networkState() { return "ASoftware · DHCP OK · 100"; }
@@ -124,8 +144,36 @@ jobs:
           sleep 25
           adb -s emulator-5554 shell input keyevent 82
           sleep 5
+          python3 experimental/xnu/host/ui_test.py
           /usr/bin/python3 experimental/xnu/host/viewer_test.py || {
             adb -s emulator-5554 logcat -d -b crash | tail -36
             adb -s emulator-5554 logcat -d -s hosted NetFixFixture | tail -40
             exit 1
           }
+      - uses: actions/upload-artifact@v7
+        with:
+          path: |
+            build/verified/NetFix-XNU.apk
+            build/verified/NetFix-XNU.apk.sha256
+          name: NetFix-XNU-WiFi-0.4
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+  arm64:
+    needs: package
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: NetFix-XNU-WiFi-0.4
+      - name: Verify the two binaries from the final package
+        run: |
+          set -euo pipefail
+          sha256sum -c NetFix-XNU.apk.sha256
+          unzip -q NetFix-XNU.apk 'lib/arm64-v8a/libxnuhost.so' 'lib/arm64-v8a/libikernel.so'
+          cd lib/arm64-v8a
+          echo '24372a1f5dea3794e97d3d5cd7ee42a9f9ecccab3dcef9e42e25ef999ab7ccf6  libxnuhost.so' | sha256sum -c
+          chmod 755 libikernel.so libxnuhost.so
+          readelf -h libikernel.so | grep AArch64
+          timeout 45 ./libxnuhost.so --selftest
