@@ -15,6 +15,7 @@
 
 #include "battery.h"
 #include "acm_audit.h"
+#include "fp_service_lab.h"
 #include "acm_context_bridge.h"
 #include "darwin.h"
 #include "gpu.h"
@@ -51,6 +52,9 @@ void usage() {
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] "
           "[--audit-acm | --experimental-acm-context] "
+#ifdef IDROID_IOKIT_LAB
+          "[--lab-account-io registry|read-only] "
+#endif
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -104,6 +108,11 @@ int main(int argc, char** argv) {
   int i = 1;
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+#ifdef IDROID_IOKIT_LAB
+    else if (!strcmp(argv[i], "--lab-account-io")) {
+      if (i + 1 >= argc || !fp_lab::select(argv[++i])) return 2;
+    }
+#endif
     else if (!strcmp(argv[i], "--audit-acm")) acm_audit::enabled = true;
     else if (!strcmp(argv[i], "--experimental-acm-context")) acm_context_bridge::enabled = true;
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
@@ -169,6 +178,11 @@ int main(int argc, char** argv) {
     return 2;
   }
   if (!root || i >= argc) usage();
+#ifdef IDROID_IOKIT_LAB
+  if (fp_lab::mode != fp_lab::Mode::Off &&
+      (acm_audit::enabled || acm_context_bridge::enabled || !scratch || strcmp(argv[i], "/sbin/launchd")))
+    return 2;
+#endif
   envs[nenv] = nullptr;
   const char* program = argv[i];
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);

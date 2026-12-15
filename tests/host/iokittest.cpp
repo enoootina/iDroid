@@ -25,6 +25,7 @@
 #include "../../kernel/acm_audit.h"
 #include "../../kernel/acm_context_bridge.h"
 #include "../../kernel/commpage.h"
+#include "../../kernel/fp_service_lab.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
 #include "../../kernel/identity.h"
@@ -1024,6 +1025,94 @@ static void check_shared_cursor(const char*) {
   expect("all other callers see end", cursor.end.load(), kWorkers - 1);
 }
 
+#ifdef IDROID_IOKIT_LAB
+static void check_lab_service(const char* root, bool client) {
+  using K = mig::Kobj;
+  expect("lab refuses unknown mode", fp_lab::select("invalid"), 0);
+  expect("lab explicit mode", fp_lab::select(client ? "read-only" : "registry"), 1);
+  expect("lab forbids second mode", fp_lab::select("registry"), 0);
+  fp_lab::init();
+  FILE* capture = capture_log(root);
+  if (!capture) return;
+  auth_trace::start("/usr/libexec/adid", 1);
+  g_log_mask = static_cast<uint32_t>(Log::kAuthOrigin);
+  std::vector<uint32_t> ports;
+  std::string payload, open;
+  put32(open, 0);
+  expect("lab enumerate family", ask(2881, 0, matching_request(fp_lab::kFamily, true),
+                                      nullptr, K::kIoMain, &ports), 0);
+  if (ports.size() != 1 || ports[0] < 0x4000) { ++failures; fclose(capture); return; }
+  const auto iter = ports.front() - 0x4000;
+  expect("lab consume service", ask(2802, iter, "", nullptr, K::kIoIterator, &ports), 0);
+  if (ports.size() != 1 || ports[0] < 0x4000) { ++failures; fclose(capture); return; }
+  const auto service = ports.front();
+  const auto node = service - 0x4000;
+  expect("lab exactly one service", ask(2802, iter, "", nullptr, K::kIoIterator), kNoDevice);
+  expect("lab concrete class", ask(2800, node, "", &payload), 0);
+  expect("lab own class name", payload.size() > 8 && payload.find(fp_lab::kClass) == 8, 1);
+  std::string property;
+  putCStr(property, "iDroidProtectedOperations");
+  put32(property, 32);
+  expect("lab read capabilities", ask(2812, node, property, &payload), 0);
+  expect("lab protected capabilities disabled", payload.size() >= 7 && payload.substr(4, 2) == "No", 1);
+  expect("lab read-only properties", ask(2828, node, ""), kIOReturnUnsupported);
+  expect("lab invalid open shape", ask(2862, node, "", nullptr, K::kIoObject, &ports), kBadArgument);
+  expect("lab invalid open no port", ports.empty(), 1);
+  std::string other;
+  put32(other, 123);
+  expect("lab unknown type", ask(2862, node, other, nullptr, K::kIoObject, &ports), kIOReturnUnsupported);
+  expect("lab unknown type no port", ports.empty(), 1);
+  const auto status = ask(2862, node, open, &payload, K::kIoObject, &ports);
+  if (!client) {
+    expect("lab enumeration only", status, kIOReturnUnsupported);
+    expect("lab no connection advertised", ports.empty() && payload.empty(), 1);
+  } else {
+    expect("lab metadata open", status, 0);
+    if (ports.size() != 1 || ports[0] < 0x8000) { ++failures; fclose(capture); return; }
+    const auto port = ports[0];
+    const uint64_t id = connection_data(port);
+    expect("lab independent routing", fp_lab::routed(id) && !acm_context_bridge::is_connection(id)
+           && !(id & gpu::kEventPortTag), 1);
+    expect("lab client reference", ask(2817, id, "", nullptr, K::kIoConnect, &ports), 0);
+    expect("lab same service", ports.size() == 1 && ports[0] == service, 1);
+    expect("lab client class", ask(2800, id, "", &payload, K::kIoConnect), 0);
+    expect("lab own client name", payload.size() > 8 && payload.find(fp_lab::kClient) == 8, 1);
+    for (uint32_t method : {2865u, 2866u, 2821u, 2863u, 2867u, 2899u}) {
+      expect("lab unavailable operation", ask(method, id, "NEVER_COPY_TEST_BODY", &payload,
+             K::kIoConnect, &ports), kIOReturnUnsupported);
+      expect("lab no data or descriptor", payload.empty() && ports.empty(), 1);
+    }
+    uint64_t trap[8] = {port, 0};
+    expect("lab denies direct traps", static_cast<int32_t>(iokit::user_client_trap(trap)), kIOReturnUnsupported);
+    expect("lab close", ask(2816, id, "", nullptr, K::kIoConnect), 0);
+    expect("lab closed reference", ask(2817, id, "", nullptr, K::kIoConnect, &ports), kBadArgument);
+    expect("lab closed no port", ports.empty(), 1);
+    expect("lab repeated close", ask(2816, id, "", nullptr, K::kIoConnect), kBadArgument);
+    expect("lab reopen", ask(2862, node, open, nullptr, K::kIoObject, &ports), 0);
+    if (ports.size() == 1) {
+      auto second = connection_data(ports[0]);
+      fp_lab::last_right(id);
+      expect("lab new generation survives old close", second != id && fp_lab::handles->contains(second), 1);
+      fp_lab::last_right(second);
+      expect("lab last right released", !fp_lab::handles->contains(second), 1);
+    } else ++failures;
+    std::vector<uint64_t> all;
+    for (unsigned i = 0; i < fp_lab::kCapacity; ++i) all.push_back(fp_lab::handles->acquire());
+    expect("lab finite capacity", all.back() && !fp_lab::handles->acquire(), 1);
+    expect("lab fails closed when full", ask(2862, node, open, &payload, K::kIoObject, &ports),
+           kIOReturnNoResources);
+    expect("lab full returns nothing", payload.empty() && ports.empty(), 1);
+    for (auto live : all) fp_lab::last_right(live);
+  }
+  const auto logs = captured_log(capture);
+  expect("lab only fixed categories", logs.find("NEVER_COPY_TEST_BODY") == std::string::npos &&
+         logs.find(fp_lab::kFamily) == std::string::npos && logs.find("event=fp_publish ") != std::string::npos, 1);
+  if (client) expect("lab method rejected marker", logs.find("event=fp_method_denied ") != std::string::npos, 1);
+  close(kLogFd);
+  fclose(capture);
+}
+#endif
+
 static void run_child(const char* label, void (*check)(const char*), const char* root) {
   fflush(stdout);
   const pid_t child = fork();
@@ -1089,6 +1178,11 @@ int main() {
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({service,
+#ifdef IDROID_IOKIT_LAB
+          Val::dictOf({{"name", Val("IOResources")}, {"class", Val("IOResources")},
+              {"chain", Val::arrOf({Val("IOResources"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+              {"id", Val(5)}, {"planes", Val(1)}, {"props", Val::dictOf({})}, {"children", Val::arrOf({})}}),
+#endif
           Val::dictOf({{"name", Val("AppleKeyStore")}, {"class", Val("AppleKeyStore")},
               {"chain", Val::arrOf({Val("AppleKeyStore"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
               {"id", Val(3)}, {"planes", Val(1)}, {"props", Val::dictOf({})}, {"children", Val::arrOf({})}}),
@@ -1111,6 +1205,11 @@ int main() {
   path::set_root(root);
 
   expect("ACM modes default OFF", !acm_audit::enabled && !acm_context_bridge::enabled, 1);
+#ifdef IDROID_IOKIT_LAB
+  expect("lab off by default", fp_lab::mode == fp_lab::Mode::Off && fp_lab::handles == nullptr, 1);
+  run_child("lab enumeration", [](const char* r){ check_lab_service(r, false); }, root);
+  run_child("lab read-only", [](const char* r){ check_lab_service(r, true); }, root);
+#endif
   run_child("parallel first registry load", check_parallel_registry, root);
   run_child("shared iterator cursor", check_shared_cursor, root);
   run_child("audit probe child", check_acm_probe, root);

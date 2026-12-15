@@ -19,6 +19,7 @@
 
 #include "commpage.h"
 #include "gpu.h"
+#include "fp_service_lab.h"
 #include "iosurface.h"
 #include "lock.h"
 #include "log.h"
@@ -658,6 +659,9 @@ void drop_send(uint32_t id) {
         if (g_gone_surfaces) g_gone_surfaces->push(sid);
         else iosurface::port_gone(sid);
       }
+#ifdef IDROID_IOKIT_LAB
+      if (p.kobj == mig::Kobj::kIoConnect && p.alive) fp_lab::last_right(p.kobj_data);
+#endif
       // A shared event's port of the GPU's: its name goes with it.
       if (p.kobj == mig::Kobj::kIoConnect && p.alive && (p.kobj_data & gpu::kEventPortTag))
         gpu::event_port_gone(p.kobj_data & ~gpu::kEventPortTag);

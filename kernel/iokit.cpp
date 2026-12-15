@@ -29,6 +29,7 @@
 #include "acm_context_bridge.h"
 #include "auth_trace.h"
 #include "commpage.h"
+#include "fp_service_lab.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "iosurface.h"
@@ -478,6 +479,15 @@ int g_battery = -1;  // the power source (kernel/battery.h)
 std::atomic<bool> g_loaded{false};
 Lock g_load_lock;
 int g_acm_node = -1;
+#ifdef IDROID_IOKIT_LAB
+int g_fp_lab_node = -1;
+void lab_event(auth_origin::Event event) {
+  if (!auth_origin::enabled()) return;
+  const char* role = auth_trace::active();
+  if (role && std::string_view(role) == "adid")
+    auth_origin::record(auth_origin::Channel::Adapter, event);
+}
+#endif
 
 bool acm_audit_record() {
   return g_acm_audit_budget && g_acm_audit_budget->take();
@@ -764,6 +774,52 @@ void add_acm_audit() {
   g_nodes.push_back(std::move(n));
 }
 
+#ifdef IDROID_IOKIT_LAB
+// The concrete class, properties and connection name always identify iDroid.
+// No capability to authenticate a device is advertised. The family string
+// lets the normal enumerator select this opt-in experiment on its own.
+void add_fp_lab() {
+  using namespace fp_lab;
+  if (mode == Mode::Off || acm_audit::enabled || acm_context_bridge::enabled) return;
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    const auto& n = g_nodes[i];
+    if (conforms(n, kFamily) || n.name == kFamily || n.name == kClass || n.cls == kClass) return;
+    if (n.cls == "IOResources" && (n.planes & 1)) {
+      if (parent >= 0) return;
+      parent = static_cast<int>(i);
+    }
+    if (n.id > top) top = n.id;
+  }
+  if (parent < 0 || top == UINT64_MAX || (mode == Mode::ReadOnly && !handles)) return;
+  auto text = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  Value no;
+  no.t = Value::kBool;
+  no.b = false;
+  Node n;
+  n.name = n.cls = kClass;
+  n.chain = {kClass, kFamily, "IOService", "IORegistryEntry", "OSObject"};
+  n.planes = 1;
+  n.parent = parent;
+  n.id = top + 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", text(kClass)}, {"IOProviderClass", text("IOResources")},
+                  {"iDroidMode", text(mode == Mode::Registry ? "registry" : "read-only")},
+                  {"iDroidProtectedOperations", no}, {"iDroidDeviceIdentity", no}};
+  if (mode == Mode::ReadOnly) n.props.dict.emplace_back("IOUserClientClass", text(kClient));
+  g_fp_lab_node = static_cast<int>(g_nodes.size());
+  g_nodes[parent].children.push_back(g_fp_lab_node);
+  g_nodes.push_back(std::move(n));
+  lab_event(auth_origin::Event::FpPublish);
+}
+#endif
+
 Value make_num(uint64_t n, uint32_t bits = 64) {
   Value v;
   v.t = Value::kNumber;
@@ -893,6 +949,9 @@ void load() {
   add_smc();
   add_haptics();
   add_acm_audit();
+#ifdef IDROID_IOKIT_LAB
+  add_fp_lab();
+#endif
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -1548,6 +1607,9 @@ void reset_after_fork() {
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
     new (&g_nodes) std::vector<Node>();
     g_dt_root = g_battery = g_acm_node = -1;
+#ifdef IDROID_IOKIT_LAB
+    g_fp_lab_node = -1;
+#endif
   }
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
@@ -2443,6 +2505,12 @@ uint64_t user_client_trap(const uint64_t* a) {
   uint64_t data = 0;
   if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != Kobj::kIoConnect)
     return auth_io_trap_result(a[1], kIOReturnBadArgument);
+#ifdef IDROID_IOKIT_LAB
+  if (fp_lab::routed(data)) {
+    lab_event(auth_origin::Event::FpTrapDenied);
+    return static_cast<uint32_t>(kIOReturnUnsupported);
+  }
+#endif
   if (acm_context_bridge::is_connection(data)) {
     if (acm_audit_record())
       logf("%s trap host_pid=%d index=%llu status=unsupported",
@@ -2459,10 +2527,84 @@ uint64_t user_client_trap(const uint64_t* a) {
   return static_cast<uint32_t>(kIOReturnUnsupported);
 }
 
+#ifdef IDROID_IOKIT_LAB
+// Handle this class before generic dispatch. A connection is only a reference
+// back to the public registry entry. Never read or log method bodies, selectors,
+// out-of-line memory or private properties. Unknown operations always fail.
+static bool lab_request(Kobj kind, int node, const Request& rq, ReplySpec& out) {
+  using E = auth_origin::Event;
+  using namespace fp_lab;
+  if (kind == Kobj::kIoConnect && routed(rq.kobj_data)) {
+    if (mode != Mode::ReadOnly || g_fp_lab_node < 0 || !handles || !handles->contains(rq.kobj_data)) {
+      lab_event(E::FpStale);
+      out.ret = kIOReturnBadArgument;
+    } else if (rq.id == 2816) {
+      if (handles->release(rq.kobj_data)) lab_event(E::FpClose);
+      else { lab_event(E::FpStale); out.ret = kIOReturnBadArgument; }
+    } else if (rq.id == 2817) {
+      const auto service = object_port(g_fp_lab_node);
+      if (service) {
+        out.ports.push_back(service);
+        lab_event(E::FpGetService);
+      } else out.ret = kIOReturnNoResources;
+    } else if (rq.id == 2800) {
+      out.cstr(kClient, sizeof(kClient));
+      lab_event(E::FpRead);
+    } else {
+      lab_event(rq.id == 2865 || rq.id == 2866 ? E::FpMethodDenied : E::FpOtherDenied);
+      out.ret = kIOReturnUnsupported;
+    }
+    return true;
+  }
+  if (node < 0 || node != g_fp_lab_node) return false;
+  if (rq.id == 2862) {
+    if (!rq.data || rq.data_size < sizeof(uint32_t)) {
+      out.ret = kIOReturnBadArgument;
+      lab_event(E::FpOpenDenied);
+      return true;
+    }
+    uint32_t type;
+    memcpy(&type, rq.data, sizeof type);
+    if (mode != Mode::ReadOnly || !handles || type != 0) {
+      out.ret = kIOReturnUnsupported;
+      lab_event(E::FpOpenDenied);
+      return true;
+    }
+    const auto id = handles->acquire();
+    const auto port = id ? ipc::kobject_port(Kobj::kIoConnect, id) : 0;
+    if (!port) {
+      if (id) handles->release(id);
+      out.ret = kIOReturnNoResources;
+      lab_event(E::FpExhausted);
+      return true;
+    }
+    out.ports.push_back(port);
+    out.u32(0);  // IOServiceOpen returned a live, read-only handle.
+    lab_event(E::FpOpen);
+    return true;
+  }
+  switch (rq.id) {
+    // Defer public read-only operations to the ordinary registry.
+    case 2800: case 2801: case 2805: case 2811: case 2812: case 2813: case 2814:
+    case 2826: case 2829: case 2831: case 2833: case 2844: case 2855: case 2856:
+    case 2871: case 2878: case 2879: case 2882: case 2888: case 2889:
+      lab_event(E::FpRead);
+      return false;
+    default:
+      lab_event(E::FpOtherDenied);
+      out.ret = kIOReturnUnsupported;
+      return true;
+  }
+}
+#endif
+
 bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   load();
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
+#ifdef IDROID_IOKIT_LAB
+  if (lab_request(kind, node, rq, out)) return true;
+#endif
   Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
   Iterator* const iter = kind == Kobj::kIoIterator ? g_iters.at(rq.kobj_data) : nullptr;
   if (kind == Kobj::kIoConnect && acm_context_bridge::is_connection(rq.kobj_data)) {
@@ -3382,6 +3524,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
 }
 
 void init() {
+#ifdef IDROID_IOKIT_LAB
+  fp_lab::init();
+#endif
   g_latest_motion = shm::make<LatestMotion>();
   // Before fork: the hard log bound applies to the entire boot, not each process.
   if (acm_audit::enabled != acm_context_bridge::enabled)
