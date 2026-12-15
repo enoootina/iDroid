@@ -109,12 +109,12 @@ jobs:
           done
       - name: Build isolated diagnostic ikernel
         env:
-          CXXFLAGS: -DIDROID_IOKIT_LAB=1
+          IDROID_IOKIT_LAB: "1"
         run: |
           set -euo pipefail
           scripts/build.sh
-          grep -Fq -- '-DIDROID_IOKIT_LAB=1' build/android/build.ninja
-          grep -aFq -- '--lab-account-io' build/android/ikernel
+          grep -Fq -- '-DIDROID_IOKIT_LAB=1' build/android/build.ninja || { echo 'Lab definition missing'; exit 1; }
+          LC_ALL=C grep -aFq -- '--lab-account-io' build/android/ikernel || { echo 'Lab flag missing'; exit 1; }
       - name: Record source and binary digest
         run: |
           set -euo pipefail

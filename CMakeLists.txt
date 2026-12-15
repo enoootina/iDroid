@@ -50,5 +50,10 @@ add_executable(ikernel
   kernel/threads.cpp
   kernel/kevent.cpp
 )
+# The registry experiment exists only in an explicitly requested lab build.
+# Read at configure time. A normal reconfigure removes the definition.
+if("$ENV{IDROID_IOKIT_LAB}" STREQUAL "1")
+  target_compile_definitions(ikernel PRIVATE IDROID_IOKIT_LAB=1)
+endif()
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
