@@ -5,7 +5,9 @@
 // Darwin arm64 LP64 public interfaces (stdlib.h, unistd.h, stdio.h,
 // sys/fcntl.h and sys/errno.h). Flag and errno values from XNU bsd/sys/
 // {fcntl,errno}.h, also in kernel/darwin.h. EWOULDBLOCK aliases EAGAIN.
-extern int mkstemp(char *), open(const char *, ...), close(int), unlink(const char *);
+// On Darwin arm64 the fixed flags parameter goes in w1. Only the optional
+// creation mode belongs in the variadic stack arguments.
+extern int mkstemp(char *), open(const char *, int, ...), close(int), unlink(const char *);
 extern long read(int, void *, unsigned long), write(int, const void *, unsigned long);
 extern long long lseek(int, long long, int);
 extern int *__error(void);
@@ -39,7 +41,12 @@ static int netfix_test_locks(void) {
     for (int i = 0; i < 2; ++i) {
         stage = i ? "single" : "both";
         writer = open(path, contender);
-        if (writer >= 0) goto done;
+        // Distinguish an unexpected descriptor from missing errno (0) or
+        // a different Darwin errno (>0) without emitting a descriptor value.
+        if (writer >= 0) {
+            code = -1;
+            goto done;
+        }
         code = *__error();
         if (code != would_block) goto done;
         code = 0;

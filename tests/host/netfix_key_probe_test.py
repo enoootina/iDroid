@@ -15,6 +15,9 @@ script = Path(__file__).resolve().parents[2] / "scripts/netfix-key-probe.py"
 spec = importlib.util.spec_from_file_location("netfix_key", script)
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
+ui_spec = importlib.util.spec_from_file_location("netfix_ui", script.with_name("netfix_settings_ui.py"))
+ui = importlib.util.module_from_spec(ui_spec)
+ui_spec.loader.exec_module(ui)
 
 OK = b"""NETFIX_KEY READY
 NETFIX_KEY BEGIN mode=software_default
@@ -30,11 +33,59 @@ NETFIX_KEY DONE
 
 
 class Comparison(unittest.TestCase):
+    def test_explicit_mode(self):
+        self.assertEqual(probe.acm_flags("normal"), [])
+        self.assertEqual(probe.acm_flags("empty-context"), ["--experimental-acm-context"])
+        for invalid in ("", "off", "--experimental-acm-context"):
+            with self.assertRaises(ValueError):
+                probe.acm_flags(invalid)
+
+    def test_ui_order(self):
+        for first in (["wifi"], []):
+            step = "entry"
+            for screen in first + ["settings", "account_options", "manual_form"]:
+                self.assertIsNone(ui.transition(step, "unknown"))
+                step = ui.transition(step, screen)
+                self.assertIsNotNone(step)
+                self.assertIsNone(ui.transition(step, screen))
+            self.assertEqual(step, "done")
+        for screen in ("account_options", "manual_form"):
+            self.assertIsNone(ui.transition("entry", screen))
+        self.assertIsNone(ui.transition("account_options", "manual_form"))
+
+    def test_only_recognized_taps(self):
+        with tempfile.TemporaryDirectory() as work, redirect_stdout(io.StringIO()):
+            boot = Mock()
+            boot.open_wifi_settings.return_value = "REQUEST_SENT"
+            boot.kernel_processes.return_value = {1: "Preferences"}
+            boot.write_png.side_effect = lambda path, *args: path.touch()
+            panel = Mock()
+            frame = (1170, 2532, 0, b"", 0, 0)
+            panel.snapshot.side_effect = [(frame, True, True, i, 1, None) for i in range(9)]
+            screens = [("unknown", None), ("settings", (500, 530)), ("settings", (500, 530)),
+                       ("account_options", (610, 1900)), ("manual_form", None)]
+            with patch.object(ui, "recognize", side_effect=screens), patch.object(ui.time, "sleep"):
+                self.assertTrue(ui.reach_form(boot, panel, None, Path(work)))
+            self.assertEqual([call.args for call in panel.tap.call_args_list],
+                             [((500, 530), 1), ((610, 1900), 1)])
+
     def test_complete(self):
         results = probe.parse(b"ignored\n"+OK)
         self.assertEqual([r[0] for r in results], list(probe.MODES))
         self.assertEqual([r[4] for r in results], ["no", "no", "yes", "yes"])
         self.assertTrue(all(r[1:4] == ("ok", "none", 0) for r in results))
+
+    def test_components_are_not_authentication(self):
+        c = probe.Counters(io.BytesIO(b"AUTH_TRACE role=akd target=hsa capped=0\n"))
+        c.run()
+        self.assertEqual(c.errors["hsa_lookup"], 1)
+        self.assertFalse(probe.blocking_error(c.errors))
+        for line in (b"SecKeyCreateRandomKey -26276", b"SecKeyCreateRandomKey -26275",
+                     b"LAContext.externalizedContext failed", b"ADIProvisioningEnd -43004",
+                     b"AKAnisetteError -8004", b"AKAuthenticationError -7010"):
+            c = probe.Counters(io.BytesIO(line))
+            c.run()
+            self.assertTrue(probe.blocking_error(c.errors))
 
     def test_refused(self):
         failed = OK.replace(b"stage=ok domain=none code=0 token=yes",

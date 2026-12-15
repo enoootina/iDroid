@@ -16,6 +16,14 @@ on:
       - scripts/netfix-key-build.py
       - tests/host/netfix_key_probe_test.py
   workflow_dispatch:
+    inputs:
+      acm_mode:
+        description: Use the normal boot path or explicitly enable the empty context experiment
+        type: choice
+        default: normal
+        options:
+          - normal
+          - empty-context
 
 permissions:
   contents: read
@@ -30,8 +38,10 @@ env:
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
-  # pass. The mode controls both the reviewed source paths and the kernel flag.
+  # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
+  # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
+  SETTINGS_ACM_MODE: ${{ inputs.acm_mode || 'normal' }}
   ACM_KERNEL_ARTIFACT_ID: '16834936982'
   ACM_KERNEL_RUN_ID: '49443272128'
   ACM_KERNEL_ZIP_SIZE: '8054284'

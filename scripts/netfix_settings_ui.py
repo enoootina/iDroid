@@ -79,6 +79,19 @@ def settings_panel(boot, port):
     return SettingsPanel(port)
 
 
+def transition(expected, screen):
+    """The quick action can arrive at either the Settings root or Wi-Fi."""
+    if expected == "entry" and screen == "wifi":
+        return "settings"
+    if expected in ("entry", "settings") and screen == "settings":
+        return "account_options"
+    if expected == screen == "account_options":
+        return "manual_form"
+    if expected == screen == "manual_form":
+        return "done"
+    return None
+
+
 def reach_form(boot, panel, kernel, work):
     end = time.monotonic() + 28
     while time.monotonic() < end:
@@ -93,10 +106,10 @@ def reach_form(boot, panel, kernel, work):
         print("NETFIX_SETTINGS open=unavailable")
         return False
 
-    expected = ("wifi", "settings", "account_options", "manual_form")
-    step = 0
+    expected = "entry"
     started = time.monotonic()
     last = -1
+    screen, inspected, preferences = "none", 0, False
     with tempfile.TemporaryDirectory(dir=work) as private:
         shot = Path(private) / "screen.png"
         while time.monotonic() - started < 115:
@@ -104,7 +117,8 @@ def reach_form(boot, panel, kernel, work):
             frame, on, connected, count, connections, error = panel.snapshot()
             if error or not on or not connected or not frame or last == count:
                 continue
-            if "Preferences" not in boot.kernel_processes(kernel).values():
+            preferences = "Preferences" in boot.kernel_processes(kernel).values()
+            if not preferences:
                 continue
             w, h, _, rgba, _, _ = frame
             if (w, h) != (1170, 2532):
@@ -114,14 +128,21 @@ def reach_form(boot, panel, kernel, work):
             boot.write_png(shot, w, h, rgba)
             screen, target = recognize(shot)
             shot.unlink()
-            if screen != expected[step]:
+            inspected += 1
+            following = transition(expected, screen)
+            if following is None:
                 continue
             print(f"NETFIX_SETTINGS screen={screen}")
-            if screen == "manual_form":
+            if following == "done":
                 return True
             if not panel.tap(target, connections):
+                print("NETFIX_SETTINGS panel_changed=1")
                 return False
-            step += 1
+            expected = following
             time.sleep(2)
-    print(f"NETFIX_SETTINGS waiting_for={expected[step]} timeout=1")
+    _, on, connected, count, _, error = panel.snapshot()
+    preferences = "Preferences" in boot.kernel_processes(kernel).values()
+    print(f"NETFIX_SETTINGS waiting_for={expected} timeout=1 last={screen} "
+          f"inspected={inspected} frames={count} connected={int(connected)} on={int(bool(on))} "
+          f"preferences={int(preferences)} panel_error={int(bool(error))}")
     return False

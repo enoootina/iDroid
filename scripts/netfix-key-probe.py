@@ -30,6 +30,14 @@ DONE = b"NETFIX_KEY DONE"
 PORT = 27042
 
 
+def acm_flags(mode):
+    if mode == "normal":
+        return []
+    if mode == "empty-context":
+        return ["--experimental-acm-context"]
+    raise ValueError("unreviewed mode")
+
+
 def parse(data):
     """Emit only complete, strictly typed fields. Never return arbitrary guest text."""
     lines = [line for line in data.splitlines() if line.startswith(b'NETFIX_KEY')]
@@ -114,14 +122,22 @@ def register(root, probe, digest):
 CHECKS = {
     "key_decode": (b"SecKeyCreateRandomKey", b"-26275"),
     "key_context": (b"SecKeyCreateRandomKey", b"-26276"),
+    "acm_creation_failed": (b"ACMContextCreate failed",),
+    "context_export_failed": (b"LAContext.externalizedContext failed",),
     "reference": (b"Failed to create reference key",),
     "adi": (b"ADIProvisioningEnd", b"-43004"),
     "anisette": (b"AKAnisetteError", b"-8004"),
+    "auth_mode_failed": (b"AKAuthenticationError", b"-7010"),
     "service_absent": (b"com_apple_driver_FairPlayIOKit", b"-> 0"),
     "missing_chip": (b"Failed to get ChipID",),
     "ctk_invalid_type": (b"Unexpected aks_key_type",),
     "hsa_lookup": (b"AUTH_TRACE role=", b"target=hsa "),
 }
+
+
+def blocking_error(counts):
+    return any(counts[k] for k in ("adi", "anisette", "reference", "key_context", "key_decode",
+                                    "auth_mode_failed", "acm_creation_failed", "context_export_failed"))
 
 
 def service_installed(root):
@@ -150,6 +166,9 @@ def auxiliary(data):
         "HSA": rb"NETFIX_HSA RESULT status=(ok|failed) stage=(ok|symbols|bootstrap|lookup) code=(-?[0-9]{1,10})",
     }
     valid = data.splitlines().count(b"NETFIX_AUX DONE") == 1
+    stages = [m[1].decode() for line in data.splitlines()
+              if (m := re.fullmatch(rb"NETFIX_STEP (symbols|bootstrap|lookup|release)", line))]
+    print(f"NETFIX_HSA last_step={stages[-1] if stages else 'none'} finished={int(valid)}")
     for name, pattern in patterns.items():
         lines = [line for line in data.splitlines() if line.startswith(("NETFIX_" + name).encode())]
         match = re.fullmatch(pattern, lines[0]) if len(lines) == 1 else None
@@ -208,7 +227,7 @@ def prepare(root, source):
     return home
 
 
-def compare(proc, kernel, home, status, trigger, counters):
+def compare(proc, kernel, home, status, trigger, counters, trace_aks=False):
     started = time.monotonic()
     report_at = 0
     ready_at = None
@@ -235,6 +254,9 @@ def compare(proc, kernel, home, status, trigger, counters):
     else:
         raise TimeoutError("guest readiness")
     print(f"NETFIX_KEY HOME_READY securityd={int(service)} command=1 boot_seconds={int(elapsed)}")
+    print("NETFIX_SETTINGS before_probes", *(f"{k}={v}" for k, v in counters.errors.copy().items()))
+    if not trace_aks:
+        print("NETFIX_KEY AKS43_UNSUPPORTED trace=disabled")
     # Leave all four cases in one process. Separating the release windows
     # prevents one call from being counted in two cases. Other services can
     # still be active, so the counts are temporal and not caller attribution.
@@ -263,8 +285,9 @@ def compare(proc, kernel, home, status, trigger, counters):
             print(f"NETFIX_KEY INCOMPLETE mode={mode}")
             raise TimeoutError("incomplete command")
         time.sleep(.5)
-        print(f"NETFIX_KEY AKS43_UNSUPPORTED mode={mode} idle={before-quiet} "
-              f"interval={counters.unsupported-before} input132_interval={counters.shape132-initial132}")
+        if trace_aks:
+            print(f"NETFIX_KEY AKS43_UNSUPPORTED mode={mode} idle={before-quiet} "
+                  f"interval={counters.unsupported-before} input132_interval={counters.shape132-initial132}")
     if results is None:
         raise RuntimeError("missing final result")
     for mode, stage, domain, code, token in results:
@@ -273,6 +296,8 @@ def compare(proc, kernel, home, status, trigger, counters):
 
 
 def main():
+    flags = acm_flags(os.environ["SETTINGS_ACM_MODE"])
+    print(f"NETFIX_SETTINGS experimental_acm={int(bool(flags))}")
     ws = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
     work, source = ws / "work/runtime", ws / "source"
     if work.resolve() != work or source.resolve() != source:
@@ -293,18 +318,21 @@ def main():
         proc = subprocess.Popen([str(kernel), "--root", str(root), "--panel-port", str(PORT),
                                  "--log", "missing,load,trap", "--only", "akd,adid,ctkd,mobileactivationd",
                                  "--guest-env", "OS_ACTIVITY_DT_MODE=1",
-                                 "--experimental-acm-context", "/sbin/launchd"],
+                                 *flags, "/sbin/launchd"],
                                 cwd=work, env=boot.child_environment(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             counters = Counters(proc.stdout)
             counters.start()
             panel.start()
-            keys_ok = compare(proc, kernel, home, status, trigger, counters)
+            keys_ok = compare(proc, kernel, home, status, trigger, counters, trace_aks=bool(flags))
             deadline = time.monotonic() + 18
             while b"NETFIX_AUX DONE" not in read_status(status).splitlines() and time.monotonic() < deadline:
                 time.sleep(.25)
-            services_ok = auxiliary(read_status(status))
+            early_status = read_status(status)
+            if b"NETFIX_AUX DONE" not in early_status.splitlines():
+                print("NETFIX_HSA pending=1 probe_live=" +
+                      str(int("netfix_key_prob" in boot.kernel_processes(kernel).values())))
             before = counters.errors.copy()
             before_aks = counters.unsupported
             print("NETFIX_SETTINGS preflight", *(f"{k}={v}" for k, v in before.items()))
@@ -312,12 +340,20 @@ def main():
             time.sleep(14)
             after = counters.errors.copy()
             active = set(boot.kernel_processes(kernel).values())
-            print("NETFIX_SETTINGS during_ui", *(f"{k}={after[k] - before[k]}" for k in CHECKS),
-                  f"aks43={counters.unsupported-before_aks}")
+            services_ok = auxiliary(read_status(status))
+            delta = {k: after[k] - before[k] for k in CHECKS}
+            print("NETFIX_SETTINGS during_ui", *(f"{k}={v}" for k, v in delta.items()),
+                  f"aks43={counters.unsupported-before_aks if flags else 'disabled'}")
             print(f"NETFIX_SETTINGS form={int(form)} provider={int(retained)} checks={int(services_ok)} "
                   f"keys={int(keys_ok)} ctkd={int('ctkd' in active)} imagent={int('imagent' in active)} "
                   "signin=NOT_RUN")
-            passed = keys_ok and retained and services_ok and form
+            # Report component checks independently. A visible form can coexist
+            # with a failed provisioning attempt. Do not mask that failure.
+            blockers = blocking_error(after)
+            print(f"NETFIX_SETTINGS components_ok={int(retained and services_ok)} form_reached={int(form)} "
+                  f"all_keys_ok={int(keys_ok)} observed_errors_during_ui={int(blocking_error(delta))} "
+                  f"observed_errors_total={int(blockers)}")
+            passed = keys_ok and retained and services_ok and form and not blockers
         finally:
             panel.stop_event.set()
             remaining = boot.stop_kernel(kernel, proc)
