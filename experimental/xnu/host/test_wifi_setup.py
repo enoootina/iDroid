@@ -12,11 +12,20 @@ class NetworkTest(unittest.TestCase):
     event = b'wifi: user: the guest joined "ASoftware" (open, no key given)'
 
     def test_fresh_events(self):
-        data = self.event+b"\nwifi: user: DHCP: ACK\n, DNS: 34 queries, 29 answers"
-        self.assertEqual(stats(data),(1,1,34,29))
+        data = self.event+b"\nwifi: user: DHCP: ACK of guest\n, DNS: 34 queries, 29 answers"
+        self.assertEqual(stats(data),(1,1,1,34,29,None))
         data += b"\nwifi: user: the guest left the network"
-        self.assertEqual(stats(data),(0,0,0,0))
-        self.assertEqual(stats(data+self.event),(1,0,0,0))
+        self.assertEqual(stats(data),(0,0,0,0,0,None))
+        self.assertEqual(stats(data+self.event),(1,0,0,0,0,None))
+
+    def test_lease_and_quality(self):
+        data = self.event + b"\nwifi: user: DHCP: iOS sends DISCOVER"
+        self.assertEqual(stats(data)[2],0)
+        data += b"\nONEIOS WIFI: en0 link quality 100\nwifi: user: DHCP: ACK of guest"
+        self.assertEqual(stats(data)[2:],(1,0,0,100))
+        data += b"\nwifi: user: DHCP: NAK of guest"
+        self.assertEqual(stats(data)[2],0)
+        self.assertIsNone(stats(self.event+b"ONEIOS WIFI: en0 link quality 1000")[5])
 
     def test_name_and_location(self):
         self.assertEqual(view(self.ap,*self.size),("network",(190,610)))

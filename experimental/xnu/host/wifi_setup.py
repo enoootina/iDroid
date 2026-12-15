@@ -12,16 +12,24 @@ def stats(data):
     start = data.rfind(b'wifi: user: the guest joined "ASoftware"')
     joined = start >= 0 and start > data.rfind(b"wifi: user: the guest left the network")
     active = data[start:] if joined else b""
+    # Match the ACK sent to this guest only. A DISCOVER or another
+    # station's packet is insufficient. Addresses never enter the report.
+    ack = active.rfind(b"wifi: user: DHCP: ACK of ")
+    invalid = max(active.rfind(b"wifi: user: DHCP: NAK of "),
+                  active.rfind(b"wifi: user: DHCP: iOS sends RELEASE"))
+    lease = int(ack > invalid)
     dns = re.findall(rb', DNS: (\d{1,15}) queries, (\d{1,15}) answers', active)
     queries, replies = map(int, dns[-1]) if dns else (0, 0)
-    return int(joined), active.count(b"wifi: user: DHCP:"), queries, replies
+    quality = re.findall(rb'ONEIOS WIFI: en0 link quality (-2|-1|20|50|100)\b', active)
+    lqm = int(quality[-1]) if quality else None
+    return int(joined), active.count(b"wifi: user: DHCP:"), lease, queries, replies, lqm
 
 
 def status():
-    joined, dhcp, queries, replies = stats(BOOT.read_bytes())
-    print("XNU_WIFI joined=%d dhcp_messages=%d dns_queries=%d dns_answers=%d" %
-          (joined, dhcp, queries, replies))
-    return joined, dhcp
+    joined, dhcp, lease, queries, replies, lqm = stats(BOOT.read_bytes())
+    print("XNU_WIFI joined=%d dhcp_messages=%d lease=%d dns_queries=%d dns_answers=%d quality=%s" %
+          (joined, dhcp, lease, queries, replies, lqm if lqm is not None else "unreported"))
+    return joined, lease
 
 
 def view(items, w, h):
@@ -56,13 +64,13 @@ def locate(frame, recognize):
 def connect(read, recognize, tap, back, probe=status):
     expected = "settings"
     for attempt in range(24):
-        joined, dhcp = probe()
+        joined, lease = probe()
         frame = read()
         stage, target = locate(frame, recognize)
         print("XNU_WIFI expected=%s visible=%s" % (expected, stage))
         if stage == "dialog":
             raise RuntimeError("unexpected network dialog")
-        if expected in {"settings","return"} and stage == "settings" and joined and dhcp:
+        if expected in {"settings","return"} and stage == "settings" and joined and lease:
             return
         if expected == "settings" and stage == "settings" and not joined:
             tap(target)
@@ -70,7 +78,7 @@ def connect(read, recognize, tap, back, probe=status):
         elif expected == "network" and stage == "network" and not joined:
             tap(target)
             expected = "lease"
-        elif expected in {"network","lease"} and joined and dhcp and stage in {"network","wifi"}:
+        elif expected in {"network","lease"} and joined and lease and stage in {"network","wifi"}:
             back()
             expected = "return"
         else:

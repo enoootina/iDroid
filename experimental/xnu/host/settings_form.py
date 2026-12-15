@@ -8,7 +8,7 @@ from time import sleep
 from PIL import ImageChops
 
 LABELS = set("settings apple account sign manually device another email phone number continue "
-             "airplane bluetooth cellular wifi battery general loading unable unavailable failed verification error cancel account forgotten nearby".split())
+             "airplane bluetooth cellular wifi battery general loading unable unavailable failed verification error cancel account forgotten forgot nearby family child icloud services create".split())
 
 
 def route(detections, width, height):
@@ -17,7 +17,7 @@ def route(detections, width, height):
         if word in LABELS and 0 < x < width and 0 < y < height and h > 0:
             words.setdefault(word, []).append((x, y, h))
 
-    def pair(left, right, low, high):
+    def pair(left, right, low, high, passive=False):
         # Distinguish the Apple Account row from descriptive text below it.
         hits = []
         for x, y, h in words.get(right, []):
@@ -25,10 +25,19 @@ def route(detections, width, height):
                     0 < x-a < width*.35 and abs(y-b) <= max(h, c)*.65
                     for a, b, c in words.get(left, [])):
                 hits.append((x, y))
+        # A field name can occur in the explanation AND the field. Only
+        # a read-only observation may match both. Taps still require uniqueness.
+        if passive and hits:
+            return min(hits,key=lambda p:p[1])
         return hits[0] if len(hits) == 1 else None
 
-    field = pair("email", "phone", .15, .87)
+    field = pair("email", "phone", .15, .87, passive=True)
     if field and any(y > field[1] for x,y,h in words.get("continue", [])):
+        return "manual_form", None
+    # On a narrow display the keyboard can hide Continue. Confirm the
+    # specific alternative controls below the field and the account title.
+    if field and pair("apple", "account", .08, .51, passive=True) and any(
+            y > field[1] for tag in ("forgot","forgotten") for x,y,h in words.get(tag, [])):
         return "manual_form", None
     if ("email" in words or "phone" in words) and "continue" in words:
         return "unknown", None
@@ -49,9 +58,11 @@ def identify(image, recognize, expected):
     best = ("unknown", None)
     rank = {"unknown": 0, "settings": 1, "account_options": 2, "manual_form": 3}
     seen = set()
+    observed = []
     for mode in (0, 2, 3, 1, 4):
         found = list(recognize(image, mode))
         seen.update(word for word, _ in found)
+        observed.extend(found)
         match = route(found, *image.size)
         if rank[match[0]] > rank[best[0]]:
             best = match
@@ -61,6 +72,13 @@ def identify(image, recognize, expected):
         return "offline", None
     if seen & {"unable", "unavailable", "failed", "error"}:
         return "error", None
+    if expected == "manual_form" and best[0] == "unknown":
+        # All detections come from the same frame. Never tap a composite.
+        if route(observed, *image.size)[0] == "manual_form":
+            return "manual_form", None
+        print("XNU_FORM_HINT title=%d email=%d phone=%d continue_label=%d recovery=%d family=%d" %
+              ({"apple","account"} <= seen, "email" in seen, "phone" in seen,
+               "continue" in seen, bool({"forgotten","forgot"} & seen), {"family","child"} <= seen))
     if best[0] == "settings" and seen & {"manually", "continue", "cancel", "nearby", "forgotten"}:
         return "obscured", None
     return best
@@ -85,7 +103,7 @@ def compare_layers(before, after):
 def verify_form(read, recognize, tap):
     expected = "settings"
     previous = None
-    for attempt in range(18):
+    for attempt in range(12):
         image = read()
         stage, target = identify(image, recognize, expected)
         delta = -1

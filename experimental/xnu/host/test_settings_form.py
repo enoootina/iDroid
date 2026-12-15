@@ -29,6 +29,17 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(identify(self,lambda img,m:self.top+line(850,"unable"),"settings"),
                          ("error",None))
 
+    def test_repeated_field_and_keyboard(self):
+        title = line(400,"apple","account")
+        field = line(550,"email","or","phone")
+        self.assertEqual(route(field+self.form,*self.size),("manual_form",None))
+        self.assertEqual(route(title+field+line(850,"forgot"),*self.size),("manual_form",None))
+        self.assertEqual(route(field+line(850,"forgot"),*self.size),("unknown",None))
+        layered = lambda img,mode: field if mode == 0 else line(850,"continue")
+        self.assertEqual(identify(self,layered,"manual_form"),("manual_form",None))
+        self.assertEqual(identify(self,lambda img,mode:self.form+line(400,"connect","internet"),"manual_form"),
+                         ("offline",None))
+
     def test_dim_and_panel(self):
         source = Image.linear_gradient("L").resize((96,128))
         dim = source.point(lambda p:p*.6)
