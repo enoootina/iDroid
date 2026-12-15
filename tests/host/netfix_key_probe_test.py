@@ -174,7 +174,12 @@ class Comparison(unittest.TestCase):
                 now[0] += delay
                 released = sum(probe.gate(go, m).exists() for m in probe.MODES)
                 end = len(lines) if released == len(probe.MODES) else 1 + 2 * released
-                status.write_bytes(b"".join(lines[:end]))
+                sample = bytearray()
+                for line in lines[:end]:
+                    if line.startswith(b"NETFIX_KEY RESULT "):
+                        sample += b"NETFIX_CAUSE " + line.split()[2] + b" domain=none code=0\n"
+                    sample += line
+                status.write_bytes(sample)
             proc = Mock()
             proc.poll.return_value = None
             counters = probe.Counters(io.BytesIO())
@@ -182,9 +187,11 @@ class Comparison(unittest.TestCase):
             with (patch.object(probe.time, "sleep", advance),
                   patch.object(probe.time, "monotonic", lambda: now[0]),
                   patch.object(probe.boot, "kernel_processes", return_value={1:"launchd", 2:"securityd"}),
+                  patch.dict(probe.os.environ, KEY_COMPARISON="app"),
                   redirect_stdout(output)):
                 self.assertFalse(probe.compare(proc, None, home, status, go, counters))
             self.assertEqual(output.getvalue().count("NETFIX_KEY RESULT"), 5)
+            self.assertEqual(output.getvalue().count("NETFIX_CAUSE mode="), 5)
             self.assertIn("mode=enclave_acl stage=ok", output.getvalue())
             self.assertIn("mode=software_after stage=ok", output.getvalue())
 
