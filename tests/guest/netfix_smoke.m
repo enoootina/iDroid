@@ -354,13 +354,29 @@ static void webkit_spin(void) {
 // A public landing page may require a real gesture before it creates an auth frame.
 @interface NetFixReadyProbe : NetFixWebProbe <WKScriptMessageHandler>
 @property(nonatomic) unsigned observed;
+@property(nonatomic) NSTimeInterval widgetBegan;
+@property(nonatomic) unsigned frameCount;
 @end
 @implementation NetFixReadyProbe
 - (void)userContentController:(WKUserContentController *)controller
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
     if(![message.body isKindOfClass:NSNumber.class]) return;
+    if([message.name isEqualToString:@"frameBits"]) {
+        unsigned v=[message.body unsignedIntValue];
+        unsigned h=v>>20;
+        if(h>3 || self.frameCount>=96) return;
+        self.frameCount++;
+        const char *names[]={"icloud","idmsa","appleid","account"};
+        if((v&8u) && !self.widgetBegan) self.widgetBegan=NSProcessInfo.processInfo.systemUptime;
+        printf("NETFIX_ICLOUD_FRAME host=%s top=%d hidden=%d complete=%d input=%d widget=%d form=%d width=%d scripts=%d alert=%d csp=%d script_fail=%d error=%d frame_load=%d load=%d raf=%d timer=%d ms=%lld\n",
+            names[h],!!(v&(1u<<19)),!!(v&1u),!!(v&2u),!!(v&4u),!!(v&8u),!!(v&16u),!!(v&32u),!!(v&64u),!!(v&128u),
+            !!(v&256u),!!(v&512u),!!(v&1024u),!!(v&2048u),!!(v&4096u),!!(v&8192u),!!(v&16384u),
+            (long long)((NSProcessInfo.processInfo.systemUptime-self.began)*1000));
+        return;
+    }
     unsigned bits=[message.body unsignedIntValue] & 262143u;
+    if((bits&64u) && !self.widgetBegan) self.widgetBegan=NSProcessInfo.processInfo.systemUptime;
     if(bits & ~self.observed) {
         self.observed |= bits;
         printf("NETFIX_ICLOUD_DOM seen=%u elapsed_ms=%lld\n",self.observed,
@@ -378,6 +394,31 @@ static int icloud_readiness(void) {
     WKUserContentController *controller=config.userContentController;
     WKContentWorld *world=WKContentWorld.defaultClientWorld;
     [controller addScriptMessageHandler:probe contentWorld:world name:@"readyBits"];
+    [controller addScriptMessageHandler:probe contentWorld:world name:@"frameBits"];
+    NSString *frameSource=
+        @"(()=>{"
+        "if(location.protocol!=='https:')return;"
+        "const host=['www.icloud.com','idmsa.apple.com','appleid.apple.com','account.apple.com'].indexOf(location.hostname);"
+        "if(host<0)return;"
+        "let prev=-1,flags=0;"
+        "const report=()=>{"
+        "const root=document.documentElement;"
+        "const b=flags|(document.hidden?1:0)|(document.readyState==='complete'?2:0)|(document.querySelector('input:not([type=hidden])')?4:0)|(document.querySelector('.auth-widget-container iframe')?8:0)|(document.querySelector('form')?16:0)|(root && root.clientWidth>0?32:0)|(document.querySelector('script')?64:0)|(document.querySelector('[role=alert]')?128:0);"
+        "if(b!==prev){prev=b;window.webkit.messageHandlers.frameBits.postMessage((host<<20)|(self===top?1<<19:0)|b);}"
+        "};"
+        "function mark(bit){flags|=bit;report();}"
+        "addEventListener('securitypolicyviolation',()=>mark(256));"
+        "addEventListener('error',e=>mark(e.target && e.target.tagName==='SCRIPT'?512:1024),true);"
+        "addEventListener('load',e=>{if(e.target && e.target.tagName==='IFRAME')mark(2048);},true);"
+        "addEventListener('load',()=>mark(4096));"
+        "document.addEventListener('visibilitychange',report);"
+        "requestAnimationFrame(()=>mark(8192));"
+        "setTimeout(()=>mark(16384),1000);"
+        "[250,2000,5000,15000,30000,50000,60000].forEach(t=>setTimeout(report,t));"
+        "report();"
+        "})()";
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:frameSource
+        injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:world]];
     NSString *source=
         @"(()=>{"
         "if(location.protocol!=='https:')return;"
@@ -389,7 +430,7 @@ static int icloud_readiness(void) {
         "const visible=e=>layout(e)&&enabled(e);"
         "const any=q=>Array.from(document.querySelectorAll(q)).some(visible);"
         "function inspect(){"
-        "let bits=(self===top?1:0)|(auth?2:0);"
+        "let bits=(self===top?1:0)|((location.hostname==='idmsa.apple.com' && self!==top)?2:0);"
         "const user='input#account_name_text_field,input[autocomplete=username],input[type=email]';"
         "const inputs=Array.from(document.querySelectorAll(user));"
         "if(inputs.length)bits|=4096;"
@@ -422,17 +463,22 @@ static int icloud_readiness(void) {
         "const observer=new MutationObserver(inspect);"
         "observer.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['class','style','disabled','readonly','aria-disabled']});"
         "inspect();"
-        "const timer=setInterval(()=>{n++;inspect();if(n>=80 || (prev&4)){observer.disconnect();clearInterval(timer);}},500);"
+        "const timer=setInterval(()=>{n++;inspect();if(n>=185 || (prev&4)){observer.disconnect();clearInterval(timer);}},500);"
         "})()";
     [controller addUserScript:[[WKUserScript alloc] initWithSource:source
         injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:NO inContentWorld:world]];
     WKWebView *view=[[WKWebView alloc] initWithFrame:CGRectMake(0,0,390,844) configuration:config];
     view.navigationDelegate=probe;
     WKNavigation *nav=[view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.icloud.com/"]]];
-    while(nav && !probe.failed && !(probe.observed&4u) &&
-          NSProcessInfo.processInfo.systemUptime-probe.began<45) webkit_spin();
+    printf("NETFIX_ICLOUD_VIEW window=%d main_thread=%d\n",view.window!=nil,NSThread.isMainThread);
+    while(nav && !probe.failed && !(probe.observed&4u)) {
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(now-probe.began>=90 || (probe.widgetBegan && now-probe.widgetBegan>=65)) break;
+        webkit_spin();
+    }
     [view stopLoading];
     view.navigationDelegate=nil;
+    [controller removeScriptMessageHandlerForName:@"frameBits" contentWorld:world];
     [controller removeScriptMessageHandlerForName:@"readyBits" contentWorld:world];
     printf("NETFIX_ICLOUD_READY accepted=%d finished=%d failed=%d error=%ld main_seen=%d idmsa_seen=%d username_seen=%d button_seen=%d landing_click=%d landing_seen=%d frame_seen=%d hidden_seen=%d timer_seen=%d control_seen=%d unsupported_seen=%d input_seen=%d username_dom=%d control_layout=%d child_layout=%d disabled=%d root_path=%d foreground=%d submitted=0\n",
            nav!=nil,probe.finished,probe.failed,(long)probe.errorCode,
