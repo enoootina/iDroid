@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Credential-free comparison of two public Security API paths on one disposable guest.
-name: NetFix native P-256 comparison
+name: NetFix native P-256 comparison (LLVM)
 
 on:
   push:
-    branches: [netfix-key-probe]
+    branches: [netfix-key-portable]
     paths:
       - .github/workflows/netfix-key-probe.yml
       - scripts/netfix-key-probe.py
       - scripts/netfix-verify-runtime-pins.py
-      - tests/probes/netfix_key_probe.m
+      - tests/probes/netfix_key_probe.c
+      - scripts/netfix-key-build.py
       - tests/host/netfix_key_probe_test.py
   workflow_dispatch:
 
@@ -18,7 +19,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-key-probe-${{ github.ref }}
+  group: netfix-key-portable-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -37,8 +38,8 @@ env:
 
 jobs:
   keyprobe:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-key-probe'
-    runs-on: macos-26
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-key-portable'
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       sha256: ${{ steps.build.outputs.sha256 }}
@@ -47,17 +48,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build a standalone iPhoneOS guest command
+      - name: Build the independent C probe with LLVM for iOS
         id: build
         run: |
           set -euo pipefail
-          xcrun --sdk iphoneos --show-sdk-version
-          mkdir -p build
-          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -fobjc-arc \
-            -framework Foundation -framework Security tests/probes/netfix_key_probe.m -o build/netfix_key_probe
-          codesign -f -s - --identifier dev.netfix.ci.keyprobe build/netfix_key_probe
-          codesign --verify --strict build/netfix_key_probe
-          sha256=$(shasum -a 256 build/netfix_key_probe | awk '{print $1}')
+          if ! command -v ld64.lld-18 || ! command -v clang-18; then
+            sudo apt-get -q update
+            sudo apt-get install -y --no-install-recommends lld-18 clang-18
+          fi
+          python3 scripts/netfix-key-build.py
+          sha256=$(sha256sum build/netfix_key_probe | awk '{print $1}')
           [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
           echo "artifact=key-probe-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
@@ -70,7 +70,7 @@ jobs:
 
   runtime:
     needs: keyprobe
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-key-probe'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-key-portable'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 38
     env:

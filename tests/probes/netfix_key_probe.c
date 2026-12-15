@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// C counterpart of netfix_key_probe.m for Linux LLVM. Public LP64 interface
+// declarations only. Apple Security (apple-oss-distributions/Security, db15acbe,
+// base/SecBase.h, keychain/headers/{SecAccessControl,SecKey,SecItem}.h) and
+// swiftlang/swift-corelibs-foundation, Sources/CoreFoundation/include/CF*.h.
+// The only implementations of these APIs are in the running guest frameworks.
+
+typedef const void *Ref;
+typedef unsigned char Boolean;
+typedef long Index;
+extern int puts(const char *), printf(const char *, ...), fflush(void *);
+extern int access(const char *, int);
+extern unsigned sleep(unsigned);
+extern Ref const kCFBooleanFalse, kCFErrorDomainOSStatus;
+struct CallbackTable;
+extern const struct CallbackTable kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks;
+extern Ref CFDictionaryCreate(Ref, const Ref *, const Ref *, Index, Ref, Ref);
+extern Ref CFDictionaryGetValue(Ref, Ref);
+extern Ref CFNumberCreate(Ref, Index, const void *);
+extern Ref CFDataCreate(Ref, const unsigned char *, Index);
+extern Ref CFErrorGetDomain(Ref);
+extern Index CFErrorGetCode(Ref);
+extern Boolean CFEqual(Ref, Ref);
+extern void CFRelease(Ref);
+
+extern Ref const kSecAttrIsPermanent, kSecAttrKeyType, kSecAttrKeyTypeECSECPrimeRandom;
+extern Ref const kSecAttrKeySizeInBits, kSecPrivateKeyAttrs, kSecPublicKeyAttrs;
+extern Ref const kSecAttrAccessibleWhenUnlockedThisDeviceOnly, kSecAttrAccessControl;
+extern Ref const kSecAttrTokenID, kSecAttrTokenIDSecureEnclave;
+extern Ref const kSecKeyAlgorithmECDSASignatureMessageX962SHA256;
+extern Ref SecAccessControlCreateWithFlags(Ref, Ref, unsigned long, Ref *);
+extern Ref SecKeyCreateRandomKey(Ref, Ref *);
+extern Ref SecKeyCopyAttributes(Ref);
+extern Ref SecKeyCopyPublicKey(Ref);
+extern Ref SecKeyCreateSignature(Ref, Ref, Ref, Ref *);
+extern Boolean SecKeyVerifySignature(Ref, Ref, Ref, Ref, Ref *);
+
+enum { kCFNumberSInt32Type = 3, kSecAccessControlPrivateKeyUsage = 1u << 30,
+       errSecVerifyFailed = -67808 };
+
+static Ref dict(const Ref *keys, const Ref *values, Index count) {
+    return CFDictionaryCreate(0, keys, values, count, &kCFTypeDictionaryKeyCallBacks,
+                              &kCFTypeDictionaryValueCallBacks);
+}
+
+static int exercise(int enclave) {
+    const char *mode = enclave ? "enclave" : "software";
+    const char *stage = "access", *token = "unknown", *domain = "none";
+    Ref error = 0, acl = 0, bits = 0, priv = 0, pub = 0, params = 0, key = 0;
+    Ref attrs = 0, verifyKey = 0, message = 0, changed = 0, signature = 0;
+    const Ref algorithm = kSecKeyAlgorithmECDSASignatureMessageX962SHA256;
+    int success = 0, size = 256;
+    long code = 0;
+    printf("NETFIX_KEY BEGIN mode=%s\n", mode);
+    fflush(0);
+
+    if (enclave) {
+        acl = SecAccessControlCreateWithFlags(0, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                              kSecAccessControlPrivateKeyUsage, &error);
+        if (!acl) goto done;
+    }
+    const Ref attrKeys[] = {kSecAttrIsPermanent, kSecAttrAccessControl};
+    const Ref attrValues[] = {kCFBooleanFalse, acl};
+    priv = dict(attrKeys, attrValues, enclave ? 2 : 1);
+    pub = dict(attrKeys, attrValues, 1);
+    bits = CFNumberCreate(0, kCFNumberSInt32Type, &size);
+    if (!priv || !pub || !bits) goto done;
+    const Ref keys[] = {kSecAttrKeyType, kSecAttrKeySizeInBits, kSecPrivateKeyAttrs,
+                        kSecPublicKeyAttrs, kSecAttrTokenID};
+    const Ref values[] = {kSecAttrKeyTypeECSECPrimeRandom, bits, priv, pub, kSecAttrTokenIDSecureEnclave};
+    params = dict(keys, values, enclave ? 5 : 4);
+    if (!params) goto done;
+    stage = "create";
+    key = SecKeyCreateRandomKey(params, &error);
+    if (!key) goto done;
+    stage = "attributes";
+    attrs = SecKeyCopyAttributes(key);
+    if (!attrs) goto done;
+    Ref attr = CFDictionaryGetValue(attrs, kSecAttrTokenID);
+    int matched = attr && CFEqual(attr, kSecAttrTokenIDSecureEnclave);
+    token = matched ? "yes" : (!attr && enclave ? "unknown" : "no");
+    if (enclave ? !matched : attr != 0) goto done;
+    stage = "public";
+    verifyKey = SecKeyCopyPublicKey(key);
+    if (!verifyKey) goto done;
+    stage = "sign";
+    static const unsigned char original[] = "netfix-key-0", different[] = "netfix-key-1";
+    message = CFDataCreate(0, original, sizeof(original)-1);
+    changed = CFDataCreate(0, different, sizeof(different)-1);
+    if (!message || !changed) goto done;
+    signature = SecKeyCreateSignature(key, algorithm, message, &error);
+    if (!signature) goto done;
+    stage = "verify";
+    if (!SecKeyVerifySignature(verifyKey, algorithm, message, signature, &error)) goto done;
+    stage = "negative";
+    if (SecKeyVerifySignature(verifyKey, algorithm, changed, signature, &error)) goto done;
+    if (!error || !CFEqual(CFErrorGetDomain(error), kCFErrorDomainOSStatus) ||
+        CFErrorGetCode(error) != errSecVerifyFailed) goto done;
+    CFRelease(error);
+    error = 0;
+    success = 1;
+    stage = "ok";
+done:
+    if (error) {
+        domain = CFEqual(CFErrorGetDomain(error), kCFErrorDomainOSStatus) ? "osstatus" : "other";
+        code = CFErrorGetCode(error);
+    }
+    printf("NETFIX_KEY RESULT mode=%s stage=%s domain=%s code=%ld token=%s\n",
+           mode, stage, domain, code, token);
+    fflush(0);
+    const Ref release[] = {error, signature, message, changed, verifyKey, attrs, key, params, priv, pub, bits, acl};
+    for (unsigned i = 0; i < sizeof(release)/sizeof(release[0]); ++i)
+        if (release[i]) CFRelease(release[i]);
+    return success;
+}
+
+int main(void) {
+    puts("NETFIX_KEY READY");
+    fflush(0);
+    for (int i = 0; access("/private/var/tmp/netfix-key-probe.go", 0) != 0; ++i) {
+        if (i >= 390) return 2;
+        sleep(1);
+    }
+    int software = exercise(0);
+    int enclave = exercise(1);
+    puts("NETFIX_KEY DONE");
+    fflush(0);
+    return software && enclave ? 0 : 1;
+}
