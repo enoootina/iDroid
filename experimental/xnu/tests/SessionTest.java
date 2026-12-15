@@ -17,6 +17,13 @@ public final class SessionTest {
         Path tmp=Files.createTempDirectory("netfix-modes");
         try {
             XnuSession x = new XnuSession(tmp.resolve("lib").toFile(),tmp.toFile());
+            VmTools vm = new VmTools(tmp.toFile(),"/usr/bin/true",Map.of(),
+                    name->{ throw new AssertionError("offline test accessed assets"); });
+            vm.checkHelper();
+            fails(()->new VmTools(tmp.toFile(),"/usr/bin/false",Map.of(),null).checkHelper());
+            fails(()->new VmTools(tmp.toFile(),tmp.resolve("missing").toString(),Map.of(),null).checkHelper());
+            require(!x.root.exists());
+            System.out.println("PASS offline helper success, helper failure, missing helper, no guest files");
             Path other=tmp.resolve("root/notice");
             Files.createDirectories(other.getParent());
             Files.writeString(other,"iKernel");

@@ -17,9 +17,13 @@ public final class DualActivity extends Activity {
     private LinearLayout body;
     private TextView message;
     private ProgressBar bar;
-    private Button normal, xnu, shutdown;
+    private Button normal, xnu, shutdown, check;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private boolean openWhenReady;
+    private boolean processCheckPending;
+    private static final String LIMIT_NOTE = "Android может остановить дочерние процессы iOS. " +
+        "Проверьте пункт «Отключить ограничения дочерних процессов» в параметрах разработчика. " +
+        "Приложение не меняет настройки телефона.";
 
     private int dp(int d) { return Math.round(d*getResources().getDisplayMetrics().density); }
     private TextView text(String value, int size, int color, int top) {
@@ -74,8 +78,12 @@ public final class DualActivity extends Activity {
             if (!XnuRuntime.busy()) startActivity(new Intent(this,MainActivity.class));
         });
         text("XNU   ·   iOS 27.0.1",23,MINT,25).setTypeface(Typeface.DEFAULT_BOLD);
-        text("Запуск ядра XNU внутри Android без root. Вход в Apple ID не подтверждён.",15,PAPER,6);
+        text("Запуск iOS без root. Вход в Apple ID не подтверждён.",15,PAPER,6);
         xnu=button("Подготовить XNU",MINT,v->startXnu());
+        check=button("Проверить без загрузки",0xffc7d7e9,v->{
+            openWhenReady=false;
+            XnuRuntime.checkOnly(this);
+        });
         message=text("",14,SUB,14);
         bar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100);
@@ -91,12 +99,36 @@ public final class DualActivity extends Activity {
     }
     private void startXnu() {
         if (XnuRuntime.hasScreen()) { openViewer(); return; }
-        if (XnuRuntime.busy()) return;
-        if (XnuRuntime.installed(this)) { begin(); return; }
+        if (XnuRuntime.busy() || processCheckPending) return;
+        processCheckPending=true;
+        new Thread(()->{
+            boolean limited=ModeLock.mayLimitChildren(getApplicationContext());
+            ui.post(()->{
+                processCheckPending=false;
+                if (!isFinishing() && !isDestroyed() && !XnuRuntime.busy()) confirm(limited);
+            });
+        },"xnu-process-check").start();
+    }
+    private void confirm(boolean limited) {
+        boolean installed=XnuRuntime.installed(this);
+        if (installed && !limited) { begin(); return; }
         String available = String.format(java.util.Locale.getDefault(),"%.1f",getFilesDir().getUsableSpace()/1e9);
-        new AlertDialog.Builder(this).setTitle("Подготовить iOS для XNU?")
-            .setMessage("Около 11,4 ГБ загрузки с серверов Apple и дополнительные файлы с GitHub. Для распаковки понадобится ещё место. Сейчас свободно " + available + " ГБ. Лучше подключить Wi-Fi и зарядку.\n\nДанные iKernel останутся на месте.")
-            .setNegativeButton("Отмена",null).setPositiveButton("Продолжить",(d,w)->begin()).show();
+        String setup=installed?"":"Загрузка с серверов Apple займёт около 11,4 ГБ, также понадобятся файлы с GitHub. " +
+                "Для первой установки ориентируйтесь на 25 ГБ свободного места. Сейчас доступно " +
+                available + " ГБ. Данные iKernel сохранятся.";
+        AlertDialog.Builder dialog=new AlertDialog.Builder(this)
+            .setTitle(installed?"Запустить XNU?":"Подготовить iOS для XNU?")
+            .setMessage(setup + (limited ? (installed ? "" : "\n\n") + LIMIT_NOTE : ""))
+            .setNegativeButton("Отмена",null).setPositiveButton("Продолжить",(d,w)->begin());
+        if (limited && Build.VERSION.SDK_INT >= 34) {
+            dialog.setNeutralButton("Параметры",(d,w)->{
+                try { startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)); }
+                catch (RuntimeException e) {
+                    Toast.makeText(this,"Откройте параметры разработчика вручную",Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+        dialog.show();
     }
     private void begin() {
         if (DownloadService.running()) { message.setText("Дождитесь загрузки iKernel."); return; }
@@ -116,13 +148,14 @@ public final class DualActivity extends Activity {
                 if (hosted) XnuRuntime.request(this,true);
                 else new Thread(()->{
                     ModeLock.stopIKernel(getApplicationContext());
-                    ui.post(()->{ if (!isFinishing() && !isDestroyed()) begin(); });
+                    ui.post(()->{ if (!isFinishing() && !isDestroyed()) startXnu(); });
                 },"stop-iKernel").start();
             }).show();
     }
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             boolean running=XnuRuntime.busy(), shown=XnuRuntime.hasScreen(), clash=XnuRuntime.conflict();
+            check.setVisibility(running?View.GONE:View.VISIBLE);
             normal.setEnabled(!running);
             normal.setAlpha(running?0.42f:1f);
             String label=shown?"Вернуться в iOS":running?"Подождите…":XnuRuntime.installed(DualActivity.this)?"Запустить XNU":"Подготовить XNU";

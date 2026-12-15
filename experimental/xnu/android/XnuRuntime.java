@@ -23,6 +23,7 @@ public final class XnuRuntime extends Service {
     private final AtomicBoolean cancel = new AtomicBoolean();
     private boolean started;
     private static final String STOP = "stop";
+    private static final String CHECK = "check";
     public static boolean busy() { return ACTIVE.get(); }
     public static boolean hasScreen() { return screen; }
     public static boolean conflict() { return conflict; }
@@ -33,7 +34,11 @@ public final class XnuRuntime extends Service {
         return new XnuSession(new File(c.getApplicationInfo().nativeLibraryDir), c.getFilesDir());
     }
     public static boolean installed(Context c) {
-        return new File(session(c).image,"manifest.json").isFile();
+        XnuSession x = session(c);
+        return new File(x.image,"manifest.json").isFile() && new File(x.data,"data.img").isFile();
+    }
+    public static void checkOnly(Context c) {
+        if (!busy()) c.startForegroundService(new Intent(c,XnuRuntime.class).setAction(CHECK));
     }
     public static void request(Context c, boolean stop) {
         Intent i = new Intent(c, XnuRuntime.class);
@@ -75,7 +80,8 @@ public final class XnuRuntime extends Service {
         conflict = screen = false;
         lastPhase = "";
         update("Проверка совместимости",-1);
-        new Thread(this::run,"NetFix-XNU").start();
+        boolean checkOnly = CHECK.equals(intent.getAction());
+        new Thread(() -> run(checkOnly),"NetFix-XNU").start();
         return START_NOT_STICKY;
     }
     @Override public void onDestroy() { cancel.set(true); super.onDestroy(); }
@@ -118,7 +124,11 @@ public final class XnuRuntime extends Service {
         public void log(String line) { /* Do not forward the guest log to Android. */ }
     };
 
-    private void run() {
+    private HostedDisplay.Plan displayPlan() {
+        return HostedDisplay.plan(HostedDisplay.AUTO, HostedDisplay.ZOOM_AUTO, true, HostedDisplay.panel(this));
+    }
+
+    private void run(boolean checkOnly) {
         boolean locked = false;
         int pid = -1;
         HostedOverlay overlay = null;
@@ -128,17 +138,41 @@ public final class XnuRuntime extends Service {
         XnuSession x = session(this);
         try {
             if (!(locked = ModeLock.reserve(this))) {
-                conflict = true;
+                conflict = !checkOnly;
                 end = "Завершите iKernel или дождитесь окончания его установки.";
                 return;
             }
             wake.acquire(60 * 60 * 1000L);
+            // Some x86 emulators also advertise ARM64 via binary translation.
+            // That is not native execution and the old self-test exited 139.
+            if (Build.SUPPORTED_ABIS.length == 0 || !"arm64-v8a".equals(Build.SUPPORTED_ABIS[0])
+                    || !"aarch64".equals(Os.uname().machine)) {
+                end = "Для XNU нужен процессор ARM64 с нативным исполнением. Загрузка не началась.";
+                return;
+            }
             x.check();
+            if (cancel.get()) return;
             ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
             getSystemService(ActivityManager.class).getMemoryInfo(info);
             if (info.totalMem < 6L << 30) throw new IOException("Недостаточно оперативной памяти");
-            if (!XnuSetup.complete(x.root)) {
-                XnuSetup.prepare(tools(x), reporter, cancel::get);
+            boolean readyImage = XnuSetup.complete(x.root);
+            if (checkOnly || !readyImage) {
+                update("Проверка инструментов установки",-1);
+                VmTools vm = tools(x);
+                vm.checkHelper();
+                if (cancel.get()) return;
+                if (checkOnly) {
+                    HostedDisplay.Plan plan = displayPlan();
+                    String limit = ModeLock.mayLimitChildren(this)
+                        ? "Android может ограничивать дочерние процессы. Проверьте параметры разработчика."
+                        : "Проверка iDroid не выявила ограничения процессов.";
+                    end = String.format(Locale.getDefault(),
+                            "Самотест XNU и запуск QEMU прошли. Прошивка не загружалась.%n" +
+                            "ОЗУ %.1f ГБ · свободно %.1f ГБ · кадр %d × %d%n%s",
+                            info.totalMem/1e9, x.root.getUsableSpace()/1e9, plan.frameW(), plan.frameH(), limit);
+                    return;
+                }
+                XnuSetup.prepare(vm, reporter, cancel::get);
             }
             if (cancel.get()) return;
             if (x.root.getUsableSpace() < 1024L*1024*1024) throw new IOException("Свободно менее 1 ГБ");
@@ -147,8 +181,7 @@ public final class XnuRuntime extends Service {
             overlay = HostedOverlay.start(this,x.session);
             int ram = info.totalMem >= 9L << 30 ? 4096 : 3072;
             List<String> cmd = x.command(ram);
-            for (String setting : HostedDisplay.plan(HostedDisplay.AUTO,HostedDisplay.DEFAULT_ZOOM,
-                    true,HostedDisplay.panel(this)).sets()) {
+            for (String setting : displayPlan().sets()) {
                 cmd.add("--set"); cmd.add(setting);
             }
             for (String setting : HostedNet.sets(this)) { cmd.add("--set"); cmd.add(setting); }
@@ -165,11 +198,13 @@ public final class XnuRuntime extends Service {
                     pid = -1;
                     throw new IOException("XNU завершился. Код " + exit);
                 }
-                if (!screen && ready.isFile() && new File(x.session,"display.sock").exists()) {
+                if (!screen && ready.isFile() && new File(x.session,"display.sock").exists()
+                        && new File(x.session,"input.sock").exists()) {
                     screen = true;
                     update("iOS запущена",-1);
                 }
-                if (!screen && SystemClock.elapsedRealtime()-t0>300000) throw new IOException("Нет первого кадра за 5 минут");
+                if (!screen && SystemClock.elapsedRealtime()-t0>300000)
+                    throw new IOException(ready.isFile() ? "Не подключены экран или ввод" : "Нет первого кадра за 5 минут");
                 if (x.root.getUsableSpace() < 512L*1024*1024) throw new IOException("Заканчивается место на диске");
                 Thread.sleep(500);
             }

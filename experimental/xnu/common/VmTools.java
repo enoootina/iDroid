@@ -42,6 +42,21 @@ final class VmTools {
         this.assets = assets;
     }
     InputStream asset(String name) throws IOException { return assets.open(name); }
+    // Load the packaged helper and its Android dependencies before downloading
+    // any firmware. Probe only the executable, without a guest or any disks.
+    void checkHelper() throws IOException, InterruptedException {
+        ProcessBuilder b = new ProcessBuilder(qemu, "--version").directory(root)
+            .redirectErrorStream(true).redirectOutput(new File(root, "helper-version.txt"));
+        b.environment().clear();
+        b.environment().putAll(env);
+        Process p = b.start();
+        try {
+            if (!p.waitFor(15,TimeUnit.SECONDS)) throw new IOException("QEMU не ответил за 15 секунд");
+            if (p.exitValue()!=0) throw new IOException("Не удалось запустить QEMU, код " + p.exitValue());
+        } finally {
+            if (p.isAlive()) p.destroyForcibly();
+        }
+    }
     void checkJob(File path) throws IOException {
         if (!path.getCanonicalPath().startsWith(root.getCanonicalPath() + "/"))
             throw new IOException("unexpected preparation directory");
