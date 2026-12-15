@@ -195,8 +195,9 @@ class BootIsolation(unittest.TestCase):
 
     def test_notification_fallback_requires_traffic_on_one_connection(self):
         processes = dict(enumerate(("launchd", "backboardd", "SpringBoard", "idroid-installd")))
-        for label, frames, links, minimum, ready in (("first", 1, 1, 400, None), ("restart", 1, 1, 330, False),
-                                                    ("restart", 2, 2, 330, False), ("restart", 2, 1, 135, True)):
+        for label, frames, links, minimum, ready in (("first", 1, 1, 400, None), ("restart", 1, 1, 600, None),
+                                                    ("restart", 2, 2, 600, None), ("first", 2, 1, 135, True),
+                                                    ("restart", 2, 1, 600, None), ("restart", 1, 1, 465, True)):
             clock = [0.]
             def advance(delay):
                 clock[0] += delay
@@ -206,16 +207,22 @@ class BootIsolation(unittest.TestCase):
             reader = adi.Reader(io.BytesIO())
             with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
                   patch.object(adi.time, "monotonic", lambda: clock[0]),
-                  patch.object(adi.time, "sleep", advance),
+                  patch.object(adi.time, "sleep", side_effect=advance),
                   patch.object(adi.netfix_panel_sample, "sample") as sample,
                   patch.object(adi.boot, "kernel_processes", return_value=processes)):
+                if label == "restart" and ready:
+                    def delayed(seconds):
+                        advance(seconds)
+                        if clock[0] == 450:
+                            (Path(tmp) / "home-ready").write_bytes(b"1\n")
+                    adi.time.sleep.side_effect = delayed
                 args = (label, Path(tmp) / "home-ready", None, proc, panel, reader)
                 if ready is None:
                     with self.assertRaises(TimeoutError):
                         adi.wait_home(*args)
                 else:
                     self.assertIs(adi.wait_home(*args), ready)
-                self.assertEqual(sample.call_count, int(ready is False))
+                self.assertEqual(sample.call_count, int(label == "restart"))
                 self.assertEqual(clock[0], minimum)
 
     def test_swap_summary_excludes_decoys(self):

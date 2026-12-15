@@ -232,7 +232,10 @@ def wait_home(label, home, kernel, proc, panel, reader):
         "lsd", "cfprefsd", "runningboardd", "frontboardd", "chronod", "securityd", "akd",
         "imagent", "adid", "ctkd", "mobileactivationd", "accountsd", "identityservice")}
     next_report = 0
-    while (now := time.monotonic()) - start < 400:
+    # On a reused volume the startup notification arrived after the old
+    # 330 s probe. Do not lose the single navigation request during startup.
+    limit = 600 if label == "restart" else 400
+    while (now := time.monotonic()) - start < limit:
         if proc.poll() is not None or reader.failed:
             raise RuntimeError("guest or event reader stopped")
         processes = boot.kernel_processes(kernel)
@@ -261,7 +264,7 @@ def wait_home(label, home, kernel, proc, panel, reader):
         # PanelView.java can display a phone after 120 seconds of an intact
         # connection without the notification. Here that only allows one W
         # request. Require a new frame and recognized UI to prove progress.
-        fallback = age >= 120 and traffic
+        fallback = label == "first" and age >= 120 and traffic
         live = bool(on and connected and frame and
                     {"launchd", "backboardd", "SpringBoard", "idroid-installd"}.issubset(names))
         ready = live and (desktop or fallback)
@@ -279,14 +282,6 @@ def wait_home(label, home, kernel, proc, panel, reader):
                   *cpu_samples(processes),
                   *(f"{name}={int(name in names)}/{len(seen)}" for name, seen in observed.items()))
             next_report += 45
-        # Observe beyond the 240 and 300 second watchdog windows described
-        # in docs/development.md before asking the guest to open Preferences.
-        # A panel can suppress repeated identical images. After a long static
-        # restart send one supported W request, with no readiness claim. Only a
-        # new frame with Preferences and the recognized UI can establish progress.
-        if label == "restart" and live and not ready and age >= 330:
-            print(f"NETFIX_ADI restart static_probe_at={elapsed} ready=0 frames={count}")
-            return False
         if not ready:
             stable = None
         elif stable is None:
