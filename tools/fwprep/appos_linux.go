@@ -28,10 +28,13 @@ func appDir(path string) (*os.File, error) {
 	if filepath.IsAbs(path) {
 		start = "/"
 	}
-	d, e := os.Open(start)
+	// Android may grant traversal but not directory reads above the app sandbox.
+	const flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	first, e := unix.Open(start, flags, 0)
 	if e != nil {
 		return nil, e
 	}
+	d := os.NewFile(uintptr(first), start)
 	for _, part := range strings.Split(path, "/") {
 		if part == "" || part == "." {
 			continue
@@ -40,7 +43,7 @@ func appDir(path string) (*os.File, error) {
 			d.Close()
 			return nil, fmt.Errorf("parent traversal in %s", path)
 		}
-		fd, e := unix.Openat(int(d.Fd()), part, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_RDONLY, 0)
+		fd, e := unix.Openat(int(d.Fd()), part, flags, 0)
 		d.Close()
 		if e != nil {
 			return nil, fmt.Errorf("opening directory %s: %w", part, e)

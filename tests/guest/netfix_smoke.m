@@ -360,7 +360,7 @@ static void webkit_spin(void) {
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
     if(![message.body isKindOfClass:NSNumber.class]) return;
-    unsigned bits=[message.body unsignedIntValue] & 4095u;
+    unsigned bits=[message.body unsignedIntValue] & 262143u;
     if(bits & ~self.observed) {
         self.observed |= bits;
         printf("NETFIX_ICLOUD_DOM seen=%u elapsed_ms=%lld\n",self.observed,
@@ -384,15 +384,22 @@ static int icloud_readiness(void) {
         "const auth=['idmsa.apple.com','appleid.apple.com','account.apple.com'].includes(location.hostname);"
         "if(!auth && location.hostname!=='www.icloud.com')return;"
         "let prev=0,n=0,opened=false;"
-        "const visible=e=>e.getClientRects().length>0 && getComputedStyle(e).visibility==='visible' && !e.matches(':disabled,[aria-disabled=true]');"
+        "const enabled=e=>!e.matches(':disabled,[aria-disabled=true]');"
+        "const layout=e=>e.getClientRects().length>0 && getComputedStyle(e).visibility==='visible';"
+        "const visible=e=>layout(e)&&enabled(e);"
         "const any=q=>Array.from(document.querySelectorAll(q)).some(visible);"
         "function inspect(){"
         "let bits=(self===top?1:0)|(auth?2:0);"
-        "if(any('input#account_name_text_field:not([readonly]),input[autocomplete=username]:not([readonly]),input[type=email]:not([readonly])'))bits|=4;"
+        "const user='input#account_name_text_field,input[autocomplete=username],input[type=email]';"
+        "const inputs=Array.from(document.querySelectorAll(user));"
+        "if(inputs.length)bits|=4096;"
+        "if(inputs.some(e=>!e.readOnly && visible(e)))bits|=4;"
         "const landing='.landing-page .sign-in-button:not(.authenticated)';"
-        "const control=Array.from(document.querySelectorAll(landing)).find(x=>!x.closest('form'));"
+        "const controls=Array.from(document.querySelectorAll(landing)).filter(x=>!x.closest('form'));"
+        "const control=controls.find(visible)||controls[0];"
         "if(control)bits|=512;"
-        "const start=control && (control.querySelector('button:not(:disabled),[role=button]')||control);"
+        "const child=control && control.querySelector('button,[role=button]');"
+        "const start=control && (visible(control)?control:child);"
         "if(document.querySelector('.unsupported-content'))bits|=1024;"
         "if(any('input:not([type=hidden])'))bits|=2048;"
         "if(start && visible(start))bits|=8;"
@@ -400,14 +407,20 @@ static int icloud_readiness(void) {
         "if(document.querySelector('iframe'))bits|=64;"
         "if(document.hidden)bits|=128;"
         "if(n>0)bits|=256;"
-        "const open=!!start && visible(start) && !auth && self===top && !opened && location.pathname==='/' && !start.closest('form') && !document.querySelector('input[type=password],input[autocomplete=username],input[type=email]');"
-        "if(open)opened=true;"
+        "if(control && layout(control))bits|=8192;"
+        "if(child && layout(child))bits|=16384;"
+        "if(control && (!enabled(control)||(child && !enabled(child))))bits|=32768;"
+        "if(location.pathname==='/')bits|=65536;"
+        "if(!document.hidden)bits|=131072;"
+        "const open=!!start && visible(start) &&"
+        "enabled(start) && enabled(control) && (!child||enabled(child)) && !auth && self===top && !opened && location.pathname==='/' &&"
+        "!start.closest('form') && !start.form && !inputs.length && !document.querySelector('input[type=password]');"
+        "if(open){opened=true;start.click();}"
         "if(opened)bits|=16;"
         "if(bits!==prev){window.webkit.messageHandlers.readyBits.postMessage(bits);prev=bits;}"
-        "if(open)start.click();"
         "}"
         "const observer=new MutationObserver(inspect);"
-        "observer.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['class','style','disabled','readonly']});"
+        "observer.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['class','style','disabled','readonly','aria-disabled']});"
         "inspect();"
         "const timer=setInterval(()=>{n++;inspect();if(n>=80 || (prev&4)){observer.disconnect();clearInterval(timer);}},500);"
         "})()";
@@ -421,11 +434,13 @@ static int icloud_readiness(void) {
     [view stopLoading];
     view.navigationDelegate=nil;
     [controller removeScriptMessageHandlerForName:@"readyBits" contentWorld:world];
-    printf("NETFIX_ICLOUD_READY accepted=%d finished=%d failed=%d error=%ld main_seen=%d idmsa_seen=%d username_seen=%d button_seen=%d landing_click=%d landing_seen=%d frame_seen=%d hidden_seen=%d timer_seen=%d control_seen=%d unsupported_seen=%d input_seen=%d submitted=0\n",
+    printf("NETFIX_ICLOUD_READY accepted=%d finished=%d failed=%d error=%ld main_seen=%d idmsa_seen=%d username_seen=%d button_seen=%d landing_click=%d landing_seen=%d frame_seen=%d hidden_seen=%d timer_seen=%d control_seen=%d unsupported_seen=%d input_seen=%d username_dom=%d control_layout=%d child_layout=%d disabled=%d root_path=%d foreground=%d submitted=0\n",
            nav!=nil,probe.finished,probe.failed,(long)probe.errorCode,
            !!(probe.observed&1u),!!(probe.observed&2u),!!(probe.observed&4u),!!(probe.observed&8u),!!(probe.observed&16u),!!(probe.observed&32u),
            !!(probe.observed&64u),!!(probe.observed&128u),!!(probe.observed&256u),
-           !!(probe.observed&512u),!!(probe.observed&1024u),!!(probe.observed&2048u));
+           !!(probe.observed&512u),!!(probe.observed&1024u),!!(probe.observed&2048u),
+           !!(probe.observed&4096u),!!(probe.observed&8192u),!!(probe.observed&16384u),
+           !!(probe.observed&32768u),!!(probe.observed&65536u),!!(probe.observed&131072u));
     return nav && !probe.failed && (probe.observed&4u) ? 0 : 2;
 }
 

@@ -43,7 +43,8 @@ final class GuestFiles {
         Process process = null;
         try {
             File tool = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-            process = new ProcessBuilder(tool.getPath(), "appos", "-root", root.getPath(),
+            process = new ProcessBuilder(tool.getPath(), "appos", "-root",
+                    new File(c.getFilesDir().getCanonicalFile(), "root").getPath(),
                     "-image", image.getPath()).redirectErrorStream(true)
                     .redirectOutput(new File(c.getFilesDir(), "appos.log")).start();
             if (!process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {

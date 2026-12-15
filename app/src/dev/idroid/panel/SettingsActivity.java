@@ -221,6 +221,7 @@ public final class SettingsActivity extends Activity {
         if (Device.current(this) == Device.PHONE)
             row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         if (Device.current(this) == Device.PHONE && Kernel.hasFirmware(this)
+                && new File(Kernel.home(this), "root/System/Library/Caches/idroid/DeviceTree").isFile()
                 && !new File(Kernel.home(this), "root/private/preboot/Cryptexes/App").exists()) {
             boolean pending = new File(getFilesDir(), "phone-appos.pending").exists();
             boolean failed = new File(getFilesDir(), "phone-appos.failed").exists();

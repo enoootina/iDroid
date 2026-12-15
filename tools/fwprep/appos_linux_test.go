@@ -106,3 +106,24 @@ func TestOfflineAppOS(t *testing.T) {
 		t.Fatal("unexpected staging leftovers")
 	}
 }
+
+func TestAppDirTraversalOnly(t *testing.T) {
+	base := t.TempDir()
+	parent := filepath.Join(base, "traverse")
+	child := filepath.Join(parent, "private")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0111); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(parent, 0700)
+	fd, err := appDir(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	if _, err := fd.Stat(); err != nil {
+		t.Fatal(err)
+	}
+}
