@@ -85,13 +85,26 @@ jobs:
             build/engine/kernel/tool/target/debug/oneios-tool
             build/engine/out/toolchain
           key: netfix-host-1fdda34-ubuntu24-v1
+      - name: Check Mach-O object tools
+        run: bash experimental/xnu/link/tools.sh
       - name: Compile the hosted controller and link the development kernel
         working-directory: build/engine
         run: |
           set -euo pipefail
           unset LDFLAGS CPPFLAGS
           bash kernel/build-hosted.sh > ../build.log 2>&1 || {
-            tail -55 ../build.log
+            tail -55 ../build.log | cut -c1-600
+            tree=$PWD/out/kernel-hosted-netfix/unixnu/oneios/ios-27.0.1-24A446/oneios_hosted/tree
+            if test -f "$tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json" &&
+               ! test -f "$tree/build/oneios-net/OneiOSWifi.o"; then
+              echo "Checking the net archive separately using the real kernel compile records"
+              export ONEIOS_REPO="$PWD" UNIXNU_DEVICE="$PWD/out/hosted-device-netfix"
+              export CROSS_CLANG="$XNU_LINUX_CLANG" ONEIOS_IOS_VERSION=27.0
+              (cd "$tree" && "$ONEIOS_TOOL" kernel gen net) 2>&1 | tail -25 | cut -c1-500 || true
+            fi
+            if test -s "$tree/build/oneios-net/OneiOSWifi.o"; then
+              llvm-nm -u "$tree/build/oneios-net/OneiOSWifi.o" | grep -w _ifnet_set_link_quality
+            fi
             find out/kernel-hosted-netfix -name '*.log' -type f -exec grep -iEm8 'fatal error|error:|failed$|no such file|undefined symbols|missing target' {} \; | cut -c1-400 | tail -35
             exit 1
           }
