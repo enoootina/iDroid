@@ -141,6 +141,12 @@ def main(binary):
             return
         shutil.copy2(binary,root/"kit/kernel/xnu.macho")
         run(root,plan,True)
+        # Keep just the two audited files on this runner for the local boot
+        # test. Cleanup removes them even if a later phase fails.
+        target = Path("build/audited")
+        target.mkdir(exist_ok=False)
+        for name in ("kernel.kc","kernel.kc.hashes"):
+            shutil.copyfile(root/"kwork"/name,target/name)
 
 
 if __name__ == "__main__":

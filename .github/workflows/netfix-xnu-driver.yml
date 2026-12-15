@@ -10,8 +10,8 @@ permissions:
 jobs:
   driver:
     if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-driver'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 80
     env:
       JOBS: 4
       HOSTED_OUT: netfix
@@ -62,7 +62,7 @@ jobs:
           path: |
             build/engine/kernel/tool/target/debug/oneios-tool
             build/engine/out/toolchain
-          key: netfix-host-1fdda34-ubuntu24-v1
+          key: netfix-host-1fdda34-ubuntu24-arm-v1
       - name: Build OneiOS host tool from the pinned workspace
         working-directory: build/engine
         run: |
@@ -84,7 +84,7 @@ jobs:
           path: |
             build/engine/kernel/tool/target/debug/oneios-tool
             build/engine/out/toolchain
-          key: netfix-host-1fdda34-ubuntu24-v1
+          key: netfix-host-1fdda34-ubuntu24-arm-v1
       - name: Check Mach-O object tools
         run: bash experimental/xnu/link/tools.sh
       - name: Compile the hosted controller and link the development kernel
@@ -125,3 +125,21 @@ jobs:
             candidate=--reference
           fi
           python3 -B -u experimental/xnu/link/audit.py "$candidate"
+      - uses: actions/checkout@v7
+        with:
+          ref: aa8f1b83d38f4aefaa3f81e1486b3805d0ed8fcc
+          path: build/control
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: alpersamur3/asoft-ios-android
+          ref: c6d9f02de10e47fccddaf26c2d2969dfe38102f5
+          path: build/control/build/adapter
+          persist-credentials: false
+      - name: Boot the audited kernel locally, verify en0 and stop at the empty form
+        working-directory: build/control
+        timeout-minutes: 48
+        run: bash ../../experimental/xnu/link/guest.sh
+      - name: Discard imported files and the disposable guest
+        if: always()
+        run: rm -rf -- build/audited build/control/build/test-guest build/control/build/errors build/control/build/engine.apk
