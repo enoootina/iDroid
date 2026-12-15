@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Credential-free comparison on separate disposable guests with identical artifacts.
-name: NetFix temporary keys and Settings on the Android and lab kernels
+# Check the candidate in a clean guest without an account.
+name: NetFix Settings verification on the service and lock candidate
 
 on:
   push:
-    branches: [netfix-settings-key-isolation]
+    branches: [netfix-settings-service-test]
     paths:
       - .github/workflows/netfix-key-probe.yml
       - scripts/netfix-key-probe.py
@@ -22,7 +22,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-settings-key-isolation-${{ github.ref }}
+  group: netfix-settings-service-test-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -40,12 +40,12 @@ env:
   ACM_KERNEL_SHA256: 'ec5c2d6983f4b6d2628daaca38f5eb728d638f8491712048c7b10c78978cd785'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
-  APP_SOURCE: '4d17dd96019b0bb5537ce666f9d76b6a5343f3ad'
-  APP_TREE: 'dff38041efaaf2fb0bddd9ba629f2a9c1730d98a'
+  APP_SOURCE: '5f465414be6a8a82511e283253407ea76cd660ca'
+  APP_TREE: '5181b17a5b5912d0e98007d38534ea4695e5e546'
 
 jobs:
   keyprobe:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-key-isolation'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-service-test'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -111,11 +111,11 @@ jobs:
 
   runtime:
     needs: keyprobe
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-key-isolation'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-service-test'
     strategy:
       fail-fast: false
       matrix:
-        profile: [app, lab, lab-read]
+        profile: [app]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 38
     env:
