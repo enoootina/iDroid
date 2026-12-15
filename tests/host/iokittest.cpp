@@ -4,10 +4,13 @@
 // from a small tree answers the registry MIG routines as XNU's IOUserClient does.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <mutex>
 #include <cstdint>
 #include <cerrno>
 #include <cstdio>
@@ -102,10 +105,12 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 
 namespace ipc {
 static std::vector<uint64_t> connect_objects;
+static std::mutex connect_lock;
 int current_task() { return test_task; }
 int32_t pid_of_task(int task) { return task >= 0 && task < 512 ? live_task_pid : -1; }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x8000) {
+    std::lock_guard<std::mutex> hold(connect_lock);
     const size_t index = name - 0x8000;
     if (index >= connect_objects.size()) return mig::Kobj::kNone;
     if (data) *data = connect_objects[index];
@@ -119,6 +124,7 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
 }
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   if (kind == mig::Kobj::kIoConnect) {
+    std::lock_guard<std::mutex> hold(connect_lock);
     connect_objects.push_back(data);
     return 0x8000 + static_cast<uint32_t>(connect_objects.size() - 1);
   }
@@ -303,6 +309,8 @@ static void check_matching_contract() {
   }
   expect("invalid iterator", ask(2802, 0, "", nullptr, K::kIoObject, &ports), kBadArgument);
   expect("no invalid iterator port", ports.empty(), 1);
+  expect("reset of non-iterator", ask(2803, 0, "", nullptr, K::kIoObject), kBadArgument);
+  expect("unknown iterator validity", ask(2834, ~uint64_t{0}, "", nullptr, K::kIoIterator), kBadArgument);
   std::string scalar;
   putCStr(scalar, "<string>not-a-dictionary</string>");
   expect("non-dictionary query", ask(2873, 0, scalar, nullptr, K::kIoMain, &ports), kBadArgument);
@@ -888,13 +896,33 @@ static void check_lookup_trace(const char* root) {
   expect("miss without diagnostics", ask(2880, 0, query, nullptr, mig::Kobj::kIoMain), kNotFound);
   g_log_mask = static_cast<uint32_t>(Log::kAuthOrigin);
   expect("miss with diagnostics", ask(2880, 0, query, nullptr, mig::Kobj::kIoMain), kNotFound);
-  expect("empty set with diagnostics", ask(2881, 0, query, nullptr, mig::Kobj::kIoMain), 0);
+  std::vector<uint32_t> ports;
+  expect("empty set with diagnostics", ask(2881, 0, query, nullptr, mig::Kobj::kIoMain, &ports), 0);
+  if (ports.size() == 1 && ports.front() >= 0x4000) {
+    const auto iter = ports.front() - 0x4000;
+    expect("trace the exhausted lookup", ask(2802, iter, "", nullptr, mig::Kobj::kIoIterator), kNoDevice);
+    std::string valid;
+    expect("exhausted iterator is valid", ask(2834, iter, "", &valid, mig::Kobj::kIoIterator), 0);
+    expect("validity bit", valid.size() == 4 && u32At(valid, 0) == 1, 1);
+    expect("trace the reset", ask(2803, iter, "", nullptr, mig::Kobj::kIoIterator), 0);
+  } else ++failures;
+  const auto ordinary = matching_request("MissingService", true);
+  expect("ordinary empty set", ask(2881, 0, ordinary, nullptr, mig::Kobj::kIoMain, &ports), 0);
+  if (ports.size() == 1 && ports[0] >= 0x4000)
+    expect("ordinary end", ask(2802, ports[0] - 0x4000, "", nullptr, mig::Kobj::kIoIterator), kNoDevice);
+  else ++failures;
   auth_trace::start("/usr/libexec/akd", 2);
   expect("unrelated role still gets a miss", ask(2880, 0, query, nullptr, mig::Kobj::kIoMain), kNotFound);
   const auto logs = captured_log(capture);
   const std::string prefix = "NETFIX_IO_MATCH role=adid method=";
   const std::string single = prefix + "2880 field=IOProviderClass service=0 tree=0 result=not-found capped=0";
   const std::string many = prefix + "2881 field=IOProviderClass service=0 tree=0 result=empty-iterator capped=0";
+  const std::string end = "channel=iterator event=iter_end capped=0";
+  expect("only the requested family marks an end",
+         logs.find(end) != std::string::npos && logs.find(end) == logs.rfind(end), 1);
+  expect("reset and validity trace", logs.find("channel=iterator event=iter_reset") != std::string::npos &&
+         logs.find("channel=iterator event=iter_valid") != std::string::npos, 1);
+  expect("no item from empty iterator", logs.find("event=iter_item") == std::string::npos, 1);
   expect("missing class status", logs.find(single) != std::string::npos, 1);
   expect("empty collection status", logs.find(many) != std::string::npos, 1);
   expect("trace only for enabled adid", logs.find(single) == logs.rfind(single), 1);
@@ -903,10 +931,104 @@ static void check_lookup_trace(const char* root) {
   fclose(capture);
 }
 
+// Exercise the lookup/open overlap from tiann/iDroid #1541 using this fork's
+// separate connection handles. Only the mock IPC name table is serialized.
+struct ParallelMatch {
+  std::atomic<int> ready{}, missing{}, wrong{}, bad_end{};
+  std::atomic<bool> go{};
+};
+struct Worker { ParallelMatch* state; int number; };
+static constexpr int kWorkers = 8, kRounds = 4000;
+
+static void* match_worker(void* raw) {
+  using K = mig::Kobj;
+  auto& w = *static_cast<Worker*>(raw);
+  const bool want_empty = (w.number & 1) != 0;
+  auto query = matching_request(want_empty ? "MissingService" : "TestService", true);
+  std::string open;
+  put32(open, 0);
+  std::vector<uint32_t> ports;
+  const unsigned node = want_empty ? 0 : 1;
+  ++w.state->ready;
+  while (!w.state->go.load()) sched_yield();
+  for (int i = 0; i < kRounds; ++i) {
+    if (ask(2881, 0, query, nullptr, K::kIoMain, &ports) || ports.size() != 1 || ports[0] < 0x4000) {
+      ++w.state->missing;
+      continue;
+    }
+    const auto iter = ports.front() - 0x4000;
+    if (!want_empty && (ask(2802, iter, "", nullptr, K::kIoIterator, &ports) ||
+                        ports.size() != 1 || ports.front() != 0x4001)) ++w.state->missing;
+    if (ask(2802, iter, "", nullptr, K::kIoIterator, &ports) != kNoDevice || !ports.empty())
+      ++w.state->bad_end;
+    if (ask(2862, node, open, nullptr, K::kIoObject, &ports) || ports.size() != 1 || ports.front() < 0x8000) {
+      ++w.state->wrong;
+      continue;
+    }
+    uint64_t index = 0;
+    if (ipc::kobject_of(ports.front(), &index) != K::kIoConnect ||
+        ask(2817, index, "", nullptr, K::kIoConnect, &ports) || ports.size() != 1 ||
+        ports.front() != 0x4000 + node) ++w.state->wrong;
+  }
+  return nullptr;
+}
+
+static void check_parallel_registry(const char*) {
+  ParallelMatch shared;
+  Worker worker[kWorkers];
+  pthread_t threads[kWorkers];
+  int created = 0;
+  for (; created < kWorkers; ++created) {
+    worker[created] = {&shared, created};
+    if (pthread_create(&threads[created], nullptr, match_worker, &worker[created]) != 0) break;
+  }
+  while (shared.ready.load() < created) sched_yield();
+  shared.go.store(true);
+  for (int i = 0; i < created; ++i)
+    if (pthread_join(threads[i], nullptr)) ++failures;
+  expect("parallel workers", created, kWorkers);
+  expect("parallel mismatched iterators", shared.missing.load(), 0);
+  expect("parallel exhausted iterator errors", shared.bad_end.load(), 0);
+  expect("parallel mismatched connections", shared.wrong.load(), 0);
+}
+
+// All clients share the same one-element cursor. Only one can consume the item.
+static void check_shared_cursor(const char*) {
+  using K = mig::Kobj;
+  std::vector<uint32_t> ports;
+  if (ask(2881, 0, matching_request("TestService", true), nullptr, K::kIoMain, &ports) ||
+      ports.size() != 1 || ports[0] < 0x4000) { ++failures; return; }
+  struct Cursor {
+    uint64_t index;
+    std::atomic<int> ready{}, found{}, end{};
+    std::atomic<bool> go{};
+  } cursor{ports[0] - 0x4000u};
+  auto consume = [](void* arg) -> void* {
+    auto& c = *static_cast<Cursor*>(arg);
+    std::vector<uint32_t> items;
+    ++c.ready;
+    while (!c.go.load()) sched_yield();
+    const auto status = ask(2802, c.index, "", nullptr, K::kIoIterator, &items);
+    if (!status && items.size() == 1 && items[0] == 0x4001) ++c.found;
+    if (status == kNoDevice && items.empty()) ++c.end;
+    return nullptr;
+  };
+  pthread_t t[kWorkers];
+  int created = 0;
+  while (created < kWorkers && !pthread_create(&t[created], nullptr, consume, &cursor)) ++created;
+  while (cursor.ready.load() < created) sched_yield();
+  cursor.go.store(true);
+  for (int i = 0; i < created; ++i)
+    if (pthread_join(t[i], nullptr)) ++failures;
+  expect("one shared cursor winner", cursor.found.load(), 1);
+  expect("all other callers see end", cursor.end.load(), kWorkers - 1);
+}
+
 static void run_child(const char* label, void (*check)(const char*), const char* root) {
   fflush(stdout);
   const pid_t child = fork();
   if (child == 0) {
+    failures = 0;  // Only failures of this child affect its exit status.
     check(root);
     fflush(stdout);
     _exit(failures != 0);
@@ -989,6 +1111,8 @@ int main() {
   path::set_root(root);
 
   expect("ACM modes default OFF", !acm_audit::enabled && !acm_context_bridge::enabled, 1);
+  run_child("parallel first registry load", check_parallel_registry, root);
+  run_child("shared iterator cursor", check_shared_cursor, root);
   run_child("audit probe child", check_acm_probe, root);
   run_child("experimental context child", check_acm_context, root);
   run_child("transferred context child", check_acm_transfer, root);

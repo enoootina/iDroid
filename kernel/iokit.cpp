@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -33,7 +34,9 @@
 #include "iosurface.h"
 #include "ipc.h"
 #include "auth_origin.h"
+#include "lock.h"
 #include "log.h"
+#include "object_list.h"
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
@@ -472,7 +475,8 @@ struct Node {
 std::vector<Node> g_nodes;
 int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
-bool g_loaded = false;
+std::atomic<bool> g_loaded{false};
+Lock g_load_lock;
 int g_acm_node = -1;
 
 bool acm_audit_record() {
@@ -847,8 +851,11 @@ void size_disk() {
 }
 
 void load() {
-  if (g_loaded) return;
-  g_loaded = true;
+  if (g_loaded.load(std::memory_order_acquire)) return;
+  Hold hold(g_load_lock);
+  if (g_loaded.load(std::memory_order_relaxed)) return;
+  // Another thread goes by g_loaded alone, so it is set when every node is there.
+  struct Done { ~Done() { g_loaded.store(true, std::memory_order_release); } } done;
   char hp[path::kMax];
   path::resolve("/System/Library/Caches/idroid/registry.bin", true, hp);
   int fd = open(hp, O_RDONLY | O_CLOEXEC);
@@ -1119,9 +1126,10 @@ std::vector<int> match_all(const Value& m) {
 
 struct Iterator {
   std::vector<int> items;
-  size_t pos = 0;
+  bool observe_adid = false;
+  std::atomic<size_t> pos{0};
 };
-std::vector<Iterator> g_iters;
+ObjectList<Iterator> g_iters;
 struct Connection {
   int node;
   uint32_t type;
@@ -1129,7 +1137,7 @@ struct Connection {
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
 };
-std::vector<Connection> g_conns;
+ObjectList<Connection> g_conns;
 
 // The client of IOHIDLib's FastPath (locationd's device motion): reads the latest event
 // through a mapping of its own instead of the queue.
@@ -1147,9 +1155,8 @@ uint32_t object_port(int node) {
   return ipc::kobject_port(Kobj::kIoObject, static_cast<uint64_t>(node));
 }
 
-uint32_t iterator_port(std::vector<int> items) {
-  g_iters.push_back({std::move(items), 0});
-  return ipc::kobject_port(Kobj::kIoIterator, g_iters.size() - 1);
+uint32_t iterator_port(std::vector<int> items, bool observe_adid = false) {
+  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(items), observe_adid));
 }
 
 // ---- request reading ----------------------------------------------------------------------
@@ -1220,16 +1227,19 @@ void trace_empty_match(const Value& m, auth_origin::Channel channel) {
 
 // Distinguish an absent class from a real provider excluded by extra predicates.
 // Only record fixed categories. Never log the query, registry data or a port.
-void trace_adid_lookup(const Value& m, uint32_t method, bool empty, const ReplySpec& out) {
-  if (!auth_origin::enabled()) return;
+constexpr const char* kAccountDriver = "com_apple_driver_FairPlayIOKit";
+const char* adid_lookup_field(const Value& m) {
+  if (!auth_origin::enabled()) return nullptr;
   const char* role = auth_trace::active();
-  if (!role || std::string_view(role) != "adid") return;
-  constexpr const char* cls = "com_apple_driver_FairPlayIOKit";
-  const char* field = nullptr;
+  if (!role || std::string_view(role) != "adid") return nullptr;
   for (const char* key : {"IOProviderClass", "IOClass", "IONameMatch"}) {
     const auto* v = m.get(key);
-    if (v && v->t == Value::kString && v->s == cls) { field = key; break; }
+    if (v && v->t == Value::kString && v->s == kAccountDriver) return key;
   }
+  return nullptr;
+}
+
+void trace_adid_lookup(const char* field, uint32_t method, bool empty, const ReplySpec& out) {
   if (!field) return;
   const int saved = errno;
   static auth_trace::WindowBudget budget;
@@ -1237,7 +1247,7 @@ void trace_adid_lookup(const Value& m, uint32_t method, bool empty, const ReplyS
   if (count) {
     bool service = false, tree = false;
     for (const auto& n : g_nodes) {
-      if (!conforms(n, cls)) continue;
+      if (!conforms(n, kAccountDriver)) continue;
       service |= (n.planes & 1) != 0;
       tree |= (n.planes & 2) != 0;
     }
@@ -1532,6 +1542,13 @@ void swap_end(Swap swap) {
 }  // namespace
 
 void reset_after_fork() {
+  g_iters.reset_after_fork();
+  g_conns.reset_after_fork();
+  new (&g_load_lock) Lock();
+  if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
+    new (&g_nodes) std::vector<Node>();
+    g_dt_root = g_battery = g_acm_node = -1;
+  }
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_swaps_changed) std::condition_variable();
@@ -2289,9 +2306,9 @@ bool auth_io_record() {
 }
 
 enum class AuthIoService { None, KeyStore, SepManager };
-AuthIoService auth_io_service(uint64_t index) {
-  if (index >= g_conns.size()) return AuthIoService::None;
-  const int node = g_conns[index].node;
+AuthIoService auth_io_service(const Connection* conn) {
+  if (!conn) return AuthIoService::None;
+  const int node = conn->node;
   if (node < 0 || static_cast<size_t>(node) >= g_nodes.size()) return AuthIoService::None;
   const std::string& cls = g_nodes[node].cls;
   if (cls == "AppleKeyStore") return AuthIoService::KeyStore;
@@ -2303,11 +2320,11 @@ enum class AuthIoHandler { Other, Implemented, AcceptingZero, Unsupported };
 
 class AuthIoMethodTrace {
  public:
-  AuthIoMethodTrace(AuthIoService service, const Request& rq, const ReplySpec& out)
+  AuthIoMethodTrace(AuthIoService service, const Connection* conn, const Request& rq, const ReplySpec& out)
       : service_(service) {
-    if (service == AuthIoService::None || !auth_io_record()) return;
+    if (!conn || service == AuthIoService::None || !auth_io_record()) return;
     reply_ = &out;
-    type_ = g_conns[rq.kobj_data].type;  // auth_io_service validated the connection index.
+    type_ = conn->type;
     async_ = rq.id == 2866;
     // Reuse only the validated MIG envelope metadata. Never log the optional ACM
     // command, scalar values, inline bytes, OOL addresses or response payload.
@@ -2433,8 +2450,9 @@ uint64_t user_client_trap(const uint64_t* a) {
            static_cast<unsigned long long>(a[1]));
     return static_cast<uint32_t>(kIOReturnUnsupported);
   }
-  if (data >= g_conns.size()) return auth_io_trap_result(a[1], kIOReturnBadArgument);
-  const std::string& cls = g_nodes[g_conns[data].node].cls;
+  const Connection* conn = g_conns.at(data);
+  if (!conn) return auth_io_trap_result(a[1], kIOReturnBadArgument);
+  const std::string& cls = g_nodes[conn->node].cls;
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
   if (auth_io_experiment()) return auth_io_trap_result(a[1], kIOReturnUnsupported);
   ILOG(kMissing, "IOConnectTrap %s index %llu", cls.c_str(), (unsigned long long)a[1]);
@@ -2445,6 +2463,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   load();
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
+  Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
+  Iterator* const iter = kind == Kobj::kIoIterator ? g_iters.at(rq.kobj_data) : nullptr;
   if (kind == Kobj::kIoConnect && acm_context_bridge::is_connection(rq.kobj_data)) {
     // The tag survives IPC transfer. Resolve it before any process-local connection
     // lookup, and reject absent/ambiguous modes without entering the generic path.
@@ -2563,23 +2583,33 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.cstr(sup.c_str(), sup.size() + 1);
       return true;
     }
-    case 2802: {  // io_iterator_next
-      // An exhausted iterator is valid, but has no object to return.
-      if (kind != Kobj::kIoIterator || rq.kobj_data >= g_iters.size()) {
-        out.ret = kIOReturnBadArgument;
-      } else {
-        Iterator& it = g_iters[rq.kobj_data];
-        if (it.pos >= it.items.size()) out.ret = kIOReturnNoDevice;
-        else out.ports.push_back(object_port(it.items[it.pos++]));
+    case 2802: case 2803: case 2834: {
+      if (!iter) { out.ret = kIOReturnBadArgument; return true; }
+      using Event = auth_origin::Event;
+      Event result;
+      if (rq.id == 2803) {  // io_iterator_reset
+        iter->pos.store(0, std::memory_order_relaxed);
+        result = Event::IterReset;
+      } else if (rq.id == 2834) {  // io_iterator_is_valid
+        // The list is a snapshot. Reaching the end does not invalidate it.
+        out.u32(1);
+        result = Event::IterValid;
+      } else {  // io_iterator_next
+        // Claim a position once, without incrementing past the end on a miss.
+        size_t pos = iter->pos.load(std::memory_order_relaxed);
+        while (pos < iter->items.size() &&
+               !iter->pos.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {}
+        if (pos >= iter->items.size()) {
+          out.ret = kIOReturnNoDevice;
+          result = Event::IterEnd;
+        } else {
+          out.ports.push_back(object_port(iter->items[pos]));
+          result = Event::IterItem;
+        }
       }
+      if (iter->observe_adid) auth_origin::record(auth_origin::Channel::Iterator, result);
       return true;
     }
-    case 2803:  // io_iterator_reset
-      if (kind == Kobj::kIoIterator && rq.kobj_data < g_iters.size()) g_iters[rq.kobj_data].pos = 0;
-      return true;
-    case 2834:  // io_iterator_is_valid
-      out.u32(1);
-      return true;
     case 2844: case 2882: {  // io_service_match_property_table(_bin): does this entry match?
       if (!need_node()) return true;
       std::string ms = rq.id == 2844 ? rd.cstr() : rd.inband();
@@ -2597,6 +2627,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       const bool single = rq.id == 2873 || rq.id == 2880;
+      const char* field = adid_lookup_field(m);
       std::vector<int> found = match_all(m);
       if (found.empty()) trace_empty_match(m, auth_origin::Channel::Match);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
@@ -2607,9 +2638,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (found.empty()) out.ret = kIOReturnNotFound;
         else out.ports.push_back(object_port(found.front()));
       } else {
-        out.ports.push_back(iterator_port(found));
+        out.ports.push_back(iterator_port(found, field != nullptr));
       }
-      trace_adid_lookup(m, rq.id, found.empty(), out);
+      trace_adid_lookup(field, rq.id, found.empty(), out);
       return true;
     }
     case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64): current matches
@@ -2825,11 +2856,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2863: {  // io_connect_map_memory_into_task(memory_type, task, address, size, flags)
-      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size()) {
+      if (!conn) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      Connection& c = g_conns[rq.kobj_data];
+      Connection& c = *conn;
       const Node& n = g_nodes[c.node];
       uint32_t mtype = rd.u32();
       if (c.type == kHidFastPathClientType) {
@@ -2883,7 +2914,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       // The event queue.
       std::lock_guard<std::mutex> hold(g_hid_lock);
-      HidService* h = hid_service(g_conns[rq.kobj_data].node);
+      HidService* h = hid_service(c.node);
       if (!h->queue) {
         uint64_t addr = 0;
         if (vm::map_anon(&addr, kHidQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
@@ -2898,33 +2929,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2864:  // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
-      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) release_fast_path(g_conns[rq.kobj_data]);
+      if (conn) release_fast_path(*conn);
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
-      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-          conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService")) {
+      if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(g_conns[rq.kobj_data].node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
-      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-          g_nodes[g_conns[rq.kobj_data].node].cls == "IOHIDResource") {
-        Connection& cn = g_conns[rq.kobj_data];
-        if (cn.report_queue) vm::deallocate(cn.report_queue, kHidQueueBytes);
-        cn.report_queue = 0;
-        cn.home_button = false;
+      if (rq.id == 2816 && conn && g_nodes[conn->node].cls == "IOHIDResource") {
+        if (conn->report_queue) vm::deallocate(conn->report_queue, kHidQueueBytes);
+        conn->report_queue = 0;
+        conn->home_button = false;
       }
-      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) {
-        if (conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass)) gpu::close(g_conns[rq.kobj_data].type);
-        release_fast_path(g_conns[rq.kobj_data]);
+      if (rq.id == 2816 && conn) {
+        if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
+        release_fast_path(*conn);
       }
       if (rq.id == 2828 || rq.id == 2821) {
-        const int n = rq.id == 2828 ? node
-                      : (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) ? g_conns[rq.kobj_data].node
-                                                                                    : -1;
+        const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
         if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
         out.u32(0);  // result
       }
@@ -2953,7 +2979,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conforms(g_nodes[node], gpu::kServiceClass)) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
       }
-      g_conns.push_back({node, type});
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -2971,7 +2996,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
-      out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, g_conns.size() - 1));
+      const uint64_t opened = g_conns.add(node, type);
+      out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
       out.u32(0);  // result
       return true;
     }
@@ -2979,37 +3005,34 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // The GPU bundle asks its own connection whether a port it was handed is a shared
       // event's port of the accelerator's, before it calls on it.
       uint64_t data = 0;
-      const bool ours = kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-                        g_conns[rq.kobj_data].type == gpu::kBundleClient &&
-                        conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass);
+      const bool ours = conn && conn->type == gpu::kBundleClient &&
+                        conforms(g_nodes[conn->node], gpu::kServiceClass);
       if (!ours || !rq.nports || ipc::kobject_of(rq.ports[0], &data) != Kobj::kIoConnect ||
           !(data & gpu::kEventPortTag))
         out.ret = kIOReturnBadArgument;
       return true;
     }
     case 2817: {  // io_connect_get_service
-      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size())
-        out.ports.push_back(object_port(g_conns[rq.kobj_data].node));
+      if (conn) out.ports.push_back(object_port(conn->node));
       else out.ret = kIOReturnBadArgument;
       return true;
     }
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
       // The GPU bundle's calls are every frame's: in the log only with the traps.
       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
-      const bool gpu_call = (event_port || (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-                                            g_conns[rq.kobj_data].type == gpu::kBundleClient &&
-                                            conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))) &&
+      const bool gpu_call = (event_port || (conn && conn->type == gpu::kBundleClient &&
+                                            conforms(g_nodes[conn->node], gpu::kServiceClass))) &&
                             !log_on(Log::kTrap);
-      if (kind != Kobj::kIoConnect || (!event_port && rq.kobj_data >= g_conns.size())) {
+      if (!event_port && !conn) {
         out.ret = kIOReturnBadArgument;
         return true;
       }
       // The guard records the final status on every normal return below, including
       // early argument/capacity errors. It cannot alter the reply or dispatch.
-      const auto service = event_port ? AuthIoService::None : auth_io_service(rq.kobj_data);
-      AuthIoMethodTrace auth_method(service, rq, out);
+      const auto service = event_port ? AuthIoService::None : auth_io_service(conn);
+      AuthIoMethodTrace auth_method(service, conn, rq, out);
       bool async = rq.id == 2866;
-      const bool aks_type0 = service == AuthIoService::KeyStore && g_conns[rq.kobj_data].type == 0;
+      const bool aks_type0 = service == AuthIoService::KeyStore && conn->type == 0;
       if (aks_type0) {
         // Validate independently of the trace budget, before generic OOL copies.
         acm_audit::Metadata method;
@@ -3069,7 +3092,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(0);  // ool_output_size
         return true;
       }
-      const Connection cn = g_conns[rq.kobj_data];
+      const Connection cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
       // So are the display's calls of a swap and a method of IOSurface's that is not here,
       // which the compositor calls four times a frame: seven calls a frame, a hundred and
@@ -3093,7 +3116,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "IOHIDResource") {
-        out.ret = async ? kIOReturnUnsupported : button_method(g_conns[rq.kobj_data], selector, scalars, inband);
+        out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order

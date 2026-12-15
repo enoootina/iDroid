@@ -10,10 +10,11 @@
 #include "auth_trace.h"
 
 namespace idroid::auth_origin {
-enum class Channel { Write, Writev, Fallback, Other, Match, Notify, Open };
+enum class Channel { Write, Writev, Fallback, Other, Match, Notify, Open, Iterator };
 enum class Event {
   Start, StartFail, EndFail, EndOk, EndOther, KeyContext, KeyDecode,
-  Reference, Anisette, ServiceAbsent, AcmAbsent, ReadMissing, Incomplete, ReferencePrefix
+  Reference, Anisette, ServiceAbsent, AcmAbsent, ReadMissing, Incomplete, ReferencePrefix,
+  IterEnd, IterItem, IterReset, IterValid
 };
 
 inline bool enabled() {
@@ -26,10 +27,11 @@ inline bool enabled() {
 
 inline void record(Channel channel, Event event) {
   if (!enabled()) return;
-  constexpr const char* channels[] = {"write", "writev", "fallback", "other", "match", "notify", "open"};
+  constexpr const char* channels[] = {"write", "writev", "fallback", "other", "match", "notify", "open", "iterator"};
   constexpr const char* events[] = {
     "start", "start_fail", "end_fail", "end_ok", "end_other", "key_context",
-    "key_decode", "reference", "anisette", "service_absent", "acm_absent", "read_missing", "incomplete", "ref_prefix"
+    "key_decode", "reference", "anisette", "service_absent", "acm_absent", "read_missing", "incomplete", "ref_prefix",
+    "iter_end", "iter_item", "iter_reset", "iter_valid"
   };
   const int saved = errno;
   const auto ms = auth_trace::monotonic_ms();
