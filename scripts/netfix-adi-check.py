@@ -170,6 +170,16 @@ def check_providers(root, label, profile):
     for alias, (expected, endpoint) in SETTINGS_SERVICES.items():
         sources = [k for k, v in prior.items() if isinstance(v, dict)
                    and isinstance(v.get("MachServices"), dict) and endpoint in v["MachServices"]]
+        if alias == "search":
+            # Do not assume the Mach service is also the job's Label.
+            allowed = {endpoint: "knowledge", "com.apple.corespotlightservice": "core",
+                       "com.apple.searchd": "searchd", endpoint + ".updater": "updater"}
+            owners = [prior[k].get("Label") for k in sources]
+            approved = len(owners) == 1 and owners[0] in allowed
+            print(f"NETFIX_ADI {label} search_declarations={len(sources)}",
+                  *(f"{name}={owners.count(job)}" for job, name in allowed.items()))
+            if approved:
+                expected = owners[0]
         selected = [k for k, v in prior.items() if isinstance(v, dict) and v.get("Label") == expected]
         unique = len(sources) == 1 and sources == selected
         active = [k for k, v in jobs.items() if isinstance(v, dict) and (
@@ -273,7 +283,7 @@ def wait_home(label, home, kernel, proc, panel, reader):
         elif stable is None:
             stable = now
         elif now - stable >= 15:
-            print(f"NETFIX_ADI {label} action_at={elapsed} marker={int(desktop)} frames={count} "
+            print(f"NETFIX_ADI {label} ready_at={elapsed} marker={int(desktop)} frames={count} "
                   f"securityd={int('securityd' in names)}")
             return True
         time.sleep(0.5)
@@ -289,6 +299,18 @@ def evaluate(data, form, retained, skipped):
         return False
     return not any(data[k] for k in ("key_context", "key_decode", "reference", "end_failed",
                                      "end_other", "anisette"))
+
+
+def observe_screen(label, first_screen, panel, kernel, work):
+    if first_screen not in ("home", "settings"):
+        raise ValueError("unexpected first screen")
+    if label == "first" and first_screen == "home":
+        print("NETFIX_SETTINGS home_control=1 request=none")
+        time.sleep(45)
+        return None
+    form = ui.reach_form(boot, panel, kernel, work) is True
+    time.sleep(18)
+    return form
 
 
 def run_guest(label, root, work, source, flags, identity):
@@ -331,19 +353,25 @@ def run_guest(label, root, work, source, flags, identity):
             ready = wait_home(label, home, kernel, proc, panel, reader)
             baseline = reader.events.snapshot()
             metrics(label, "before", baseline)
-            form = ui.reach_form(boot, panel, kernel, work)
-            time.sleep(18)
+            form = observe_screen(label, os.environ.get("SETTINGS_FIRST_SCREEN", "settings"), panel, kernel, work)
             if proc.poll() is not None or reader.failed or not reader.is_alive():
                 raise RuntimeError("incomplete monitoring")
             final = checked_snapshot(reader.events.snapshot())
             change = {k: final[k] - baseline[k] for k in FIELDS}
             metrics(label, "ui", change)
             metrics(label, "total", final)
-            passed = verified and evaluate(final, form, retained, reader.skipped)
             marker = home_marker(root)
-            print(f"NETFIX_ADI {label} form={int(form)} provider={int(retained)} skips={reader.skipped} "
+            if form is None:
+                # This control only checks the starting conditions for the
+                # restart. It cannot provide a positive registration verdict.
+                passed = verified and retained and marker is not None and not reader.skipped
+                gate = "NOT_RUN"
+            else:
+                passed = verified and evaluate(final, form, retained, reader.skipped)
+                gate = str(int(passed))
+            print(f"NETFIX_ADI {label} form={int(bool(form))} provider={int(retained)} skips={reader.skipped} "
                   f"ready_before_action={int(ready)} home_after_action={int(marker is not None)} "
-                  f"swaps_reported={reader.reported_swaps} registration_gate={int(passed)} signin=NOT_RUN")
+                  f"swaps_reported={reader.reported_swaps} registration_gate={gate} signin=NOT_RUN")
         finally:
             panel.stop_event.set()
             remaining = boot.stop_kernel(kernel, proc, immediate=immediate)
@@ -378,7 +406,7 @@ def main():
     prepare_restart(root, source, identity, disk)
     verify_marker(root, marker, "after_prepare")
     second = run_guest("restart", root, work, source, flags, identity)
-    print(f"NETFIX_ADI complete=1 first_gate={int(first)} restart_gate={int(second)} signin=NOT_RUN")
+    print(f"NETFIX_ADI complete=1 first_conditions={int(first)} restart_gate={int(second)} signin=NOT_RUN")
     return 0 if first and second else 1
 
 

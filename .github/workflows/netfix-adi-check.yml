@@ -27,6 +27,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  PRODUCTION_SHA: '6884e765e7312c639a7017e650c01f0d20a404f8'
+  ACM_KERNEL_ARTIFACT_ID: '16856651437'
+  ACM_KERNEL_RUN_ID: '49493539619'
+  ACM_KERNEL_ZIP_SHA256: '05fa0b0ef4cf8fddc30c117f9e7268ad9cb3fe756a4c16c89d76038e1a929d3c'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
@@ -39,34 +43,20 @@ env:
 
 jobs:
   runtime:
-    name: Settings services (${{ matrix.profile }})
+    name: First boot (${{ matrix.first_screen }})
     if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-adi-checks'
     strategy:
       fail-fast: false
       matrix:
-        # Both signed-off source revisions produced byte-identical kernels.
-        # Compare only the fwprep migration under the same teardown policy.
-        include:
-          - profile: control
-            revision: '211d59584085e634e09748548245f37e9c927889'
-            artifact: '16837856570'
-            run: '49450278847'
-            zip_sha: '7d237cdd259c462accf662bd4242cdc05168f60b67310aa4657a782dd5ca58d5'
-          - profile: restored
-            revision: 'f599e938d4327530ccba6b012eaf3f3e08fc027d'
-            artifact: '16855031925'
-            run: '49489464200'
-            zip_sha: 'a3ebe7eae6a0e6b98cb4d999f2a40b0c2758b456d1696d512f08cf21c2008f0f'
+        # Both restarts require a new Settings frame and the same form.
+        first_screen: [settings, home]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
       SETTINGS_ACM_MODE: normal
       SETTINGS_STOP_MODE: immediate
-      SETTINGS_PROFILE: ${{ matrix.profile }}
-      PRODUCTION_SHA: ${{ matrix.revision }}
-      ACM_KERNEL_ARTIFACT_ID: ${{ matrix.artifact }}
-      ACM_KERNEL_RUN_ID: ${{ matrix.run }}
-      ACM_KERNEL_ZIP_SHA256: ${{ matrix.zip_sha }}
+      SETTINGS_PROFILE: restored
+      SETTINGS_FIRST_SCREEN: ${{ matrix.first_screen }}
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
       RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source

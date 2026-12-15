@@ -151,6 +151,28 @@ class BootIsolation(unittest.TestCase):
             put(cache, jobs)
             put(original, dict(jobs, extra=jobs["search"]))
             self.assertFalse(adi.check_providers(root, "first", "restored"))
+            for name in ("com.apple.corespotlightservice", "com.apple.searchd",
+                         "com.apple.spotlightknowledged.updater", "com.apple.bookassetd"):
+                providers = dict(jobs, search=dict(jobs["search"], Label=name))
+                put(original, providers)
+                put(cache, providers)
+                self.assertEqual(adi.check_providers(root, "first", "restored"), name != "com.apple.bookassetd")
+
+    def test_idle_control_cannot_skip_restart_or_certify_a_form(self):
+        with (patch.object(adi.ui, "reach_form") as reach, patch.object(adi.time, "sleep") as sleep,
+              redirect_stdout(io.StringIO())):
+            self.assertIsNone(adi.observe_screen("first", "home", None, None, None))
+            reach.assert_not_called()
+            sleep.assert_called_once_with(45)
+            reach.return_value = None
+            self.assertIs(adi.observe_screen("restart", "home", None, None, None), False)
+            reach.assert_called_once()
+            reach.return_value = True
+            self.assertIs(adi.observe_screen("first", "settings", None, None, None), True)
+            self.assertIs(adi.observe_screen("restart", "settings", None, None, None), True)
+            self.assertEqual(reach.call_count, 3)
+            with self.assertRaises(ValueError):
+                adi.observe_screen("first", "other", None, None, None)
 
     def test_stop_policy_retains_pidfd_and_rechecks_executable(self):
         kernel = Path("/synthetic/ikernel")

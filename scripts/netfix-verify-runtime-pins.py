@@ -54,6 +54,7 @@ reviewed_tree = 'a0a207f05456b142dc811b891b1b4da48e108d81'
 profiles = {
     '211d59584085e634e09748548245f37e9c927889': ('control', 'df1fd2450edb67e3218a16e6c29cae619a8844ec'),
     'f599e938d4327530ccba6b012eaf3f3e08fc027d': ('restored', '136d6c6780c6dbb4de69a5c830be7a44bd20acdf'),
+    '6884e765e7312c639a7017e650c01f0d20a404f8': ('restored', '140f3d58fbf3d0a18d66d9fbf87930569b6e1787'),
 }
 if production in profiles and runtime_kind == 'acm-empty-context-experiment':
     profile, reviewed_tree = profiles[production]
