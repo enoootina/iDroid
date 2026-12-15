@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix Settings About (read-only)
+on:
+  push:
+    branches: [netfix-settings-about]
+    paths:
+      - .github/workflows/netfix-settings-about.yml
+      - scripts/netfix_about*.py
+      - tests/host/netfix_about*_test.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: netfix-settings-about-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Fixed beta 0.8-173. Digests refer to the unmodified public APK
+  # and its lib/arm64-v8a/libikernel.so, not a moving release URL.
+  SOURCE_SHA: 46e3bc2528bbeba11e3b49231c7bc1c7a4ced08a
+  APK_SHA: d982bcd78b5b423dcd79671dc95a3c67fddd7421f9ac90c3d5f7259ade8c645b
+  KERNEL_SHA: f9437e8a98f11265aff42a683a9cd05890f2b82f3a244f2e604e38f62f28cdb2
+
+jobs:
+  guest-build:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-about'
+    runs-on: macos-15-intel
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: tiann/iDroid
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Build the stock helper with fixed Settings navigation in the disposable guest
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p build/guest
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          p = Path('guest/installer/idroid-installd.m')
+          s = p.read_text()
+          marker = 'static void runAction(char command) {'
+          assert s.count(marker) == 1
+          p.write_text(s.replace(marker, marker + """
+            if (command=='P') {
+              dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
+              LSApplicationWorkspace *ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+              if ([ws respondsToSelector:@selector(openApplicationWithBundleID:)])
+                [ws openApplicationWithBundleID:@"com.apple.Preferences"];
+              return;
+            }
+          """))
+          # Use the same fixed Settings URL handler as the Wi-Fi shortcut.
+          marker = "NSString *page = command=='W' ?"
+          assert p.read_text().count(marker) == 1
+          p.write_text(p.read_text().replace(marker,
+              "NSString *page = command=='O' ? @\"General&path=About\" : "
+              "command=='G' ? @\"General\" : command=='W' ?"))
+          PYTHON
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -Wall -fobjc-arc \
+            -framework Foundation guest/installer/idroid-installd.m -o build/guest/idroid-installd
+          codesign -f -s - --entitlements guest/installer/entitlements.plist build/guest/idroid-installd
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -Wall -fblocks \
+            -framework CoreFoundation -framework SystemConfiguration guest/dns/idroid-dns.c -o build/guest/idroid-dns
+          codesign -f -s - --entitlements guest/dns/idroid-dns.entitlements build/guest/idroid-dns
+      - uses: actions/upload-artifact@v7
+        with:
+          name: about-helpers
+          path: build/guest/
+          retention-days: 1
+          if-no-files-found: error
+
+  about:
+    needs: [guest-build]
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-about'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 42
+    permissions:
+      contents: read
+      actions: read
+    env:
+      IDROID_TARGET: local
+      IDROID_LOCAL_DIR: ${{ github.workspace }}/work/local
+      IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+      OMP_THREAD_LIMIT: '2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: tiann/iDroid
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: source/tools/fwprep/go.mod
+          cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: tiann/iDroid
+          run-id: 49516380398
+          name: iDroid-46e3bc2
+          path: candidate
+      - name: Check the release and take the unchanged kernel from the APK
+        run: |
+          set -euo pipefail
+          echo "$APK_SHA  candidate/iDroid-46e3bc2.apk" | sha256sum -c -
+          mkdir -p source/build/android
+          unzip -p candidate/iDroid-46e3bc2.apk lib/arm64-v8a/libikernel.so > source/build/android/ikernel
+      - uses: actions/download-artifact@v8
+        with:
+          name: about-helpers
+          path: source/build/guest
+      - name: Verify the harness and build matching firmware tools
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = aarch64
+          mkdir -p "$IDROID_LOCAL_DIR"
+          test "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40
+          echo "$KERNEL_SHA  source/build/android/ikernel" | sha256sum -c -
+          chmod 755 source/build/android/ikernel source/build/guest/*
+          sudo apt-get -q update
+          sudo apt-get -qy install --no-install-recommends iproute2 util-linux tesseract-ocr tesseract-ocr-eng python3-pil fonts-dejavu-core
+          /usr/bin/python3 -B -m unittest discover -s harness/tests/host -p 'netfix_about*_test.py' -v
+          source/scripts/build-fwprep.sh host
+      - name: Download a clean copy of iOS 27.2.1
+        timeout-minutes: 12
+        run: |
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+            --max-time 600 --retry-max-time 660 -C - -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
+          test "$(stat -c %s "$IDROID_LOCAL_DIR/fw.ipsw")" = 11435790353
+      - name: Prepare the default iPhone system
+        timeout-minutes: 11
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          source/build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \
+            -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/source/build/android/ikernel" \
+            < "$IDROID_LOCAL_DIR/fw.ipsw" >/dev/null 2>&1
+          rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
+      - name: Check Settings About before and after restart with loopback only
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          # Create the isolated network first and drop privileges before running any guest code.
+          sudo -n unshare --net -- /bin/bash -euc '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 OMP_THREAD_LIMIT=2 \
+              GITHUB_ACTIONS=true GITHUB_WORKSPACE="$3" IDROID_LOCAL_DIR="$3/work/local" \
+              /usr/bin/python3 -Bu "$3/harness/scripts/netfix_about_run.py"
+          ' about "$(id -u)" "$(id -g)" "$GITHUB_WORKSPACE"
+      - name: Remove disposable firmware
+        if: always()
+        run: |
+          test "$IDROID_LOCAL_DIR" = "$GITHUB_WORKSPACE/work/local"
+          rm -rf -- "$IDROID_LOCAL_DIR"
