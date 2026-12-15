@@ -1,0 +1,6 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.idroid.keystorelab">
+    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="33"/>
+    <application android:allowBackup="false" android:debuggable="true"/>
+    <instrumentation android:name=".Check" android:targetPackage="dev.idroid.keystorelab"/>
+</manifest>
