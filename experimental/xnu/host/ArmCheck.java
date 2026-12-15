@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.util.concurrent.TimeUnit;
 
 public final class ArmCheck {
+    static final class NextPhase extends RuntimeException {}
     public static void main(String[] args) throws Exception {
         File out = new File(args[0]).getCanonicalFile();
         File base = new File(args[1]).getCanonicalFile();
@@ -15,10 +16,13 @@ public final class ArmCheck {
         System.out.println("XNU_NATIVE selftest=pass");
         VmTools vm = new VmTools(x.root,"/usr/bin/qemu-system-aarch64",Map.of("PATH","/usr/bin:/bin"),
                 path -> new FileInputStream(new File(out,"assets/" + path)));
+        String boundary = args[2];
+        try {
         XnuSetup.prepare(vm, new XnuSetup.Progress() {
             String last = "";
             int pct = -1;
             public void step(String stage,int v,String ignored) {
+                if (stage.equals("hosted27:" + boundary) && ignored.isEmpty() && v==0) throw new NextPhase();
                 if (!stage.equals(last) || v-pct>=20) {
                     System.out.println("XNU_SETUP " + stage + " " + v);
                     last = stage; pct = v;
@@ -31,6 +35,11 @@ public final class ArmCheck {
             }
             public void log(String ignored) {}
         }, () -> false);
+        } catch (NextPhase stop) {
+            System.out.println("XNU_COMPLETED before="+boundary);
+            return;
+        }
+        if (!boundary.equals("boot")) throw new IOException("Unexpected setup phase");
         x.prepareSession();
         System.out.println("XNU_IMAGE verified=1");
         File dst = new File(x.root, "boot.txt");
@@ -47,6 +56,13 @@ public final class ArmCheck {
                 }
                 if (first >= 0 && i-first >= 45 && new File(x.session, "display.sock").exists()) {
                     System.out.println("XNU_BOOT alive_after_frame=45 display_socket=1");
+                    Process display = new ProcessBuilder("build/probe-frame",new File(x.session,"display.sock").getPath())
+                            .inheritIO().start();
+                    if (!display.waitFor(55,TimeUnit.SECONDS)) {
+                        display.destroyForcibly();
+                        throw new IOException("No display response");
+                    }
+                    if (display.exitValue()!=0 || !p.isAlive()) throw new IOException("No visible display data");
                     return;
                 }
                 if (i%15 == 0) System.out.println("XNU_BOOT elapsed=" + i);

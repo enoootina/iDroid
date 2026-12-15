@@ -44,16 +44,26 @@ jobs:
           JDK=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")
           cd build/adapter/app/src/main/cpp
           cc -O3 -fPIC -shared -I"$JDK/include" -I"$JDK/include/linux" unpack.c lzfse/*.c -o "$GITHUB_WORKSPACE/build/libunpack.so"
-      - name: Prepare disposable iOS 27 and require a first frame marker
+      - name: Build the read-only display client
         run: |
-          set -euo pipefail
+          C=build/adapter/app/src/main/cpp
+          cc -O2 -Wall -I"$C" experimental/xnu/host/display.c "$C/xhd.c" -o build/probe-frame
           mkdir -p "$GUEST"
-          ulimit -c 0
-          java -Xmx2g -Djava.library.path="$PWD/build" -cp build/classes:/usr/share/java/com.android.json.jar com.asoft.ios.ArmCheck "$PWD/build/check" "$GUEST" 2>build/errors || {
-            python3 experimental/xnu/host/results.py
-            exit 1
-          }
-          python3 experimental/xnu/host/results.py
+      - name: Fetch the original iOS image and check bytes
+        timeout-minutes: 14
+        run: bash experimental/xnu/host/run.sh decrypt
+      - name: Prepare system volumes and validate against the release
+        timeout-minutes: 12
+        run: bash experimental/xnu/host/run.sh kit
+      - name: Build the data seed in a disposable offline VM
+        timeout-minutes: 28
+        run: bash experimental/xnu/host/run.sh kernel
+      - name: Build XNU kernel collection and check its manifest
+        timeout-minutes: 14
+        run: bash experimental/xnu/host/run.sh manifest
+      - name: Require ready, persistent engine and actual nonuniform frame
+        timeout-minutes: 8
+        run: bash experimental/xnu/host/run.sh boot
       - name: Discard guest and diagnostic files
         if: always()
         run: rm -rf -- "$GUEST" build/errors build/engine.apk

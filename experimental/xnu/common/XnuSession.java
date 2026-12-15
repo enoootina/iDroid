@@ -44,9 +44,21 @@ final class XnuSession {
         } finally { if (p.isAlive()) p.destroyForcibly(); }
     }
 
+    // A normal exit can leave the PID marker behind. Never kill a process based on
+    // this file. Only recycle the previous session once its process has gone.
+    void checkPrevious() throws IOException {
+        File marker = new File(session, "xnuhost.pid");
+        if (!marker.exists()) return;
+        if (!marker.isFile() || marker.length()>16) throw new IOException("Invalid previous session marker");
+        String pid = new String(Files.readAllBytes(marker.toPath()), StandardCharsets.US_ASCII).trim();
+        if (!pid.matches("[1-9][0-9]{0,8}")) throw new IOException("Invalid previous session PID");
+        if (!Files.notExists(new File("/proc", pid).toPath()))
+            throw new IOException("Предыдущий процесс XNU ещё работает. Повторите запуск после его остановки.");
+    }
+
     void prepareSession() throws IOException {
         if (!XnuSetup.complete(root)) throw new IOException("Image verification failed");
-        if (new File(session, "xnuhost.pid").exists()) throw new IOException("Check previous XNU session");
+        checkPrevious();
         HostedSetupCore.deleteTree(session);
         if (!session.mkdirs()) throw new IOException("Cannot create XNU session");
         if (!data.mkdirs() && !data.isDirectory()) throw new IOException("Cannot create XNU data directory");
@@ -56,6 +68,7 @@ final class XnuSession {
             try (RandomAccessFile f = new RandomAccessFile(tmp, "rw")) {
                 f.setLength(0);
                 f.setLength(32L << 30);
+                f.getFD().sync();
             }
             Files.move(tmp.toPath(),disk.toPath());
         }
