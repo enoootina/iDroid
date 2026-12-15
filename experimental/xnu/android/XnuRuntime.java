@@ -16,7 +16,7 @@ public final class XnuRuntime extends Service {
     private static final String CHANNEL = "xnu-session";
     private static final int NOTICE = 6627;
     private static final AtomicBoolean ACTIVE = new AtomicBoolean();
-    private static volatile boolean screen, conflict;
+    private static volatile boolean screen, conflict, sleeping, twoD;
     private static volatile String status = "";
     private static volatile int progress = -1;
     private static volatile String lastPhase = "";
@@ -26,6 +26,11 @@ public final class XnuRuntime extends Service {
     private static final String CHECK = "check";
     public static boolean busy() { return ACTIVE.get(); }
     public static boolean hasScreen() { return screen; }
+    static boolean sleeping() { return sleeping; }
+    static boolean only2D() { return twoD; }
+    public static String graphicsWarning() {
+        return XnuDisplayState.graphicsWarning(new File("/dev/kgsl-3d0").exists(), Os.uname().release);
+    }
     public static boolean conflict() { return conflict; }
     public static String status() { return status; }
     public static int progress() { return progress; }
@@ -77,7 +82,7 @@ public final class XnuRuntime extends Service {
         if (started || !ACTIVE.compareAndSet(false,true)) return START_NOT_STICKY;
         started = true;
         cancel.set(false);
-        conflict = screen = false;
+        conflict = screen = sleeping = twoD = false;
         lastPhase = "";
         update("Проверка совместимости",-1);
         boolean checkOnly = CHECK.equals(intent.getAction());
@@ -163,13 +168,15 @@ public final class XnuRuntime extends Service {
                 if (cancel.get()) return;
                 if (checkOnly) {
                     HostedDisplay.Plan plan = displayPlan();
+                    String gpu = graphicsWarning();
+                    if (gpu.isEmpty()) gpu = "Драйвер Adreno обнаружен. Вывод 3D проверяется при запуске.";
                     String limit = ModeLock.mayLimitChildren(this)
                         ? "Android может ограничивать дочерние процессы. Проверьте параметры разработчика."
                         : "Проверка iDroid не выявила ограничения процессов.";
                     end = String.format(Locale.getDefault(),
                             "Самотест XNU и запуск QEMU прошли. Прошивка не загружалась.%n" +
-                            "ОЗУ %.1f ГБ · свободно %.1f ГБ · кадр %d × %d%n%s",
-                            info.totalMem/1e9, x.root.getUsableSpace()/1e9, plan.frameW(), plan.frameH(), limit);
+                            "ОЗУ %.1f ГБ · свободно %.1f ГБ · кадр %d × %d%n%s%n%s",
+                            info.totalMem/1e9, x.root.getUsableSpace()/1e9, plan.frameW(), plan.frameH(), gpu, limit);
                     return;
                 }
                 XnuSetup.prepare(vm, reporter, cancel::get);
@@ -186,22 +193,28 @@ public final class XnuRuntime extends Service {
             }
             for (String setting : HostedNet.sets(this)) { cmd.add("--set"); cmd.add(setting); }
             if (cancel.get()) return;
+            File engineLog = new File(x.root,"xnuhost.log");
             pid = Render.spawnLifeLine(cmd.toArray(new String[0]),
                     new String[]{"HOME="+x.root, "TMPDIR="+getCacheDir(), "PATH=/system/bin"},
-                    new File(x.root,"xnuhost.log").getPath(),getFilesDir().getPath(),false);
+                    engineLog.getPath(),getFilesDir().getPath(),false);
             if (pid<=0) throw new IOException("Не удалось запустить процесс XNU");
             long t0 = SystemClock.elapsedRealtime();
             File ready = new File(x.session,"ready");
+            File power = new File(x.session,"display-power");
             while (!cancel.get()) {
                 if (!Render.alive(pid)) {
                     int exit = Render.endStatus(pid);
                     pid = -1;
                     throw new IOException("XNU завершился. Код " + exit);
                 }
+                sleeping = XnuDisplayState.sleeping(power);
                 if (!screen && ready.isFile() && new File(x.session,"display.sock").exists()
                         && new File(x.session,"input.sock").exists()) {
+                    twoD = XnuDisplayState.twoDimensional(engineLog);
                     screen = true;
-                    update("iOS запущена",-1);
+                    long elapsed = (SystemClock.elapsedRealtime()-t0)/1000;
+                    update("Первый кадр через " + elapsed + " с. " +
+                            (twoD ? "Доступно только 2D. Рабочий стол может не появиться." : "Канал ввода открыт."),-1);
                 }
                 if (!screen && SystemClock.elapsedRealtime()-t0>300000)
                     throw new IOException(ready.isFile() ? "Не подключены экран или ввод" : "Нет первого кадра за 5 минут");

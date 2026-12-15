@@ -103,22 +103,28 @@ public final class DualActivity extends Activity {
         processCheckPending=true;
         new Thread(()->{
             boolean limited=ModeLock.mayLimitChildren(getApplicationContext());
+            String graphics=Build.SUPPORTED_ABIS.length>0 && "arm64-v8a".equals(Build.SUPPORTED_ABIS[0])
+                    ? XnuRuntime.graphicsWarning() : "";
             ui.post(()->{
                 processCheckPending=false;
-                if (!isFinishing() && !isDestroyed() && !XnuRuntime.busy()) confirm(limited);
+                if (!isFinishing() && !isDestroyed() && !XnuRuntime.busy()) confirm(limited,graphics);
             });
         },"xnu-process-check").start();
     }
-    private void confirm(boolean limited) {
+    private void confirm(boolean limited, String graphics) {
         boolean installed=XnuRuntime.installed(this);
-        if (installed && !limited) { begin(); return; }
+        if (installed && !limited && graphics.isEmpty()) { begin(); return; }
         String available = String.format(java.util.Locale.getDefault(),"%.1f",getFilesDir().getUsableSpace()/1e9);
         String setup=installed?"":"Загрузка с серверов Apple займёт около 11,4 ГБ, также понадобятся файлы с GitHub. " +
                 "Для первой установки ориентируйтесь на 25 ГБ свободного места. Сейчас доступно " +
                 available + " ГБ. Данные iKernel сохранятся.";
+        java.util.List<String> notes=new java.util.ArrayList<>();
+        if (!setup.isEmpty()) notes.add(setup);
+        if (!graphics.isEmpty()) notes.add(graphics);
+        if (limited) notes.add(LIMIT_NOTE);
         AlertDialog.Builder dialog=new AlertDialog.Builder(this)
             .setTitle(installed?"Запустить XNU?":"Подготовить iOS для XNU?")
-            .setMessage(setup + (limited ? (installed ? "" : "\n\n") + LIMIT_NOTE : ""))
+            .setMessage(String.join("\n\n",notes))
             .setNegativeButton("Отмена",null).setPositiveButton("Продолжить",(d,w)->begin());
         if (limited && Build.VERSION.SDK_INT >= 34) {
             dialog.setNeutralButton("Параметры",(d,w)->{

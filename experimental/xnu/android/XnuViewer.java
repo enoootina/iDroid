@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.graphics.Color;
 import android.os.*;
 import android.view.Gravity;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.*;
 import java.io.File;
@@ -12,8 +13,9 @@ import java.io.File;
 public final class XnuViewer extends Activity {
     private HostedScreenView screen;
     private FrameLayout stage;
+    private TextView wake;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private boolean powerDown;
+    private int pressed;
     private int frameW, frameH;
 
     // The guest is sized once at boot. Its hello may arrive after the Android
@@ -31,23 +33,36 @@ public final class XnuViewer extends Activity {
         lp.height = fit.height;
         screen.setLayoutParams(lp);
         screen.postOnAnimation(() -> {
-            if (hasWindowFocus() && !isFinishing() && !isDestroyed()) screen.setTouchLocked(false);
+            if (hasWindowFocus() && !isFinishing() && !isDestroyed()) screen.setTouchLocked(XnuRuntime.sleeping());
         });
     }
 
     private final Runnable poll = new Runnable() {
         @Override public void run() {
             if (!XnuRuntime.hasScreen()) { finish(); return; }
+            boolean sleeping = XnuRuntime.sleeping();
+            if ((wake.getVisibility()==View.VISIBLE) != sleeping) {
+                wake.setVisibility(sleeping ? View.VISIBLE : View.GONE);
+                screen.setTouchLocked(sleeping || !hasWindowFocus());
+                if (sleeping) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                else getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
             if (frameW != screen.frameWidth() || frameH != screen.frameHeight()) fit();
             ui.postDelayed(this,350);
         }
     };
-    private final Runnable releasePower = () -> {
-        if (powerDown) {
-            screen.sendKey(HostedInputLink.KEY_POWER,false);
-            powerDown = false;
+    private final Runnable releaseKey = () -> {
+        if (pressed != 0) {
+            screen.sendKey(pressed,false);
+            pressed = 0;
         }
     };
+    private void press(int key) {
+        if (pressed != 0) return;
+        pressed = key;
+        screen.sendKey(key,true);
+        ui.postDelayed(releaseKey,110);
+    }
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         if (!XnuRuntime.hasScreen()) { finish(); return; }
@@ -59,6 +74,17 @@ public final class XnuViewer extends Activity {
         screen = new HostedScreenView(this,new File(getFilesDir(),"hosted27/run/session"));
         stage = new FrameLayout(this);
         stage.addView(screen,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+        wake = new TextView(this);
+        wake.setBackgroundColor(Color.BLACK);
+        wake.setTextColor(Color.WHITE);
+        wake.setTextSize(17);
+        wake.setGravity(Gravity.CENTER);
+        wake.setText("Экран iOS выключен\nКоснитесь, чтобы включить");
+        wake.setVisibility(View.GONE);
+        wake.setOnClickListener(v -> {
+            if (XnuRuntime.sleeping()) press(HostedInputLink.KEY_HOMEPAGE);
+        });
+        stage.addView(wake,new FrameLayout.LayoutParams(-1,-1));
         stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> fit());
         box.addView(stage,new LinearLayout.LayoutParams(-1,0,1f));
         LinearLayout toolbar = new LinearLayout(this);
@@ -68,27 +94,29 @@ public final class XnuViewer extends Activity {
             button.setText(item);
             button.setOnClickListener(v -> {
                 if (item.equals("Режимы")) finish();
-                else if (item.equals("Домой")) screen.swipeHome();
-                else if (!powerDown) {
-                    powerDown = true;
-                    screen.sendKey(HostedInputLink.KEY_POWER,true);
-                    ui.postDelayed(releasePower,110);
-                }
+                else if (item.equals("Экран")) press(HostedInputLink.KEY_POWER);
+                else if (XnuRuntime.sleeping()) press(HostedInputLink.KEY_HOMEPAGE);
+                else screen.swipeHome();
             });
             toolbar.addView(button,new LinearLayout.LayoutParams(0,-2,1f));
         }
         box.addView(toolbar,new LinearLayout.LayoutParams(-1,-2));
         setContentView(box);
+        if (XnuRuntime.only2D())
+            Toast.makeText(this,"XNU работает без 3D. Рабочий стол может не появиться.",Toast.LENGTH_LONG).show();
         ui.post(poll);
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (screen != null) screen.setTouchLocked(!focused);
-        if (!focused) releasePower.run();
+        if (screen != null) screen.setTouchLocked(!focused || XnuRuntime.sleeping());
+        if (!focused) {
+            ui.removeCallbacks(releaseKey);
+            releaseKey.run();
+        }
     }
     @Override protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
-        releasePower.run();
+        releaseKey.run();
         if (screen != null) screen.release();
         super.onDestroy();
     }
