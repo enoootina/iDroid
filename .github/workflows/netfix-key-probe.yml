@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Credential-free comparison of key providers and access controls on one disposable guest.
-name: NetFix native P-256 comparison (LLVM)
+name: NetFix Settings verification and guest checks
 
 on:
   push:
-    branches: [netfix-key-portable]
+    branches: [netfix-settings-checks]
     paths:
       - .github/workflows/netfix-key-probe.yml
       - scripts/netfix-key-probe.py
       - scripts/netfix-verify-runtime-pins.py
       - tests/probes/netfix_key_probe.c
+      - tests/probes/netfix_locks.h
+      - tests/probes/netfix_hsa_check.h
+      - scripts/netfix_settings_ui.py
       - scripts/netfix-key-build.py
       - tests/host/netfix_key_probe_test.py
   workflow_dispatch:
@@ -19,26 +22,26 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-key-portable-${{ github.ref }}
+  group: netfix-settings-checks-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: 6ebe6595c3a2c801c209354d18bcce6c160833f2
+  PRODUCTION_SHA: ea248ec9ef66567a636b245a3b8a33d16ada7f97
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. The mode controls both the reviewed source paths and the kernel flag.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ARTIFACT_ID: '16827643465'
-  ACM_KERNEL_RUN_ID: '49429393545'
-  ACM_KERNEL_ZIP_SIZE: '8050939'
-  ACM_KERNEL_ZIP_SHA256: 063374a9c68e8e4d90cbc0d418b95eabf64e9565bba809213ef7444b1c888dc2
-  ACM_KERNEL_SHA256: 17048ac0946ee197b1d75b049f5b634433f946bac9c2c509dbebb2719f471bf6
+  ACM_KERNEL_ARTIFACT_ID: '16834936982'
+  ACM_KERNEL_RUN_ID: '49443272128'
+  ACM_KERNEL_ZIP_SIZE: '8054284'
+  ACM_KERNEL_ZIP_SHA256: 3c0fcf8c975f8fba779ad1444e182fa5aec7f60b87f31c6d8355aae5eb326cd0
+  ACM_KERNEL_SHA256: c9f8ab40e85c4dc229ce63dece46b666760e539db1b54561d2b38cf64d91f95e
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   keyprobe:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-key-portable'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-checks'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -70,7 +73,7 @@ jobs:
 
   runtime:
     needs: keyprobe
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-key-portable'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-checks'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 38
     env:
@@ -113,6 +116,15 @@ jobs:
         run: |
           python3 harness/scripts/netfix-verify-runtime-pins.py
 
+      - name: Local recognition of blank Settings screens
+        run: |
+          set -euo pipefail
+          if ! command -v tesseract; then
+            sudo apt-get -q update
+            sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          fi
+          tesseract --list-langs | grep -Fx eng
+
       - name: Native fwprep toolchain
         uses: actions/setup-go@v7
         with:
@@ -149,8 +161,8 @@ jobs:
           test -f "$IDROID_LOCAL_DIR/root/sbin/launchd"
           df -h "$IDROID_LOCAL_DIR"
 
-      - name: Run four key and access control cases on a single boot
-        timeout-minutes: 12
+      - name: Check keys, open locks, verification port and blank Settings form
+        timeout-minutes: 16
         env:
           NETFIX_PROBE_SHA256: ${{ needs.keyprobe.outputs.sha256 }}
         run: |

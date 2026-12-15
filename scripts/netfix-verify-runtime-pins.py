@@ -11,7 +11,7 @@ baseline = os.environ['BASELINE_PRODUCTION_SHA']
 guest_source = os.environ['GUEST_SOURCE_SHA']
 runtime_kind = os.environ['RUNTIME_KIND']
 modes = {'acm-audit-only': 'netfix-acm-probe',
-         'acm-empty-context-experiment': 'netfix-acm-context'}
+         'acm-empty-context-experiment': 'netfix-settings-compat'}
 if runtime_kind not in modes:
     raise SystemExit('Unreviewed ACM runtime mode')
 kernel_branch = modes[runtime_kind]
@@ -48,6 +48,10 @@ if runtime_kind == 'acm-empty-context-experiment':
                       'kernel/acm_context.cpp', 'kernel/acm_context.h', 'kernel/acm_context_bridge.h',
                       'tests/host/acm_context_test.cpp', 'tests/host/acm_context_bridge_test.cpp',
                       'kernel/auth_trace.h', 'tests/host/auth_trace_test.cpp'}
+    probe_allowed |= {'kernel/bsd.cpp', 'kernel/open_lock.h', 'tests/host/open_lock_test.cpp',
+                      'tools/fwprep/launchd.go', 'tools/fwprep/netfix_hsa_test.go'}
+if production_tree != 'a0a207f05456b142dc811b891b1b4da48e108d81':
+    raise SystemExit('Unexpected kernel and fwprep tree')
 if set(probe_changes) != probe_allowed:
     raise SystemExit('Diagnostic source differs from the reviewed paths for its mode')
 subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', guest_source, baseline], check=True)
@@ -106,6 +110,9 @@ with tempfile.TemporaryDirectory(prefix='netfix-artifacts-', dir=os.environ['RUN
         if spec['name'] == 'acm-kernel' and not any(
                 j.get('name') == 'iokit' and j.get('conclusion') == 'success' for j in jobs):
             raise SystemExit('The pinned diagnostic must pass its native ARM64 IOKit checks')
+        if spec['name'] == 'acm-kernel' and not any(
+                j.get('name') == 'fwprep' and j.get('conclusion') == 'success' for j in jobs):
+            raise SystemExit('The pinned fwprep tests must pass')
         archive_path = pathlib.Path(temp) / (str(spec['id']) + '.zip')
         with archive_path.open('wb') as stream:
             subprocess.run(['gh', 'api', 'repos/' + repo + '/actions/artifacts/' + str(spec['id']) + '/zip'],

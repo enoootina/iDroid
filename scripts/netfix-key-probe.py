@@ -110,15 +110,72 @@ def register(root, probe, digest):
     return status, trigger
 
 
+# Only these numeric error conditions are counted, without recording free text.
+CHECKS = {
+    "key_decode": (b"SecKeyCreateRandomKey", b"-26275"),
+    "key_context": (b"SecKeyCreateRandomKey", b"-26276"),
+    "reference": (b"Failed to create reference key",),
+    "adi": (b"ADIProvisioningEnd", b"-43004"),
+    "anisette": (b"AKAnisetteError", b"-8004"),
+    "service_absent": (b"com_apple_driver_FairPlayIOKit", b"-> 0"),
+    "missing_chip": (b"Failed to get ChipID",),
+    "ctk_invalid_type": (b"Unexpected aks_key_type",),
+    "hsa_lookup": (b"AUTH_TRACE role=", b"target=hsa "),
+}
+
+
+def service_installed(root):
+    cache = root / "System/Library/xpc/launchd.plist"
+    disabled = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+    name, label = "com.apple.hsa-authentication-server", "com.apple.imagent"
+    def owners(path):
+        jobs = plistlib.loads(path.read_bytes())["LaunchDaemons"]
+        return [v for v in jobs.values() if isinstance(v, dict) and isinstance(v.get("MachServices"), dict)
+                and name in v["MachServices"]]
+    original, configured = owners(cache.with_name("launchd.plist.orig")), owners(cache)
+    retained = False
+    if len(original) == len(configured) == 1 and original[0].get("Label") == label:
+        reference = dict(original[0])
+        for k in ("RunAtLoad", "KeepAlive", "LaunchEvents"):
+            reference.pop(k, None)
+        retained = configured == [reference] and not plistlib.loads(disabled.read_bytes()).get(label)
+    print(f"NETFIX_HSA original_owners={len(original)} retained_owners={len(configured)} "
+          f"unchanged_on_demand={int(retained)}")
+    return retained
+
+
+def auxiliary(data):
+    patterns = {
+        "LOCKS": rb"NETFIX_LOCKS RESULT status=(ok|failed) stage=(ok|create|write|first|second|single|both|preserve|release|exclusive|truncate|unlink|close) code=(-?[0-9]{1,10})",
+        "HSA": rb"NETFIX_HSA RESULT status=(ok|failed) stage=(ok|symbols|bootstrap|lookup) code=(-?[0-9]{1,10})",
+    }
+    valid = data.splitlines().count(b"NETFIX_AUX DONE") == 1
+    for name, pattern in patterns.items():
+        lines = [line for line in data.splitlines() if line.startswith(("NETFIX_" + name).encode())]
+        match = re.fullmatch(pattern, lines[0]) if len(lines) == 1 else None
+        if not match:
+            print(f"NETFIX_{name} incomplete=1")
+            valid = False
+            continue
+        status, stage, code = match[1].decode(), match[2].decode(), int(match[3])
+        print(f"NETFIX_{name} status={status} stage={stage} code={code}")
+        valid = valid and (status, stage, code) == ("ok", "ok", 0)
+    return valid
+
+
 class Counters(threading.Thread):
     """Discard raw boot output. Counts cover all callers and cannot prove causality."""
     def __init__(self, stream):
         super().__init__(daemon=True)
         self.stream = stream
         self.unsupported = self.shape132 = self.probe_seen = self.dyld_error = 0
+        self.errors = dict.fromkeys(CHECKS, 0)
 
     def run(self):
         while line := self.stream.readline(65536):
+            for key, words in CHECKS.items():
+                if words[0] in line and all(w in line for w in words[1:]):
+                    self.errors[key] += 1
             if b"netfix_key_probe" in line:
                 self.probe_seen = 1
             if any(k in line for k in (b"Symbol not found:", b"Library not loaded:", b"missing symbol called")):
@@ -222,7 +279,9 @@ def main():
         raise ValueError("expected disposable workspace")
     root = work / "root"
     print("NETFIX_KEY SIGNIN NOT_RUN")
+    import netfix_settings_ui as ui
     home = prepare(root, source)
+    retained = service_installed(root)
     status, trigger = register(root, ws / "probe/netfix_key_probe", os.environ["NETFIX_PROBE_SHA256"])
     with tempfile.TemporaryDirectory(dir=work) as private:
         kernel = Path(private) / "ikernel"
@@ -230,16 +289,35 @@ def main():
         kernel.chmod(0o700)
         if boot.sha256(kernel) != os.environ["ACM_KERNEL_SHA256"]:
             raise ValueError("kernel digest")
-        panel = boot.Panel(PORT)
+        panel = ui.settings_panel(boot, PORT)
         proc = subprocess.Popen([str(kernel), "--root", str(root), "--panel-port", str(PORT),
-                                 "--log", "missing,load", "--experimental-acm-context", "/sbin/launchd"],
+                                 "--log", "missing,load,trap", "--only", "akd,adid,ctkd,mobileactivationd",
+                                 "--guest-env", "OS_ACTIVITY_DT_MODE=1",
+                                 "--experimental-acm-context", "/sbin/launchd"],
                                 cwd=work, env=boot.child_environment(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             counters = Counters(proc.stdout)
             counters.start()
             panel.start()
-            passed = compare(proc, kernel, home, status, trigger, counters)
+            keys_ok = compare(proc, kernel, home, status, trigger, counters)
+            deadline = time.monotonic() + 18
+            while b"NETFIX_AUX DONE" not in read_status(status).splitlines() and time.monotonic() < deadline:
+                time.sleep(.25)
+            services_ok = auxiliary(read_status(status))
+            before = counters.errors.copy()
+            before_aks = counters.unsupported
+            print("NETFIX_SETTINGS preflight", *(f"{k}={v}" for k, v in before.items()))
+            form = ui.reach_form(boot, panel, kernel, work)
+            time.sleep(14)
+            after = counters.errors.copy()
+            active = set(boot.kernel_processes(kernel).values())
+            print("NETFIX_SETTINGS during_ui", *(f"{k}={after[k] - before[k]}" for k in CHECKS),
+                  f"aks43={counters.unsupported-before_aks}")
+            print(f"NETFIX_SETTINGS form={int(form)} provider={int(retained)} checks={int(services_ok)} "
+                  f"keys={int(keys_ok)} ctkd={int('ctkd' in active)} imagent={int('imagent' in active)} "
+                  "signin=NOT_RUN")
+            passed = keys_ok and retained and services_ok and form
         finally:
             panel.stop_event.set()
             remaining = boot.stop_kernel(kernel, proc)

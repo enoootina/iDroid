@@ -15,7 +15,7 @@ import tempfile
 
 LIBRARIES = {
     "/usr/lib/libSystem.B.dylib":
-        "access sleep puts printf fflush memcpy memset __stack_chk_guard __stack_chk_fail dyld_stub_binder",
+        "access sleep puts printf fflush mkstemp open close read write lseek unlink __error dlsym memcpy memset __stack_chk_guard __stack_chk_fail dyld_stub_binder",
     "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation":
         "kCFBooleanFalse kCFErrorDomainOSStatus kCFTypeDictionaryKeyCallBacks kCFTypeDictionaryValueCallBacks "
         "CFDictionaryCreate CFDictionaryGetValue CFNumberCreate CFDataCreate CFErrorGetDomain CFErrorGetCode "

@@ -42,6 +42,37 @@ class Comparison(unittest.TestCase):
         self.assertEqual(probe.parse(failed)[2], ("enclave_default", "create", "osstatus", -26275, "unknown"))
         self.assertEqual(probe.parse(failed)[3], ("enclave_acl", "create", "osstatus", -26275, "unknown"))
 
+    def test_auxiliary(self):
+        combined = (b"NETFIX_LOCKS RESULT status=ok stage=ok code=0\n"
+                    b"NETFIX_HSA RESULT status=ok stage=ok code=0\nNETFIX_AUX DONE\n")
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(probe.auxiliary(combined))
+            for invalid in (combined + combined, combined.replace(b"code=0", b"code=1"),
+                            combined.replace(b"stage=ok", b"stage=untrusted"), b""):
+                self.assertFalse(probe.auxiliary(invalid))
+        self.assertNotIn("untrusted", out.getvalue())
+
+    def test_original_service(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            cache = root / "System/Library/xpc/launchd.plist"
+            disabled = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+            cache.parent.mkdir(parents=True)
+            disabled.parent.mkdir(parents=True)
+            disabled.write_bytes(plistlib.dumps({}))
+            job = {"Label": "com.apple.imagent", "MachServices": {"com.apple.hsa-authentication-server": True}}
+            doc = {"LaunchDaemons": {"owner": job}}
+            cache.write_bytes(plistlib.dumps(doc))
+            job["RunAtLoad"] = True
+            cache.with_name("launchd.plist.orig").write_bytes(plistlib.dumps(doc))
+            self.assertTrue(probe.service_installed(root))
+            disabled.write_bytes(plistlib.dumps({"com.apple.imagent": True}))
+            self.assertFalse(probe.service_installed(root))
+            disabled.write_bytes(plistlib.dumps({}))
+            job["Program"] = "changed"
+            cache.write_bytes(plistlib.dumps(doc))
+            self.assertFalse(probe.service_installed(root))
+
     def test_control_signals(self):
         names = [probe.gate(Path("netfix-key-probe.go"), mode).name for mode in probe.MODES]
         self.assertEqual(len(set(names)), 4)

@@ -5,6 +5,9 @@
 // swiftlang/swift-corelibs-foundation, Sources/CoreFoundation/include/CF*.h.
 // The only implementations of these APIs are in the running guest frameworks.
 
+#include "netfix_locks.h"
+#include "netfix_hsa_check.h"
+
 typedef const void *Ref;
 typedef unsigned char Boolean;
 typedef long Index;
@@ -134,5 +137,9 @@ int main(void) {
     }
     puts("NETFIX_KEY DONE");
     fflush(0);
-    return passed ? 0 : 1;
+    int locks = netfix_test_locks();
+    int hsa = netfix_test_hsa();
+    puts("NETFIX_AUX DONE");
+    fflush(0);
+    return passed && locks && hsa ? 0 : 1;
 }
