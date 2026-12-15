@@ -40,13 +40,13 @@ jobs:
           unzip -p build/release/NetFix-XNU.apk lib/arm64-v8a/libxnuhost.so > build/packaged
           cmp build/packaged build/check/lib/arm64-v8a/libxnuhost.so
           install -m755 build/packaged build/check/lib/arm64-v8a/libxnuhost.so
-          python3 -B experimental/xnu/host/test_settings_form.py > /dev/null
           test "$(uname -m)" = aarch64
           df -h .
       - name: Install system emulator for the two image preparation tasks
         run: |
           sudo apt-get -qq update
           sudo apt-get -qy --no-install-recommends install qemu-system-arm libandroid-json-java python3-pil tesseract-ocr tesseract-ocr-eng >/dev/null
+          /usr/bin/python3 -B experimental/xnu/host/test_settings_form.py > /dev/null
           command -v qemu-system-aarch64
           qemu-system-aarch64 -cpu help | grep -E "cortex-a7[26]"
       - name: Build the setup adapter and the public compression library
