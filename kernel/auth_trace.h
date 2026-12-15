@@ -16,6 +16,10 @@
 namespace idroid::auth_trace {
 inline const char* role_for_path(std::string_view p) {
   if (p == "/usr/local/bin/netfix_smoke") return "probe";
+  if (p == "/System/Cryptexes/App/usr/libexec/AuthenticationServicesAgent" ||
+      p == "/private/preboot/Cryptexes/App/usr/libexec/AuthenticationServicesAgent") return "auth-services";
+  if (p == "/System/Cryptexes/App/usr/libexec/browserkitd" ||
+      p == "/private/preboot/Cryptexes/App/usr/libexec/browserkitd") return "browserkit";
   if (!(p.starts_with("/System/Library/") || p.starts_with("/System/Applications/") ||
         p.starts_with("/Applications/") || p.starts_with("/usr/libexec/") ||
         p.starts_with("/usr/sbin/"))) return nullptr;

@@ -281,6 +281,16 @@ def main():
     original = cache.read_bytes()
     doc = plistlib.loads(original)
     jobs = doc["LaunchDaemons"]
+    # Only for a throwaway boot. Do not edit the installed phone or infer a user sign-in.
+    appos_start = os.environ.get("SAFARI_APPOS_START") == "1"
+    if appos_start:
+        for name in ("AuthenticationServicesAgent", "browserkitd"):
+            path = "/System/Cryptexes/App/usr/libexec/" + name
+            matches = [j for j in jobs.values() if isinstance(j, dict) and j.get("Program") == path]
+            if len(matches) != 1:
+                raise SystemExit("unexpected AppOS program count for " + name)
+            matches[0]["RunAtLoad"] = True
+        print("NETFIX_APPOS_EXPERIMENT disposable_run_at_load=1", flush=True)
     labels = {job.get("Label") for job in jobs.values() if isinstance(job, dict)}
     original_jobs = plistlib.loads(cache.with_name("launchd.plist.orig").read_bytes())["LaunchDaemons"]
     # A launchd Label is not a Mach service name. The phone's previous build
@@ -530,6 +540,7 @@ def main():
             r"NETFIX AUTH_TRACE role=(?:settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|transparencyd|familycircled|networkserviceproxy|amsengagementd|syncdefaultsd|bluetoothd|safari|auth-services|browserkit|webkit-content|webkit-enhanced|webkit-captive|webkit-gpu|webkit-networking|dns|probe) "
             r"pid=-?\d+ host=\d+ ms=\d+ stage=(?:start|exit|bootstrap|peer|ipc-error|ipc-probe|connect|socket-error|necp|signature-error) code=\d+ status=\d+ detail=-?\d+ "
             r"target=(?:none|other|kv-sync|setsockopt|getsockopt|transparency|family|networkproxy|engagement|authkit|appleaccount|appleidsetup|amsaccount|accounts|cdp|push|followup|devicecheck|identityservices|cloud|security|trust|urlsession|settings|akd|appleaccountd|appleidsetupd|accountsd|amsaccountsd|appstore|appstored|itunesstored|securityd|trustd|nsurlsessiond|cdpd|apsd|cloudd|adid|followupd|devicecheckd|identityservicesd|transparencyd|familycircled|networkserviceproxy|amsengagementd|syncdefaultsd|bluetoothd|safari|auth-services|browserkit|webkit-content|webkit-enhanced|webkit-captive|webkit-gpu|webkit-networking|dns|probe) capped=[01]")
+        appos_events = {name: [] for name in ("auth-services", "browserkit")}
         auth_trace_probe_stages = set()
         push_pids = set()
         push_peers = set()
@@ -595,6 +606,8 @@ def main():
                         auth_trace_events.append(entry)
                         fields = dict(item.split("=", 1) for item in entry.split()[2:])
                         role, stage, target = fields["role"], fields["stage"], fields["target"]
+                        if role in appos_events and stage in ("start", "exit", "peer", "bootstrap", "signature-error"):
+                            appos_events[role].append((stage, fields["pid"], fields["status"]))
                         if role == "apsd" and stage == "start":
                             push_pids.add(fields["pid"])
                         if role == "apsd" and stage == "exit":
@@ -788,6 +801,17 @@ def main():
         results.append(f"NETFIX_AUTH_TRACE_GATE {'PASS' if {'start','connect'} <= auth_trace_probe_stages else 'FAIL'}")
         if not {'start','connect'} <= auth_trace_probe_stages:
             status = 1
+        if appos_start:
+            for role, records in appos_events.items():
+                started = {pid for stage, pid, _ in records if stage == "start"}
+                active = {pid for stage, pid, _ in records if stage in ("bootstrap", "peer")}
+                exits = [code for stage, _, code in records if stage == "exit"]
+                failures = sum(stage == "signature-error" for stage, _, _ in records)
+                results.append(f"NETFIX_APPOS_RUNTIME role={role} starts={len(started)} "
+                               f"ipc_pids={len(started & active)} exits={len(exits)} "
+                               f"nonzero_exits={sum(code != '0' for code in exits)} signature_errors={failures}")
+                if not (started & active) or failures:
+                    status = 1
         results.extend(auth_trace_events)
         results.extend(auth_lookup_events)
         results.extend(auth_rcv_events)

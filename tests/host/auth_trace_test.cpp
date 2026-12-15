@@ -38,6 +38,13 @@ int main() {
   const char* adid = role_for_path("/System/Library/PrivateFrameworks/Example.framework/Support/adid");
   check(adid && !strcmp(adid,"adid"),"adid-system-role");
   check(!role_for_path("/var/containers/Bundle/Application/123/adid"),"adid-excludes-app");
+  for (const char* prefix : {"/System/Cryptexes/App/usr/libexec/", "/private/preboot/Cryptexes/App/usr/libexec/"}) {
+    auto agent = role_for_path(std::string(prefix) + "AuthenticationServicesAgent");
+    auto browser = role_for_path(std::string(prefix) + "browserkitd");
+    check(agent && !strcmp(agent, "auth-services"), "appos-agent");
+    check(browser && !strcmp(browser, "browserkit"), "appos-browser");
+    check(!role_for_path(std::string(prefix) + "akd"), "unknown-appos-role");
+  }
   const char request[] = "DO_NOT_EXPORT@example.com\0com.apple.ak.auth.xpc";
   auto d = dependency(request,sizeof request);
   check(d && !strcmp(d,"authkit"),"fixed-dependency");
