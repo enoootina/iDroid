@@ -597,6 +597,194 @@ static void check_acm_conflict(const char*) {
   expect("conflicting modes publish no ACM endpoint", find_acm(), 0);
 }
 
+static uint32_t open_trace_service(const char* cls, uint32_t type = 0) {
+  std::string match;
+  const std::string xml = std::string("<dict><key>IOProviderClass</key><string>") + cls + "</string></dict>";
+  putCStr(match, xml.c_str());
+  std::vector<uint32_t> services, connections;
+  expect("trace service lookup", ask(2873, 0, match, nullptr, mig::Kobj::kIoMain, &services), 0);
+  if (services.size() != 1 || services[0] < 0x4000) { ++failures; return 0; }
+  std::string open;
+  put32(open, type);
+  expect("trace service open", ask(2862, services[0] - 0x4000, open, nullptr,
+                                    mig::Kobj::kIoObject, &connections), 0);
+  if (connections.size() != 1 || connections[0] < 0x8000) { ++failures; return 0; }
+  return connections[0];
+}
+
+static std::string trace_method(uint32_t selector, const std::string& input,
+                                uint32_t output = 0, uint32_t scalars_out = 0,
+                                const std::vector<uint64_t>& scalars = {}, bool async = false,
+                                uint64_t ool_in = 0, uint64_t ool_in_size = 0,
+                                uint64_t ool_out = 0, uint64_t ool_out_size = 0) {
+  std::string request;
+  const auto put64 = [&](uint64_t value) { request.append(reinterpret_cast<const char*>(&value), 8); };
+  if (async) { put32(request, 1); put64(0x8877665544332211ull); }
+  put32(request, selector);
+  put32(request, static_cast<uint32_t>(scalars.size()));
+  for (uint64_t value : scalars) put64(value);
+  put32(request, static_cast<uint32_t>(input.size()));
+  putBytes(request, input.data(), input.size());
+  put64(ool_in); put64(ool_in_size);
+  put32(request, output); put32(request, scalars_out);
+  put64(ool_out); put64(ool_out_size);
+  return request;
+}
+
+static std::string captured_log(FILE* capture) {
+  fflush(capture);
+  if (fseek(capture, 0, SEEK_END) != 0) { ++failures; return {}; }
+  const long length = ftell(capture);
+  if (length < 0 || length > 256000) { ++failures; return {}; }
+  rewind(capture);
+  std::string logs(static_cast<size_t>(length), '\0');
+  if (fread(logs.data(), 1, logs.size(), capture) != logs.size()) ++failures;
+  return logs;
+}
+
+static void check_auth_io_legacy(const char* root) {
+  FILE* capture = capture_log(root);
+  if (!capture) return;
+  g_log_mask = static_cast<uint32_t>(Log::kMissing);
+  const uint32_t port = open_trace_service("AppleKeyStore");
+  if (!port) { fclose(capture); return; }
+  const uint64_t connection = connection_data(port);
+  const std::string request = trace_method(199, "SYNTHETIC_LEGACY_ONLY", 8, 1);
+  std::string payload;
+  expect("default-off accepting result unchanged", ask(2865, connection, request, &payload,
+                                                        mig::Kobj::kIoConnect), 0);
+  expect("default-off zero reply shape unchanged", payload.size() == 32 && u32At(payload, 0) == 8 &&
+         u32At(payload, 12) == 1 && payload.substr(16) == std::string(16, '\0'), 1);
+  const auto method43 = trace_method(43, std::string(132, 's'), 0, 0, {1});
+  expect("default-off AKS 43 unchanged", ask(2865, connection, method43, &payload, mig::Kobj::kIoConnect), 0);
+  expect("default-off AKS 43 zero reply", payload == std::string(16, '\0'), 1);
+  // The audit-only mode is not the empty-context experiment either.
+  acm_audit::enabled = true;
+  expect("audit-only AKS 43 unchanged", ask(2865, connection, method43, &payload, mig::Kobj::kIoConnect), 0);
+  expect("audit-only AKS 43 zero reply", payload == std::string(16, '\0'), 1);
+  expect("audit-only accepting result unchanged", ask(2866, connection,
+         trace_method(199, "SYNTHETIC_LEGACY_ONLY", 8, 1, {}, true), nullptr, mig::Kobj::kIoConnect), 0);
+  const std::string logs = captured_log(capture);
+  expect("legacy raw logging remains default-off", logs.find("io_connect_method body") != std::string::npos, 1);
+  expect("legacy modes emit no auth IOKit metadata", logs.find("AUTH_IOKIT") == std::string::npos, 1);
+  close(kLogFd);
+  fclose(capture);
+}
+
+static void check_auth_io_metadata(const char* root) {
+  acm_context_bridge::enabled = true;
+  iokit::init();
+  FILE* capture = capture_log(root);
+  if (!capture) return;
+  g_log_mask = static_cast<uint32_t>(Log::kMissing) | static_cast<uint32_t>(Log::kTrap);
+  const uint32_t aks_port = open_trace_service("AppleKeyStore");
+  const uint32_t sep_port = open_trace_service("AppleSEPManager");
+  const uint32_t other_port = open_trace_service("TestService");
+  const uint32_t type1_port = open_trace_service("AppleKeyStore", 1);
+  const uint32_t odd_port = open_trace_service("AppleKeyStore", 2);
+  if (!aks_port || !sep_port || !other_port || !type1_port || !odd_port) { fclose(capture); return; }
+  const uint64_t aks = connection_data(aks_port), sep = connection_data(sep_port);
+  const uint64_t other = connection_data(other_port), odd = connection_data(odd_port);
+  // Only synthetic sentinels. Both printable and hexadecimal forms must stay out.
+  const std::string secret = "DO_NOT_EXPORT@example.com_1234567";
+  const std::vector<uint64_t> scalars{0x1122334455667788ull, 7};
+  std::string payload;
+  expect("metadata keeps lock-state result", ask(2865, aks, trace_method(7, secret, 0, 1, scalars),
+         &payload, mig::Kobj::kIoConnect), 0);
+  expect("metadata keeps lock-state output", payload.size() == 24 && u32At(payload, 8) == 6, 1);
+  expect("metadata keeps wrap result", ask(2865, aks, trace_method(10, secret, 64, 1, scalars),
+         &payload, mig::Kobj::kIoConnect), 0);
+  expect("metadata keeps wrapped bytes", payload.size() >= 12 + secret.size() &&
+         u32At(payload, 0) == secret.size() + 8 && payload.substr(12, secret.size()) == secret, 1);
+  const std::string wrapped = payload.substr(4, secret.size() + 8);
+  expect("metadata keeps unwrap result", ask(2865, aks, trace_method(11, wrapped, 64, 0, scalars),
+         &payload, mig::Kobj::kIoConnect), 0);
+  expect("metadata keeps unwrapped bytes", payload.size() >= 4 + secret.size() &&
+         payload.substr(4, secret.size()) == secret, 1);
+  expect("metadata preserves early capacity error", ask(2865, aks, trace_method(10, secret, 1, 1, scalars),
+         nullptr, mig::Kobj::kIoConnect), static_cast<int32_t>(0xe00002db));
+  expect("metadata preserves early unwrap error", ask(2865, aks, trace_method(11, secret, 64, 0, scalars),
+         nullptr, mig::Kobj::kIoConnect), static_cast<int32_t>(0xe00002c2));
+  const std::string fallback = trace_method(199, secret, 16, 2, scalars);
+  expect("metadata keeps AKS fallback status", ask(2865, aks, fallback, nullptr, mig::Kobj::kIoConnect), 0);
+  expect("metadata keeps SEP fallback status", ask(2865, sep, fallback, nullptr, mig::Kobj::kIoConnect), 0);
+  expect("metadata keeps async fallback status", ask(2866, sep,
+         trace_method(200, secret, 16, 2, scalars, true), nullptr, mig::Kobj::kIoConnect), 0);
+  expect("AKS type 0 rejects malformed selector 199", ask(2865, aks, fallback + "x", &payload,
+         mig::Kobj::kIoConnect), acm_context_bridge::kBadArgument);
+  expect("malformed selector 199 empty error", payload.empty(), 1);
+  // SEP still ignores surplus framing bytes. Tracing itself does not change dispatch.
+  expect("metadata does not validate malformed calls", ask(2865, sep, fallback + "x", nullptr,
+         mig::Kobj::kIoConnect), 0);
+  std::string output(64, 'x');
+  expect("metadata leaves OOL behavior unchanged", ask(2865, sep,
+         trace_method(201, {}, 0, 0, {}, false, reinterpret_cast<uint64_t>(secret.data()), secret.size(),
+                      reinterpret_cast<uint64_t>(output.data()), output.size()), nullptr, mig::Kobj::kIoConnect), 0);
+  std::string native_output(32768, 'x');
+  const auto native = trace_method(43, std::string(132, 's'), 0, 0, {0x1122334455667788ull}, false, 0, 0,
+                                   reinterpret_cast<uint64_t>(native_output.data()), native_output.size());
+  expect("observed AKS 43 unsupported", ask(2865, aks, native, &payload, mig::Kobj::kIoConnect),
+         kIOReturnUnsupported);
+  expect("AKS 43 empty error and untouched OOL", payload.empty() && native_output == std::string(32768, 'x'), 1);
+  const auto inaccessible = trace_method(43, {}, 0, 0, {}, false, 1, 16, 1, 32768);
+  expect("AKS 43 never accesses either OOL address", ask(2865, aks, inaccessible, &payload,
+         mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("AKS 43 async also rejects before OOL", ask(2866, aks, trace_method(43, {}, 0, 0, {}, true,
+         1, 16, 1, 32768), &payload, mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("empty AKS envelope rejected", ask(2865, aks, {}, &payload, mig::Kobj::kIoConnect),
+         acm_context_bridge::kBadArgument);
+  expect("AKS 43 truncated before OOL size", ask(2865, aks, inaccessible.substr(0, inaccessible.size() - 1),
+         &payload, mig::Kobj::kIoConnect), acm_context_bridge::kBadArgument);
+  expect("malformed AKS empty error", payload.empty(), 1);
+  expect("AKS 43 trailing byte rejected", ask(2865, aks, inaccessible + "x", &payload,
+         mig::Kobj::kIoConnect), acm_context_bridge::kBadArgument);
+  expect("SEP 43 unchanged", ask(2865, sep, native, &payload, mig::Kobj::kIoConnect), 0);
+  expect("AKS type 1 retains legacy dispatch", ask(2865, connection_data(type1_port), native, &payload,
+         mig::Kobj::kIoConnect), 0);
+  expect("AKS type 1 empty success shape", payload == std::string(16, '\0'), 1);
+  expect("metadata keeps unrelated unsupported status", ask(2865, other, fallback,
+         nullptr, mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  expect("metadata keeps unexpected client type unsupported", ask(2865, odd, trace_method(3, secret),
+         nullptr, mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  uint64_t trap[8] = {aks_port, 3, 0x1122334455667788ull};
+  expect("metadata keeps trap unsupported", static_cast<int32_t>(iokit::user_client_trap(trap)), kIOReturnUnsupported);
+  trap[0] = 0;
+  expect("metadata keeps invalid trap argument", static_cast<int32_t>(iokit::user_client_trap(trap)),
+         static_cast<int32_t>(0xe00002c2));
+  bool unchanged = true;
+  for (unsigned i = 0; i < 300; ++i)
+    unchanged &= ask(2865, aks, fallback, nullptr, mig::Kobj::kIoConnect) == 0;
+  expect("metadata cap cannot alter status", unchanged, 1);
+  expect("AKS 43 independent of trace cap", ask(2865, aks, inaccessible, nullptr,
+         mig::Kobj::kIoConnect), kIOReturnUnsupported);
+  const std::string logs = captured_log(capture);
+  expect("AKS selected handler labelled", logs.find("dispatch=AppleKeyStore type=0 async=0 selector=10") != std::string::npos, 1);
+  expect("AKS type 1 trace distinguished", logs.find("dispatch=AppleKeyStore type=1 async=0 selector=43") !=
+         std::string::npos, 1);
+  expect("SEP async metadata labelled", logs.find("dispatch=AppleSEPManager type=0 async=1 selector=200") != std::string::npos, 1);
+  expect("zero fallback explicitly labelled", logs.find("handler=accepting-zero-fallback status=0") != std::string::npos, 1);
+  expect("early capacity return recorded", logs.find("handler=implemented status=0xe00002db") != std::string::npos, 1);
+  expect("early argument return recorded", logs.find("handler=implemented status=0xe00002c2") != std::string::npos, 1);
+  expect("unsupported return recorded", logs.find("handler=unsupported status=0xe00002c7") != std::string::npos, 1);
+  expect("malformed metadata contains no partial decode", logs.find(" shape=malformed status=0\n") != std::string::npos, 1);
+  expect("trap does not claim transferred class", logs.find(" dispatch=unknown index=3") != std::string::npos, 1);
+  expect("observed selector43 metadata keeps all sizes", logs.find(
+         "dispatch=AppleKeyStore type=0 async=0 selector=43 scalar_in=1 inline_in=132 ool_in=0 scalar_out=0 inline_out=0 ool_out=32768 handler=unsupported status=0xe00002c7") != std::string::npos, 1);
+  const std::string pid_field = std::string("host_pid=") + std::to_string(getpid());
+  expect("auth metadata records explicit host pid", logs.find("AUTH_IOKIT method " + pid_field) != std::string::npos &&
+         logs.find("AUTH_IOKIT trap " + pid_field) != std::string::npos, 1);
+  expect("experiment suppresses all generic raw bodies", logs.find("io_connect_method body") == std::string::npos &&
+         logs.find("IOConnectCall ") == std::string::npos, 1);
+  expect("experiment never logs synthetic input bytes", logs.find(secret) == std::string::npos &&
+         logs.find(hex_bytes(secret)) == std::string::npos && logs.find("1122334455667788") == std::string::npos &&
+         logs.find("8877665544332211") == std::string::npos, 1);
+  char address[32];
+  snprintf(address, sizeof address, "%llx", static_cast<unsigned long long>(reinterpret_cast<uint64_t>(secret.data())));
+  expect("experiment never logs OOL address", logs.find(address) == std::string::npos, 1);
+  close(kLogFd);
+  fclose(capture);
+}
+
 static void run_child(const char* label, void (*check)(const char*), const char* root) {
   fflush(stdout);
   const pid_t child = fork();
@@ -637,8 +825,7 @@ int main() {
   }
   snprintf(file, sizeof file, "%s/registry.bin", dir);
 
-  // A registry of two entries: the root and one service with a number, a bool, a string
-  // and data property.
+  // A property fixture and two authentication IOKit dispatch fixtures. No firmware.
   Val service = Val::dictOf({
       {"name", Val("chosen")},
       {"class", Val("TestService")},
@@ -661,7 +848,13 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service})},
+      {"children", Val::arrOf({service,
+          Val::dictOf({{"name", Val("AppleKeyStore")}, {"class", Val("AppleKeyStore")},
+              {"chain", Val::arrOf({Val("AppleKeyStore"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+              {"id", Val(3)}, {"planes", Val(1)}, {"props", Val::dictOf({})}, {"children", Val::arrOf({})}}),
+          Val::dictOf({{"name", Val("AppleSEPManager")}, {"class", Val("AppleSEPManager")},
+              {"chain", Val::arrOf({Val("AppleSEPManager"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+              {"id", Val(4)}, {"planes", Val(1)}, {"props", Val::dictOf({})}, {"children", Val::arrOf({})}})})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -682,6 +875,8 @@ int main() {
   run_child("experimental context child", check_acm_context, root);
   run_child("transferred context child", check_acm_transfer, root);
   run_child("conflicting modes child", check_acm_conflict, root);
+  run_child("auth IOKit legacy behavior child", check_auth_io_legacy, root);
+  run_child("auth IOKit safe metadata child", check_auth_io_metadata, root);
   expect("ACM absent with default OFF", find_acm(), 0);
 
   std::string payload;

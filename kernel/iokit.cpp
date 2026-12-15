@@ -26,6 +26,7 @@
 #include "battery.h"
 #include "acm_audit.h"
 #include "acm_context_bridge.h"
+#include "auth_trace.h"
 #include "commpage.h"
 #include "gpu.h"
 #include "hostlink.h"
@@ -2229,6 +2230,89 @@ bool accepting(const std::string& cls) {
          cls == "IOHIDSystem";
 }
 
+// Diagnostic only. A process-local connection index does not prove a transferred
+// connection's origin, so the label below names the selected handler, not identity.
+// Raw method bodies stay suppressed for the whole experiment, even after the
+// metadata budget is exhausted or when the index selects an unrelated handler.
+bool auth_io_experiment() {
+  return acm_context_bridge::enabled && !acm_audit::enabled;
+}
+
+auth_trace::WindowBudget g_auth_io_budget;
+bool auth_io_record() {
+  return auth_io_experiment() &&
+         g_auth_io_budget.take(auth_trace::monotonic_ms(), auth_trace::kLimit);
+}
+
+enum class AuthIoService { None, KeyStore, SepManager };
+AuthIoService auth_io_service(uint64_t index) {
+  if (index >= g_conns.size()) return AuthIoService::None;
+  const int node = g_conns[index].node;
+  if (node < 0 || static_cast<size_t>(node) >= g_nodes.size()) return AuthIoService::None;
+  const std::string& cls = g_nodes[node].cls;
+  if (cls == "AppleKeyStore") return AuthIoService::KeyStore;
+  if (cls == "AppleSEPManager") return AuthIoService::SepManager;
+  return AuthIoService::None;
+}
+
+enum class AuthIoHandler { Other, Implemented, AcceptingZero, Unsupported };
+
+class AuthIoMethodTrace {
+ public:
+  AuthIoMethodTrace(AuthIoService service, const Request& rq, const ReplySpec& out)
+      : service_(service) {
+    if (service == AuthIoService::None || !auth_io_record()) return;
+    reply_ = &out;
+    type_ = g_conns[rq.kobj_data].type;  // auth_io_service validated the connection index.
+    async_ = rq.id == 2866;
+    // Reuse only the validated MIG envelope metadata. Never log the optional ACM
+    // command, scalar values, inline bytes, OOL addresses or response payload.
+    parsed_ = acm_audit::inspect(rq.data, rq.data_size, async_, metadata_);
+  }
+  AuthIoMethodTrace(const AuthIoMethodTrace&) = delete;
+  AuthIoMethodTrace& operator=(const AuthIoMethodTrace&) = delete;
+  ~AuthIoMethodTrace() {
+    if (!reply_) return;
+    const uint32_t status = static_cast<uint32_t>(reply_->ret);
+    if (!parsed_) {
+      logf("AUTH_IOKIT method host_pid=%d shape=malformed status=%#x", getpid(), status);
+      return;
+    }
+    const char* service = service_ == AuthIoService::KeyStore ? "AppleKeyStore" : "AppleSEPManager";
+    const char* handler = "other-handler";
+    switch (handler_) {
+      case AuthIoHandler::Implemented: handler = "implemented"; break;
+      case AuthIoHandler::AcceptingZero: handler = "accepting-zero-fallback"; break;
+      case AuthIoHandler::Unsupported: handler = "unsupported"; break;
+      case AuthIoHandler::Other:
+        if (status == static_cast<uint32_t>(kIOReturnUnsupported)) handler = "unsupported";
+        break;
+    }
+    logf("AUTH_IOKIT method host_pid=%d dispatch=%s type=%u async=%u selector=%u scalar_in=%u inline_in=%u ool_in=%llu scalar_out=%u inline_out=%u ool_out=%llu handler=%s status=%#x",
+         getpid(), service, type_, async_, metadata_.selector, metadata_.scalar_input, metadata_.inline_input,
+         static_cast<unsigned long long>(metadata_.ool_input), metadata_.scalar_output,
+         metadata_.inline_output, static_cast<unsigned long long>(metadata_.ool_output), handler, status);
+  }
+  void handler(AuthIoHandler value) { handler_ = value; }
+
+ private:
+  AuthIoService service_;
+  AuthIoHandler handler_ = AuthIoHandler::Other;
+  const ReplySpec* reply_ = nullptr;
+  uint32_t type_ = 0;
+  acm_audit::Metadata metadata_{};
+  bool async_ = false, parsed_ = false;
+};
+
+uint64_t auth_io_trap_result(uint64_t index, int32_t status) {
+  if (auth_io_record())
+    // No reliable cross-process provenance exists for generic connection indices.
+    logf("AUTH_IOKIT trap host_pid=%d dispatch=unknown index=%llu handler=%s status=%#x",
+         getpid(), static_cast<unsigned long long>(index),
+         status == kIOReturnUnsupported ? "unsupported" : "unresolved", static_cast<uint32_t>(status));
+  return static_cast<uint32_t>(status);
+}
+
 // The layout properties of an IOSurface creation dictionary.
 uint64_t num_of(const Value& d, const char* key) {
   const Value* v = d.get(key);
@@ -2297,7 +2381,7 @@ uint64_t user_client_trap(const uint64_t* a) {
   load();
   uint64_t data = 0;
   if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != Kobj::kIoConnect)
-    return static_cast<uint32_t>(kIOReturnBadArgument);
+    return auth_io_trap_result(a[1], kIOReturnBadArgument);
   if (acm_context_bridge::is_connection(data)) {
     if (acm_audit_record())
       logf("%s trap host_pid=%d index=%llu status=unsupported",
@@ -2305,9 +2389,10 @@ uint64_t user_client_trap(const uint64_t* a) {
            static_cast<unsigned long long>(a[1]));
     return static_cast<uint32_t>(kIOReturnUnsupported);
   }
-  if (data >= g_conns.size()) return static_cast<uint32_t>(kIOReturnBadArgument);
+  if (data >= g_conns.size()) return auth_io_trap_result(a[1], kIOReturnBadArgument);
   const std::string& cls = g_nodes[g_conns[data].node].cls;
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
+  if (auth_io_experiment()) return auth_io_trap_result(a[1], kIOReturnUnsupported);
   ILOG(kMissing, "IOConnectTrap %s index %llu", cls.c_str(), (unsigned long long)a[1]);
   return static_cast<uint32_t>(kIOReturnUnsupported);
 }
@@ -2858,7 +2943,26 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnBadArgument;
         return true;
       }
+      // The guard records the final status on every normal return below, including
+      // early argument/capacity errors. It cannot alter the reply or dispatch.
+      const auto service = event_port ? AuthIoService::None : auth_io_service(rq.kobj_data);
+      AuthIoMethodTrace auth_method(service, rq, out);
       bool async = rq.id == 2866;
+      if (auth_io_experiment() && service == AuthIoService::KeyStore && g_conns[rq.kobj_data].type == 0) {
+        // Validate independently of the trace budget, before generic OOL copies.
+        acm_audit::Metadata method;
+        if (!acm_audit::inspect(rq.data, rq.data_size, async, method)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        // Observed selector 43 has no implementation. An empty successful
+        // reply from the accepting fallback can be mistaken for valid output.
+        if (method.selector == 43) {
+          auth_method.handler(AuthIoHandler::Unsupported);
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+      }
       if (async) {
         // (wake_port, reference[*:8], ...): the completion would go to wake_port with
         // the reference; nothing here completes later, so both are dropped.
@@ -2900,7 +3004,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
-      if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
+      if (!auth_io_experiment() && log_on(Log::kMissing) && !gpu_call && !frame_call) {
         char hex[400] = {};
         uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
         for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
@@ -3071,11 +3175,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           obytes[kResult] = command == kGetKeyFromIndex ? kKeyIndexRangeError : kKeyNotFound;
         }
       } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
+        auth_method.handler(AuthIoHandler::Implemented);
         // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
         // has been unlocked since boot 4. A phone without a passcode: its keybag is open
         // from boot on (what waits for "first unlock" goes ahead).
         oscal[0] = 2 | 4;
       } else if (cls == "AppleKeyStore" && selector == 10 && !inband.empty() && inband.size() <= 64) {
+        auth_method.handler(AuthIoHandler::Implemented);
         // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
         // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
         // that keeps a secret from whoever holds the files: a wrapped key is the key in an
@@ -3089,6 +3195,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         memcpy(obytes.data() + 8, inband.data(), inband.size());
         if (scalar_out >= 1) oscal[0] = env[1];
       } else if (cls == "AppleKeyStore" && selector == 11) {
+        auth_method.handler(AuthIoHandler::Implemented);
         // aks_unwrap_key(wrapped, class, handle) -> key
         uint32_t env[2] = {};
         if (inband.size() >= 8) memcpy(env, inband.data(), 8);
@@ -3155,8 +3262,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       } else if (!accepting(cls)) {
+        auth_method.handler(AuthIoHandler::Unsupported);
         out.ret = kIOReturnUnsupported;
         return true;
+      } else {
+        auth_method.handler(AuthIoHandler::AcceptingZero);
       }
       out.inband(obytes.data(), inband_out);
       out.u32(scalar_out);

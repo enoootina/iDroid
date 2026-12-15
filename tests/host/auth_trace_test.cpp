@@ -38,6 +38,16 @@ int main() {
   const char* adid = role_for_path("/System/Library/PrivateFrameworks/Example.framework/Support/adid");
   check(adid && !strcmp(adid,"adid"),"adid-system-role");
   check(!role_for_path("/var/containers/Bundle/Application/123/adid"),"adid-excludes-app");
+  for (const char* role : {"ctkd", "coreauthd", "mobileactivationd"}) {
+    std::string path=std::string("/usr/libexec/")+role;
+    auto found=role_for_path(path);
+    check(found && !strcmp(found,role),"key-service-role");
+    path=std::string("/var/containers/Bundle/Application/123/")+role;
+    check(!role_for_path(path),"key-service-excludes-app");
+  }
+  const char token_service[]="com.apple.ctkd.token-client";
+  check(dependency(token_service,sizeof token_service) &&
+        !strcmp(dependency(token_service,sizeof token_service),"cryptotoken"),"token-client-dependency");
   const char request[] = "DO_NOT_EXPORT@example.com\0com.apple.ak.auth.xpc";
   auto d = dependency(request,sizeof request);
   check(d && !strcmp(d,"authkit"),"fixed-dependency");
