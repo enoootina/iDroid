@@ -34,6 +34,7 @@ jobs:
           curl --retry 3 -fsSL https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/50d5355ed9f69f7c539806ac1d28bec8fe44ea32/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h -o build/reference.h
           python3 -B experimental/xnu/link/verify.py build/reference.h build/engine/kernel/hosted-patches/net/OneiOSWifi.cpp
           python3 -B experimental/xnu/link/integrate.py build/engine
+          python3 -B experimental/xnu/link/tool_compat.py build/engine
           cd build/engine
           bash layout.sh
           git diff --check
@@ -62,7 +63,7 @@ jobs:
           path: |
             build/engine/kernel/tool/target/debug/oneios-tool
             build/engine/out/toolchain
-          key: netfix-host-1fdda34-ubuntu24-arm-v1
+          key: netfix-host-1fdda34-ubuntu24-arm-v2
       - name: Build OneiOS host tool from the pinned workspace
         working-directory: build/engine
         run: |
@@ -84,7 +85,7 @@ jobs:
           path: |
             build/engine/kernel/tool/target/debug/oneios-tool
             build/engine/out/toolchain
-          key: netfix-host-1fdda34-ubuntu24-arm-v1
+          key: netfix-host-1fdda34-ubuntu24-arm-v2
       - name: Check Mach-O object tools
         run: bash experimental/xnu/link/tools.sh
       - name: Compile the hosted controller and link the development kernel
