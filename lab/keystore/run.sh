@@ -39,3 +39,19 @@ for phase in create reload; do
   grep -F "result=PASS_$phase" out/status
 done
 adb uninstall dev.idroid.keystorelab
+# Only the disposable lab AVD. Compare the same package and key policy
+# after enrolling a screen lock. No credential is reused or retained.
+test "$(adb shell getprop ro.boot.qemu | tr -d '\r')" = 1 || test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+test "$(adb emu avd name | sed -n 1p | tr -d '\r')" = lab
+pin=$(shuf -i 10000000-99999999 -n 1)
+adb shell locksettings set-pin "$pin" >/dev/null
+unset pin
+adb install out/check.apk
+for phase in create reload; do
+  adb shell am force-stop dev.idroid.keystorelab
+  adb shell am instrument -w -e phase "$phase" dev.idroid.keystorelab/.Check | tee out/secure
+  grep -F "result=PASS_$phase" out/secure
+done
+grep -F 'secureLock=true' out/secure
+grep -F 'credentialKey=created' out/secure
+adb uninstall dev.idroid.keystorelab
