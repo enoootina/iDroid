@@ -9,10 +9,13 @@ on:
       - .github/workflows/netfix-adi-check.yml
       - scripts/netfix-adi-check.py
       - scripts/netfix_adi_events.py
+      - scripts/netfix_panel_sample.py
+      - scripts/netfix-runtime-probe.py
       - scripts/netfix_settings_ui.py
       - scripts/netfix-verify-runtime-pins.py
       - tests/host/netfix_adi_events_test.py
       - tests/host/netfix_adi_check_test.py
+      - tests/host/netfix_panel_sample_test.py
   workflow_dispatch:
 
 permissions:
@@ -44,11 +47,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        acm_mode: [normal, empty-context]
+        # Compare the Linux harness stop with the Android guest stop on
+        # separate disposable roots. Both use the normal kernel settings.
+        stop_mode: [term-first, immediate]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
-      SETTINGS_ACM_MODE: ${{ matrix.acm_mode }}
+      SETTINGS_ACM_MODE: normal
+      SETTINGS_STOP_MODE: ${{ matrix.stop_mode }}
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
       RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source
@@ -75,7 +81,9 @@ jobs:
           set -euo pipefail
           python3 harness/tests/host/netfix_adi_events_test.py
           python3 harness/tests/host/netfix_adi_check_test.py
+          python3 harness/tests/host/netfix_panel_sample_test.py
           python3 harness/tests/host/netfix_key_probe_test.py
+          python3 harness/tests/host/netfix_runtime_log_test.py
 
       - name: Verify and retrieve pinned binary artifacts
         timeout-minutes: 5

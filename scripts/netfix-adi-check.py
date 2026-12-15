@@ -17,6 +17,7 @@ import threading
 import time
 
 import netfix_settings_ui as ui
+import netfix_panel_sample
 from netfix_adi_events import Events
 
 spec = importlib.util.spec_from_file_location("netfix_key_host", Path(__file__).with_name("netfix-key-probe.py"))
@@ -25,7 +26,9 @@ spec.loader.exec_module(host)
 boot = host.boot
 FIELDS = tuple(sorted(Events().snapshot()))
 REQUIRED = {"start_http_200", "start_ok", "end_failed", "end_ok", "anisette", "key_context",
-            "key_decode", "reference", "storage_events", "storage_capped", "paired_failures"}
+            "key_decode", "reference", "storage_events", "storage_capped", "paired_failures",
+            "paired_successes"}
+SWAPS = re.compile(rb"frames: ([0-9]{1,9}) swaps in [0-9]{1,12} ms; behind others ")
 
 
 class Reader(threading.Thread):
@@ -36,6 +39,8 @@ class Reader(threading.Thread):
         self.events = Events()
         self.failed = False
         self.skipped = 0
+        self.reported_swaps = 0
+        self.bad_surfaces = 0
 
     def run(self):
         partial = False
@@ -46,7 +51,15 @@ class Reader(threading.Thread):
                         self.skipped += 1
                     partial = not line.endswith(b"\n")
                     continue
-                self.events.feed(line)
+                if m := SWAPS.match(line):
+                    # The kernel emits this summary only on a subsequent swap.
+                    # This is a lower bound, independent of panel deduplication.
+                    self.reported_swaps += int(m[1])
+                elif line.startswith(b"framebuffer: swap ") and (
+                        b"which does not exist" in line or b"invalid layout" in line):
+                    self.bad_surfaces += 1
+                else:
+                    self.events.feed(line)
         except Exception:
             self.failed = True
 
@@ -126,11 +139,45 @@ def reset_fifo(work):
     fifo.unlink()
 
 
+def home_marker(root):
+    """Track a real guest write across teardown without adding a marker."""
+    path = root / "private/var/idroid/home-ready"
+    if path.resolve() != path:
+        raise ValueError("unexpected marker path")
+    if host.read_status(path) != b"1\n":
+        return None
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_size
+
+
+def verify_marker(root, marker, stage):
+    if marker is not None and home_marker(root) != marker:
+        raise RuntimeError("guest marker changed")
+    print(f"NETFIX_ADI restart stage={stage} guest_write_retained={int(marker is not None)}")
+
+
+def cpu_samples(processes):
+    """Cumulative CPU ticks of selected live guest processes. Never export PIDs or names from procfs."""
+    for role in ("SpringBoard", "backboardd", "launchd", "idroid-installd"):
+        ticks = []
+        for pid, name in processes.items():
+            if name != role:
+                continue
+            try:
+                fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+                ticks.append(int(fields[11]) + int(fields[12]))  # fields 14 and 15, after state
+            except (OSError, ValueError, IndexError):
+                continue
+        yield f"{role}_ticks={sum(ticks) if ticks else -1}"
+
+
 def wait_home(label, home, kernel, proc, panel, reader):
     start = time.monotonic()
     stable = None
     connected_since = None
     connection = 0
+    first_frame = None
+    traffic = sampled = False
     observed = {name: set() for name in ("SpringBoard", "backboardd", "idroid-installd", "notifyd", "PosterBoard")}
     next_report = 0
     while (now := time.monotonic()) - start < 400:
@@ -149,20 +196,43 @@ def wait_home(label, home, kernel, proc, panel, reader):
             connected_since = now if connected else None
             stable = None
             connection = connections
+            first_frame = None
+            traffic = False
+        if connected and frame:
+            if first_frame is None:
+                first_frame = count
+            traffic |= count > first_frame
+            # A second frame may have arrived before we polled the first link.
+            if connections == 1 and count > 1:
+                traffic = True
+        age = 0 if connected_since is None else now - connected_since
         # PanelView.java can display a phone after 120 seconds of an intact
         # connection without the notification. Here that only allows one W
         # request. Require a new frame and recognized UI to prove progress.
-        fallback = (connected_since is not None and now - connected_since >= 120 and count > 1)
-        ready = bool((desktop or fallback) and on and connected and frame and
-                     {"launchd", "backboardd", "SpringBoard", "idroid-installd"}.issubset(names))
+        fallback = age >= 120 and traffic
+        live = bool(on and connected and frame and
+                    {"launchd", "backboardd", "SpringBoard", "idroid-installd"}.issubset(names))
+        ready = live and (desktop or fallback)
+        if label == "restart" and live and not ready and not sampled and age >= 120:
+            sampled = True
+            netfix_panel_sample.sample(boot, panel)
+            continue
         elapsed = int(now - start)
         if elapsed >= next_report:
             print(f"NETFIX_ADI {label} boot_seconds={elapsed} home={int(desktop)} ready={int(ready)} "
                   f"adid={int('adid' in names)} akd={int('akd' in names)} "
                   f"connected={int(connected)} on={int(bool(on))} frames={count} links={connections} "
-                  f"partial={int(home.with_suffix('.part').is_file())}",
+                  f"swaps_reported={reader.reported_swaps} traffic={int(traffic)} "
+                  f"bad_surfaces={reader.bad_surfaces} partial={int(home.with_suffix('.part').is_file())}",
+                  *cpu_samples(processes),
                   *(f"{name}={int(name in names)}/{len(seen)}" for name, seen in observed.items()))
             next_report += 45
+        # A panel can suppress repeated identical images. After a long static
+        # restart send one supported W request, with no readiness claim. Only a
+        # new frame with Preferences and the recognized UI can establish progress.
+        if label == "restart" and live and not ready and age >= 180:
+            print(f"NETFIX_ADI restart static_probe_at={elapsed} ready=0 frames={count}")
+            return False
         if not ready:
             stable = None
         elif stable is None:
@@ -170,7 +240,7 @@ def wait_home(label, home, kernel, proc, panel, reader):
         elif now - stable >= 15:
             print(f"NETFIX_ADI {label} action_at={elapsed} marker={int(desktop)} frames={count} "
                   f"securityd={int('securityd' in names)}")
-            return
+            return True
         time.sleep(0.5)
     metrics(label, "timeout", reader.events.snapshot())
     raise TimeoutError("home readiness")
@@ -180,13 +250,17 @@ def evaluate(data, form, retained, skipped):
     # A quiet service, an HTTP start or a visible form cannot pass this gate.
     if not form or not retained or skipped or not data["storage_events"] or data["storage_capped"]:
         return False
-    if not data["start_ok"] or not data["end_ok"]:
+    if not 0 < data["paired_successes"] == data["start_ok"] == data["end_ok"]:
         return False
     return not any(data[k] for k in ("key_context", "key_decode", "reference", "end_failed",
                                      "end_other", "anisette"))
 
 
 def run_guest(label, root, work, source, flags, identity):
+    stop_mode = os.environ.get("SETTINGS_STOP_MODE", "term-first")
+    if stop_mode not in ("term-first", "immediate"):
+        raise ValueError("unknown stop policy")
+    immediate = label == "first" and stop_mode == "immediate"
     if data_id(root) != identity:
         raise RuntimeError("new data volume")
     check_clean(root)
@@ -210,7 +284,7 @@ def run_guest(label, root, work, source, flags, identity):
             raise ValueError("kernel digest")
         panel = ui.settings_panel(boot, port)
         args = [str(kernel), "--root", str(root), "--scratch", private, "--panel-port", str(port),
-                "--log", "missing,load,trap,auth-storage", "--only", "akd,adid,ctkd,mobileactivationd",
+                "--log", "missing,load,trap,auth-storage,frames", "--only", "akd,adid,ctkd,mobileactivationd",
                 "--guest-env", "OS_ACTIVITY_DT_MODE=1", *flags, "/sbin/launchd"]
         proc = subprocess.Popen(args, cwd=work, env=boot.child_environment(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -218,7 +292,7 @@ def run_guest(label, root, work, source, flags, identity):
         try:
             reader.start()
             panel.start()
-            wait_home(label, home, kernel, proc, panel, reader)
+            ready = wait_home(label, home, kernel, proc, panel, reader)
             baseline = reader.events.snapshot()
             metrics(label, "before", baseline)
             form = ui.reach_form(boot, panel, kernel, work)
@@ -230,11 +304,13 @@ def run_guest(label, root, work, source, flags, identity):
             metrics(label, "ui", change)
             metrics(label, "total", final)
             passed = evaluate(final, form, retained, reader.skipped)
+            marker = home_marker(root)
             print(f"NETFIX_ADI {label} form={int(form)} provider={int(retained)} skips={reader.skipped} "
-                  f"registration_gate={int(passed)} signin=NOT_RUN")
+                  f"ready_before_action={int(ready)} home_after_action={int(marker is not None)} "
+                  f"swaps_reported={reader.reported_swaps} registration_gate={int(passed)} signin=NOT_RUN")
         finally:
             panel.stop_event.set()
-            remaining = boot.stop_kernel(kernel, proc)
+            remaining = boot.stop_kernel(kernel, proc, immediate=immediate)
             if not remaining:
                 proc.wait(timeout=5)
                 for thread in (reader, panel):
@@ -242,9 +318,11 @@ def run_guest(label, root, work, source, flags, identity):
                         thread.join(timeout=5)
                 proc.stdout.close()
             clean = remaining == 0 and not reader.is_alive() and not panel.is_alive() and not reader.failed
-            print(f"NETFIX_ADI {label} remaining={remaining} clean={int(clean)}")
+            print(f"NETFIX_ADI {label} remaining={remaining} clean={int(clean)} immediate={int(immediate)}")
             if not clean:
                 raise RuntimeError("cannot safely restart")
+        if label == "first":
+            verify_marker(root, marker, "after_stop")
         return passed
 
 
@@ -260,7 +338,9 @@ def main():
     # A registration failure must not suppress the second observation. An
     # infrastructure exception or incomplete teardown must prevent a restart.
     first = run_guest("first", root, work, source, flags, identity)
+    marker = home_marker(root)
     prepare_restart(root, source, identity, disk)
+    verify_marker(root, marker, "after_prepare")
     second = run_guest("restart", root, work, source, flags, identity)
     print(f"NETFIX_ADI complete=1 first_gate={int(first)} restart_gate={int(second)} signin=NOT_RUN")
     return 0 if first and second else 1

@@ -14,6 +14,9 @@ spec.loader.exec_module(events)
 HTTP = b"Start provisioning response code: 200\r\n"
 START = b"ADIProvisioningStart succeeded\n"
 FAIL = b"ADIProvisioningEnd failed error=-43004\n"
+KEY = b"SecKeyCreateRandomKey -26276\n"
+ABSENT = b"com_apple_driver_FairPlayIOKit -> 0\n"
+SUCCESS = b"ADIProvisioningEnd succeeded\n"
 LOOKUP = (b"NETFIX AUTH_LOOKUP role=akd pid=2 stage=reply id=1 request=3 "
           b"service=com.apple.adid state=configured method=typed-field ")
 
@@ -42,7 +45,9 @@ class EventsTest(unittest.TestCase):
                    trace("stat").rstrip() + b" unexpected\n", trace("write")[:-1])
         initial["unexpected"] = 1
         self.assertNotIn("unexpected", self.events.snapshot())
-        self.check(HTTP, START, FAIL, start_http_200=1, start_ok=1, end_failed=1, paired_failures=1)
+        self.check(HTTP, START, FAIL, start_http_200=1, start_ok=1, end_failed=1, paired_failures=1,
+                   failure_keys_0=1, failure_start_end_pid_unknown=1,
+                   failure_no_service_absent=1, failure_no_open_read_missing=1)
         self.assertEqual(initial["start_ok"], 0)
 
     def test_nearest_start_and_one_use_http(self):
@@ -52,13 +57,17 @@ class EventsTest(unittest.TestCase):
                    start_without_http_200=2, end_failed=3, paired_failures=2,
                    storage_events=4, stat=2, write=2, storage_missing=1, storage_errors=1,
                    stat_missing=1, paired_storage_events=2, paired_stat=1, paired_write=1,
-                   paired_stat_missing=1, paired_storage_errors=1)
+                   paired_stat_missing=1, paired_storage_errors=1,
+                   failure_keys_0=2, failure_start_end_pid_unknown=2,
+                   failure_no_service_absent=2, failure_no_open_read_missing=2)
 
     def test_failed_start_discards_window(self):
         absent = b"com_apple_driver_FairPlayIOKit -> 0\n"
         self.check(HTTP, START, absent, b"ADIProvisioningStart failed\n", FAIL,
                    HTTP, START, absent, FAIL, start_http_200=2, start_ok=2, end_failed=2,
-                   paired_failures=1, service_absent=2, paired_service_absent=1)
+                   paired_failures=1, service_absent=2, paired_service_absent=1,
+                   failure_keys_0=1, failure_start_end_pid_unknown=1,
+                   failure_service_absent=1, failure_no_open_read_missing=1)
 
     def test_additional_targets(self):
         self.events.feed(START)
@@ -76,7 +85,9 @@ class EventsTest(unittest.TestCase):
         self.check(HTTP, START, b"ADIProvisioningEnd succeeded\n", FAIL,
                    HTTP, START, b"ADIProvisioningEnd failed -430040\n", FAIL,
                    b"ADIProvisioningEnd unknown\n", start_http_200=2, start_ok=2,
-                   end_ok=1, end_other=2, end_failed=2)
+                   end_ok=1, end_other=2, end_failed=2, paired_successes=1,
+                   success_keys_0=1, success_start_end_pid_unknown=1,
+                   success_no_service_absent=1, success_no_open_read_missing=1)
 
     def test_storage_and_annotations(self):
         self.check(HTTP, START, trace("open-read", 2), trace("parent-present", 2),
@@ -141,6 +152,53 @@ class EventsTest(unittest.TestCase):
         self.check(b"AKAnisetteError -8004 -43004\n", b"SecKeyCreateRandomKey -26275\n",
                    b"Failed to create reference key\n", b"SecKeyCreateRandomKey -26276\n",
                    anisette=1, key_decode=1, key_context=1, reference=1)
+
+    def test_exact_markers(self):
+        self.check(b"AKAnisetteError -80040\n", b"SecKeyCreateRandomKey -262750 -262760\n",
+                   b"SecKeyCreateRandomKey 1-26276 -26275x\n", ABSENT[:-1] + b"1\n",
+                   ABSENT[:-1] + b"x0\n", b"ADIProvisioningStart succeededLater\n",
+                   b"ADIProvisioningEnd succeededLater\n", end_other=1)
+
+    def test_distribution_and_order(self):
+        previous = self.events.snapshot()
+        for line in (START, KEY, KEY, ABSENT, ABSENT, trace("open-read", 2), FAIL,
+                     START, FAIL, START, ABSENT, KEY, ABSENT, FAIL,
+                     START, KEY[:-1] + b" -26275 " + ABSENT, FAIL, START, KEY):
+            self.events.feed(line)
+            snap = self.events.snapshot()
+            self.assertTrue(all(snap[k] >= v for k, v in previous.items()))
+            previous = snap
+        self.assertEqual(snap["paired_failures"], 4)
+        for name, count in dict(keys_0=1, keys_1=2, keys_2plus=1, service_absent=3,
+                                no_service_absent=1, open_read_missing=1, no_open_read_missing=3,
+                                key_before_service=1, key_after_service=1, key_service_same_line=1,
+                                key_end_pid_unknown=3, start_end_pid_unknown=4).items():
+            self.assertEqual(snap["failure_" + name], count, name)
+
+    def test_explicit_pid_only(self):
+        wrapper = b"[pid 42 fd 2] "
+        process = b"2026-12-15 01:02:03.456789+0000 akd[42:17] "
+        for line in (wrapper + START, process + KEY, wrapper + FAIL,
+                     b"adid[99]: " + START, b"akd[99:7] " + KEY, wrapper + FAIL,
+                     START, trace("read"), b"text pid=42 " + KEY, wrapper + FAIL,
+                     START, wrapper + b"akd[99:7] " + KEY, wrapper + FAIL,
+                     START, KEY, wrapper + KEY, wrapper + FAIL):
+            self.events.feed(line)
+        snap = self.events.snapshot()
+        for pair in ("key_end", "start_end"):
+            for relation, n in (("same", 1), ("different", 1), ("unknown", 3)):
+                self.assertEqual(snap[f"failure_{pair}_pid_{relation}"], n)
+
+    def test_success_is_paired_once(self):
+        for line in (SUCCESS, START, KEY, START, ABSENT, KEY, SUCCESS, SUCCESS,
+                     START, KEY, b"ADIProvisioningStart failed\n", SUCCESS):
+            self.events.feed(line)
+        snap = self.events.snapshot()
+        self.assertEqual(snap["end_ok"], 4)
+        self.assertEqual(snap["paired_successes"], 1)
+        self.assertEqual(snap["success_keys_1"], 1)
+        self.assertEqual(snap["success_key_after_service"], 1)
+        self.assertEqual(snap["paired_key_context"], 0)
 
     def test_concurrent_snapshots(self):
         def write():

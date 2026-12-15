@@ -99,27 +99,80 @@ class BootIsolation(unittest.TestCase):
                     adi.prepare_restart(root, source, identity, original)
                 call.assert_called_once()
 
-    def test_notification_fallback_requires_traffic(self):
+    def test_marker_verifies_guest_write_and_rejects_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            marker = root / "private/var/idroid/home-ready"
+            marker.parent.mkdir(parents=True)
+            self.assertIsNone(adi.home_marker(root))
+            marker.write_bytes(b"1\n")
+            saved = adi.home_marker(root)
+            self.assertIsNotNone(saved)
+            adi.verify_marker(root, saved, "after_stop")
+            backup = marker.with_suffix(".old")
+            marker.rename(backup)
+            marker.write_bytes(b"1\n")
+            with self.assertRaises(RuntimeError):
+                adi.verify_marker(root, saved, "after_prepare")
+            marker.unlink()
+            marker.symlink_to(backup)
+            with self.assertRaises(ValueError):
+                adi.home_marker(root)
+
+    def test_stop_policy_retains_pidfd_and_rechecks_executable(self):
+        kernel = Path("/synthetic/ikernel")
+        for immediate, signal in ((False, adi.signal.SIGTERM), (True, adi.signal.SIGKILL)):
+            with (patch.object(adi.boot, "kernel_processes", side_effect=[{456: "a", 457: "b"}, {}]),
+                  patch.object(adi.os, "readlink", side_effect=[str(kernel), "/other"]),
+                  patch.object(adi.os, "pidfd_open", side_effect=[11, 12]),
+                  patch.object(adi.os, "close") as close,
+                  patch.object(adi.time, "sleep"),
+                  patch.object(adi.signal, "pidfd_send_signal") as send):
+                self.assertEqual(adi.boot.stop_kernel(kernel, Mock(), immediate=immediate), 0)
+                send.assert_called_once_with(11, signal)
+                self.assertEqual(close.call_count, 2)
+
+    def test_notification_fallback_requires_traffic_on_one_connection(self):
         processes = dict(enumerate(("launchd", "backboardd", "SpringBoard", "idroid-installd")))
-        for frames, minimum in ((1, 400), (2, 135)):
+        for label, frames, links, minimum, ready in (("first", 1, 1, 400, None), ("restart", 1, 1, 180, False),
+                                                    ("restart", 2, 2, 180, False), ("restart", 2, 1, 135, True)):
             clock = [0.]
             def advance(delay):
                 clock[0] += delay
             proc, panel = Mock(), Mock()
             proc.poll.return_value = None
-            panel.snapshot.return_value = ((True,), True, True, frames, 1, None)
+            panel.snapshot.return_value = ((True,), True, True, frames, links, None)
             reader = adi.Reader(io.BytesIO())
             with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
                   patch.object(adi.time, "monotonic", lambda: clock[0]),
                   patch.object(adi.time, "sleep", advance),
+                  patch.object(adi.netfix_panel_sample, "sample") as sample,
                   patch.object(adi.boot, "kernel_processes", return_value=processes)):
-                args = ("restart", Path(tmp) / "home-ready", None, proc, panel, reader)
-                if frames == 1:
+                args = (label, Path(tmp) / "home-ready", None, proc, panel, reader)
+                if ready is None:
                     with self.assertRaises(TimeoutError):
                         adi.wait_home(*args)
                 else:
-                    adi.wait_home(*args)
+                    self.assertIs(adi.wait_home(*args), ready)
+                self.assertEqual(sample.call_count, int(ready is False))
                 self.assertEqual(clock[0], minimum)
+
+    def test_swap_summary_excludes_decoys(self):
+        line = b"frames: 13 swaps in 1234 ms; behind others 1 ms, for the picture 2 ms each (longest 7);\n"
+        bad = b"framebuffer: swap 1 surface 2 invalid layout\n"
+        reader = adi.Reader(io.BytesIO(line + b"decoy " + line + line + bad))
+        reader.run()
+        self.assertFalse(reader.failed)
+        self.assertEqual(reader.reported_swaps, 26)
+        self.assertEqual(reader.bad_surfaces, 1)
+
+    def test_cpu_sample_excludes_names_and_pids(self):
+        private = b"100 (private) data) S " + b"0 " * 10 + b"43 29 0"
+        with patch.object(Path, "read_bytes", return_value=private) as read:
+            samples = list(adi.cpu_samples({100: "SpringBoard", 123: "private"}))
+        read.assert_called_once()
+        self.assertEqual(samples, ["SpringBoard_ticks=72", "backboardd_ticks=-1",
+                                   "launchd_ticks=-1", "idroid-installd_ticks=-1"])
 
     def test_no_pass_from_missing_evidence(self):
         d = adi.Events().snapshot()
@@ -127,7 +180,11 @@ class BootIsolation(unittest.TestCase):
         d.update(start_http_200=1, start_ok=1, storage_events=3)
         self.assertFalse(adi.evaluate(d, True, True, 0))
         d["end_ok"] = 1
+        self.assertFalse(adi.evaluate(d, True, True, 0))
+        d["paired_successes"] = 1
         self.assertTrue(adi.evaluate(d, True, True, 0))
+        for key in ("paired_successes", "start_ok", "end_ok"):
+            self.assertFalse(adi.evaluate(dict(d, **{key: 2}), True, True, 0))
         self.assertFalse(adi.evaluate(d, True, True, 1))
         self.assertFalse(adi.evaluate(d, False, True, 0))
         for key in ("end_failed", "end_other", "storage_capped", "key_context", "key_decode", "anisette"):

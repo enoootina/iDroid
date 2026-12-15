@@ -297,9 +297,13 @@ def kernel_processes(kernel):
     return found
 
 
-def stop_kernel(kernel, proc):
+def stop_kernel(kernel, proc, *, immediate=False):
     # Daemons can create other sessions: killing only launchd's process group leaks them.
+    # Android stops its guest processes immediately. Only the disposable
+    # restart comparison opts into that policy. Retain the same pidfd checks.
     for sig, duration in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+        if immediate and sig == signal.SIGTERM:
+            continue
         deadline = time.monotonic() + duration
         while time.monotonic() < deadline:
             proc.poll()

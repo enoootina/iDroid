@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Boot-wide ADI counters. Only fixed labels and aggregate counts survive feed()."""
+"""Boot-wide ADI counters. Only fixed counters and bounded numeric window state survive feed()."""
 import re
 from threading import Lock
 
@@ -21,15 +21,41 @@ _URL_CODES = {
     str(code).encode(): f"url_error_{code}"
     for code in (999, 1001, 1003, 1004, 1005, 1006, 1009, *range(1200, 1207))
 }
-_END_ERROR = re.compile(rb"-43004\b")
+_END_ERROR = re.compile(rb"(?<![\w-])-43004\b")
+_START_OK = re.compile(rb"\bADIProvisioningStart succeeded\b")
+_END_OK = re.compile(rb"\bADIProvisioningEnd succeeded\b")
+_KEY_CONTEXT = re.compile(rb"(?<![\w-])-26276\b")
+_KEY_DECODE = re.compile(rb"(?<![\w-])-26275\b")
+_ANISETTE = re.compile(rb"(?<![\w-])-8004\b")
+_ZERO = re.compile(rb"->\s*0\s*$")
+# Guest stderr wrapper (kernel/bsd.cpp) or a leading process[pid:thread]
+# header, optionally timestamped. Never infer identity from adjacent traces.
+_WRAPPER = re.compile(rb"\[pid ([1-9]\d{0,9}) fd \d{1,10}\]\s*")
+_PROCESS = re.compile(
+    rb"(?:\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d+)?(?:[+-]\d{4})?\s+)?"
+    rb"[A-Za-z_][\w.-]{0,127}\[([1-9]\d{0,9})(?::\d+)?\](?=[:\s])"
+)
+
+
+def _pid(line):
+    wrapper = _WRAPPER.match(line)
+    header = _PROCESS.match(line, wrapper.end() if wrapper else 0)
+    if wrapper and header and wrapper[1] != header[1]:
+        return 0
+    match = wrapper or header
+    return int(match[1]) if match else 0
+
+
+def _relation(first, second):
+    if not first or not second:
+        return "unknown"
+    return "same" if first == second else "different"
+
+
 _CHECKS = {
     "panel_listen_error": (b"ikernel: panel link: cannot listen",),
     "poster_error": (b"descriptors must have descriptorIdentifiers",
                      b"com.apple.ClockPoster.ClockPosterExtension", b"/PRPosterRoleAmbient/"),
-    "service_absent": (b"com_apple_driver_FairPlayIOKit", b"-> 0"),
-    "anisette": (b"AKAnisetteError", b"-8004"),
-    "key_context": (b"SecKeyCreateRandomKey", b"-26276"),
-    "key_decode": (b"SecKeyCreateRandomKey", b"-26275"),
     "reference": (b"Failed to create reference key",),
 }
 _TARGETS = {
@@ -51,7 +77,16 @@ _WINDOW = (
     "storage_errors", "storage_denied", "storage_busy", "storage_other",
     *(name + "_errors" for name in _TRACK_ERRORS),
 )
+_OUTCOMES = (
+    "keys_0", "keys_1", "keys_2plus", "service_absent", "no_service_absent",
+    "open_read_missing", "no_open_read_missing", "key_before_service",
+    "key_after_service", "key_service_same_line",
+    *(pair + "_pid_" + relation for pair in ("key_end", "start_end")
+      for relation in ("same", "different", "unknown")),
+)
 _FIELDS = frozenset((
+    "paired_successes", "anisette", "key_context", "key_decode",
+    *(prefix + name for prefix in ("failure_", "success_") for name in _OUTCOMES),
     "start_http_200", "start_http_other", "start_ok", "start_without_http_200",
     "end_ok", "end_failed", "end_other", "paired_failures",
     "lookup_replies", "lookup_descriptor", "lookup_known", "lookup_errors",
@@ -67,8 +102,13 @@ class Events:
     def __init__(self):
         self._lock = Lock()
         self._counts = dict.fromkeys(_FIELDS, 0)
+        self._reset()
+
+    def _reset(self):
         self._baseline = None
         self._http_ok = False
+        self._start_pid = self._key_pid = self._key_lines = 0
+        self._service_seen = self._key_before_service = self._same_line = False
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:
@@ -105,6 +145,28 @@ class Events:
         for name, markers in _CHECKS.items():
             if all(marker in line for marker in markers):
                 counts[name] += 1
+        if b"AKAnisetteError" in line and _ANISETTE.search(line):
+            counts["anisette"] += 1
+        absent = b"com_apple_driver_FairPlayIOKit" in line and _ZERO.search(line)
+        if absent:
+            counts["service_absent"] += 1
+        key = False
+        if b"SecKeyCreateRandomKey" in line:
+            context = bool(_KEY_CONTEXT.search(line))
+            decode = bool(_KEY_DECODE.search(line))
+            counts["key_context"] += context
+            counts["key_decode"] += decode
+            key = context or decode
+        if self._baseline is not None:
+            # First observations only. A single line may contain both key codes.
+            if absent and not self._service_seen:
+                self._service_seen = True
+                self._key_before_service = bool(self._key_lines)
+                self._same_line = key and not self._key_lines
+            if key:
+                if not self._key_lines:
+                    self._key_pid = _pid(line)
+                self._key_lines = min(2, self._key_lines + 1)
         # Count once per line, classifying only the first matching negative code.
         if failure := _URL_FAILURE.search(line):
             counts["url_error"] += 1
@@ -112,28 +174,45 @@ class Events:
         if response := _HTTP.search(line):
             self._http_ok = response[1] == b"200"
             counts["start_http_200" if self._http_ok else "start_http_other"] += 1
-        if b"ADIProvisioningStart succeeded" in line:
+        if b"ADIProvisioningStart" in line and _START_OK.search(line):
             counts["start_ok"] += 1
             counts["start_without_http_200"] += not self._http_ok
-            self._http_ok = False
+            self._reset()
+            self._start_pid = _pid(line)
             # A second start supersedes the first. Never commit partial windows.
             self._baseline = {name: counts[name] for name in _WINDOW}
         elif b"ADIProvisioningStart failed" in line:
-            self._baseline = None
-            self._http_ok = False
+            self._reset()
         if b"ADIProvisioningEnd" in line:
             if _END_ERROR.search(line):
                 counts["end_failed"] += 1
                 if self._baseline is not None:
                     counts["paired_failures"] += 1
+                    self._outcome("failure_", _pid(line))
                     for name, before in self._baseline.items():
                         counts["paired_" + name] += counts[name] - before
-            elif b"ADIProvisioningEnd succeeded" in line:
+            elif _END_OK.search(line):
                 counts["end_ok"] += 1
+                if self._baseline is not None:
+                    counts["paired_successes"] += 1
+                    self._outcome("success_", _pid(line))
             else:
                 counts["end_other"] += 1
-            self._baseline = None
-            self._http_ok = False
+            self._reset()
+
+    def _outcome(self, prefix, end_pid):
+        counts = self._counts
+        counts[prefix + ("keys_0", "keys_1", "keys_2plus")[self._key_lines]] += 1
+        for field in ("service_absent", "open_read_missing"):
+            missing = counts[field] > self._baseline[field]
+            counts[prefix + ("" if missing else "no_") + field] += 1
+        counts[prefix + "start_end_pid_" + _relation(self._start_pid, end_pid)] += 1
+        if self._key_lines:
+            counts[prefix + "key_end_pid_" + _relation(self._key_pid, end_pid)] += 1
+            if self._service_seen:
+                order = ("key_service_same_line" if self._same_line else
+                         "key_before_service" if self._key_before_service else "key_after_service")
+                counts[prefix + order] += 1
 
     def _storage(self, status, target, capped):
         name = _TARGETS.get(target)
