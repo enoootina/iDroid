@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix Settings verification on the final event socket build
+name: NetFix Settings with unsupported state reads
 
 on:
   push:
-    branches: [netfix-settings-link-test]
+    branches: [netfix-settings-state-test]
     paths:
       - .github/workflows/netfix-adi-check.yml
       - scripts/netfix-adi-check.py
@@ -25,28 +25,28 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-settings-event-verify-${{ github.ref }}
+  group: netfix-settings-state-verify-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: '0e02da30ee0d8610065ca9ff638efb0debd6f119'
-  ACM_KERNEL_ARTIFACT_ID: '16888941140'
-  ACM_KERNEL_RUN_ID: '49559850310'
-  ACM_KERNEL_ZIP_SHA256: '57ba2e329f07a6fd6886b29463bbf46d8cca183fe8378c5ce14eeb71f38e7c28'
+  PRODUCTION_SHA: 'e8f2d8852ffeab175b2cba70bcfb764d9b42a4f7'
+  ACM_KERNEL_ARTIFACT_ID: '16891016391'
+  ACM_KERNEL_RUN_ID: '49561331505'
+  ACM_KERNEL_ZIP_SHA256: 'a4e9dab08b977dfef34f867531209edd90c8bd58e72ed74df6c96a0bcb3094b5'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ZIP_SIZE: '9793570'
-  ACM_KERNEL_SHA256: 'e49dc8e40daec045df022b687e897610f784a1ff6de3bf36be20e409e778258f'
+  ACM_KERNEL_ZIP_SIZE: '9794395'
+  ACM_KERNEL_SHA256: '6744530fdd463e1c9538860f53d804c9e4a42b37b0562fd3080e5206dc3074a3'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   runtime:
     name: Settings (${{ matrix.startup }})
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-link-test'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-state-test'
     strategy:
       fail-fast: false
       matrix:

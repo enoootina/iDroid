@@ -90,6 +90,16 @@ class BootIsolation(unittest.TestCase):
                          {"subscriber_good": 1, "subscriber_off": 1, "link_invalid": 1,
                           "state_read_7": 1, "state_read_17": 1, "state_read_35": 1})
 
+    def test_unsupported_state_separated_from_calls(self):
+        events = adi.Observations()
+        for selector in (7, 17, 35, 350):
+            events.feed(f"NETFIX_STATE query={selector} result=unsupported\n".encode())
+        events.feed(b"NETFIX_STATE query=17 result=unsupported extra\n")
+        events.feed(b"IOConnectCall AppleKeyStore type 1 selector 17 (in 0/0, out 0/0/0)\n")
+        self.assertEqual({k: v for k, v in events.snapshot().items() if v},
+                         {"state_unsupported_17": 1, "state_unsupported_35": 1,
+                          "state_unclassified": 3, "state_read_17": 1})
+
     def test_startup_isolation(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             root = Path(tmp).resolve()

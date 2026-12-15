@@ -119,6 +119,7 @@ _OUTCOMES = (
 _FIELDS = frozenset((
     "link_capped", "link_invalid", "subscriber_good", "subscriber_off",
     "state_read_7", "state_read_17", "state_read_35",
+    "state_unsupported_17", "state_unsupported_35", "state_unclassified",
     *("link_" + role + "_" + outcome for role in ("push", "account", "other")
       for outcome in ("good", "off", "fault", "unhandled")),
     *("settings_" + alias + "_" + suffix for alias in SETTINGS_SERVICES
@@ -167,6 +168,14 @@ class Events:
 
     def _consume(self, line):
         counts = self._counts
+        if line.startswith(b"NETFIX_STATE "):
+            if line == b"NETFIX_STATE query=17 result=unsupported":
+                counts["state_unsupported_17"] += 1
+            elif line == b"NETFIX_STATE query=35 result=unsupported":
+                counts["state_unsupported_35"] += 1
+            else:
+                counts["state_unclassified"] += 1
+            return
         if line.startswith(b"NETFIX_EVENT "):
             if line == b"NETFIX_EVENT subscribed=1 initial=good":
                 counts["subscriber_good"] += 1
