@@ -511,3 +511,153 @@ A later rerun requires a fresh build of the same reviewed source, successful
 ARM64 IOKit checks, and an updated artifact ID, run ID, size and digest pin
 set in the diagnostic workflow. The new comparison uses Linux LLVM and
 does not certify Xcode compatibility or replace the full guest suite.
+
+## Settings compatibility checks on 2026-12-15
+
+[The compatibility changes](https://github.com/enoootina/iDroid/commit/ea248ec9ef66567a636b245a3b8a33d16ada7f97)
+cover three independent problems.
+
+* File opens honor shared and exclusive advisory locks. Truncation waits
+  until lock acquisition. A read-only open of a missing file can still
+  legitimately return ENOENT.
+* Firmware preparation retains the original on-demand provider for
+  `com.apple.hsa-authentication-server` when the unique declaration belongs
+  to the unique `com.apple.imagent` job. A [separate device test](https://github.com/tiann/iDroid/pull/1627#issuecomment-7687895023)
+  motivated the change. It creates no endpoint and does not force startup.
+* AppleKeyStore type 0 rejects malformed wrap inputs and explicitly reports
+  unsupported selector 43 in normal mode too. The missing-method trace omits
+  the request bodies for AppleKeyStore and AppleSEPManager.
+
+[The kernel build](https://github.com/enoootina/iDroid/actions/runs/49443272128)
+passed all three jobs, including native ARM64 checks, service migration
+tests and the Linux file-lock test. Both guest runs used kernel SHA-256
+`c9f8ab40e85c4dc229ce63dece46b666760e539db1b54561d2b38cf64d91f95e`.
+The harness verifies the input artifacts, prepares a fresh iOS root and
+runs the same four transient key cases as above.
+
+The guest lock check uses a new disposable file. A nonblocking exclusive
+open must leave its contents intact while two, then one, readers hold
+shared locks. After both close, the open must succeed and truncate the
+file. The service test requests a Mach port and releases it. A successful
+lookup cannot establish a reply to a verification challenge. The panel
+test recognizes screen labels locally, stops at the manual account form
+and never enters credentials. It publishes no screenshots or raw guest logs.
+
+### Experimental context enabled
+
+[Run 49443872882](https://github.com/enoootina/iDroid/actions/runs/49443872882/job/152200047463)
+used [the initial checks](https://github.com/enoootina/iDroid/commit/054dd651d49b6a8ef22aaef779e875b5af95b19a).
+The guest reached the Home Screen gate in 104 seconds. One original HSA
+provider was present and retained on demand. The `imagent` process was
+present at the final sample. The port probe did not produce a conclusive
+result. Process presence alone cannot demonstrate a successful lookup.
+
+The panel recognized Wi-Fi, Settings, Apple Account options and the manual
+form, in order. Both software P-256 cases passed. Both Secure Enclave
+requests failed at creation with OSStatus `-26275`. Before the UI command,
+the counters already included three `ADIProvisioningEnd -43004` lines.
+While navigating Settings and during the following 14 seconds the counts
+increased by three key-creation errors with code `-26275`, one ADI end
+error and two `AKAnisetteError -8004` lines. These are matching log lines
+across guest processes. They cannot establish a number of login attempts
+or prove that one error caused the others.
+
+The first guest lock check reported `stage=both code=0`. Its declaration
+of Darwin `open` had incorrectly placed the flags in the variadic part of
+the call. On Darwin ARM64 that passed them on the stack instead of in the
+fixed second argument register w1. This invalidates the first lock result.
+[The corrected test](https://github.com/enoootina/iDroid/commit/f6f4014b075a723e5ee4fdd8b8a7245879c1d03e)
+fixes the prototype, distinguishes an unexpected descriptor from a missing
+errno, imports the standard Mach functions directly, tracks port lookup
+progress, and accepts either starting Settings screen.
+
+The job exited with status 1. The host confirmed zero remaining guest
+processes and removed the temporary firmware. It recorded `SIGNIN NOT_RUN`.
+
+### First control boot with the experimental flag omitted
+
+[Run 49445447630](https://github.com/enoootina/iDroid/actions/runs/49445447630/job/152205451167)
+reached the Home Screen gate in 99 seconds. The guest lock test passed,
+the original provider was retained and the Mach lookup succeeded. The
+auxiliary checks were still pending after 18 seconds and completed before
+the final sample. This explains why an early check can miss a result. It
+does not establish what happened after the early check on the previous run.
+
+Before the host released any synthetic key case or opened Settings, there
+were already three matching `SecKeyCreateRandomKey -26276` lines, one
+`ADIProvisioningEnd -43004` line and two `AKAnisetteError -8004` lines.
+Both software cases passed. Both Secure Enclave requests failed at
+creation with `-26276`. The selector trace is disabled in this mode.
+
+Settings appeared before Wi-Fi during the quick action. The controller
+expected the account options but the last recognized screen was Wi-Fi.
+The panel remained connected and the Preferences process was present.
+This is a UI test timeout. It cannot establish the behavior of the manual
+form in this run. The job exited with status 1 and confirmed zero guest
+processes left. Firmware removal succeeded. No account data was entered.
+
+[The paired test revision](https://github.com/enoootina/iDroid/commit/ed83b1b2b00a84d34c9d8c463b54687e7948ea7a)
+waits for the direct Settings screen to settle. It can return once from a
+recognized Wi-Fi screen if that transition arrives after the first Account
+tap. Host tests exercise direct entry, an unchanged frame, a transient
+Settings screen and the delayed Wi-Fi transition. Each boot uses a fresh
+guest and the same probe binary. A failure in one job cannot cancel the
+other.
+
+### Matched guest results
+
+[Run 49446977250](https://github.com/enoootina/iDroid/actions/runs/49446977250)
+finished both guest jobs. The only requested kernel option that differed
+was `--experimental-acm-context`. Durations and service schedules can vary
+across the two runners.
+
+| Check | [Normal boot](https://github.com/enoootina/iDroid/actions/runs/49446977250/job/152210628533) | [Experimental context](https://github.com/enoootina/iDroid/actions/runs/49446977250/job/152210628532) |
+| --- | --- | --- |
+| Home Screen gate | 105 s | 99 s |
+| Original HSA provider retained on demand | Yes | Yes |
+| Mach bootstrap lookup returned a valid service port | Yes | Yes |
+| Shared locks, conflicting open and deferred truncation | Passed | Passed |
+| Software P-256, default and explicit access control | Both passed | Both passed |
+| Secure Enclave, default and explicit access control | Both failed at creation, `-26276` | Both failed at creation, `-26275` |
+| Wi-Fi, Settings, account options, manual form | All four recognized | All four recognized |
+| Account submission | NOT_RUN | NOT_RUN |
+| Guest processes left after shutdown | 0 | 0 |
+| Firmware removal | Passed | Passed |
+
+The following values count matching log lines. The first sample is at
+the Home Screen gate before the four synthetic key cases. The second is
+cumulative immediately before the Settings quick action. The final column
+counts only new lines during navigation and the following 14 seconds.
+
+| Mode and observation | Before probe release | Before Settings | During UI |
+| --- | ---: | ---: | ---: |
+| Normal, ACM context creation failed | 16 | 27 | 7 |
+| Experimental, ACM context creation failed | 0 | 0 | 0 |
+| Normal, key creation `-26276` | 3 | 6 | 3 |
+| Experimental, key creation `-26275` | 3 | 7 | 3 |
+| Normal, ADI end `-43004` | 0 | 2 | 1 |
+| Experimental, ADI end `-43004` | 1 | 3 | 1 |
+| Normal, Anisette `-8004` | 0 | 4 | 2 |
+| Experimental, Anisette `-8004` | 2 | 6 | 2 |
+
+In both jobs, reference-key failures appeared before the synthetic cases
+and again during navigation. The experimental job recorded three unsupported
+AppleKeyStore type 0 selector 43 calls while navigating. The normal boot
+does not enable that trace. Both modes had ADI errors before the UI command.
+The timing of the first such line varies, including across the two normal
+boots. The counters alone cannot assign an operation to a particular caller.
+
+These changes fixed the tested compatibility behaviors. Neither mode
+produced the requested protected key or a verified sign-in. Both jobs
+exited with status 1. The earlier native submission remains the last
+observed account submission. The lack of a working reference-key operation
+remains an implementation gap. The ADI failure still needs independent
+explanation. The test does not establish that implementing a single
+selector would resolve either account verification or ADI.
+
+The phone branch was not modified and no APK was built. To reproduce this
+comparison, the pinned kernel artifact `16834936982` is listed to expire
+on 2026-12-22 at 02:02 UTC. The independent guest artifact `16782264889`
+is listed to expire on 2027-03-14 at 16:42 UTC. For any expired input,
+rebuild from reviewed source, verify the required jobs and update its
+identity and digest pins before rerunning.
