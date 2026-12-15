@@ -57,6 +57,8 @@ def identify(image, recognize, expected):
             best = match
         if best[0] == "manual_form" or (best[0] == expected and expected != "manual_form"):
             break
+    if {"internet","connect"} <= seen:
+        return "offline", None
     if seen & {"unable", "unavailable", "failed", "error"}:
         return "error", None
     if best[0] == "settings" and seen & {"manually", "continue", "cancel", "nearby", "forgotten"}:
@@ -92,7 +94,7 @@ def verify_form(read, recognize, tap):
             gain, residual = compare_layers(previous,image)
             print("XNU_LAYER gain_pct=%d residual_per_10000=%d" % (gain,residual))
         print("XNU_FORM expected=%s visible=%s changed_pixels=%d" % (expected,stage,delta))
-        if stage == "error":
+        if stage in {"error","offline"}:
             raise RuntimeError("error prompt, no action taken")
         if stage == "manual_form":
             if expected == "settings":

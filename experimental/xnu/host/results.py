@@ -13,6 +13,8 @@ if err:
             print(re.sub(r'https?://\S+|[\w/+=-]{28,}', '[omitted]', s.strip())[:152])
 boot = root / 'boot.txt'
 if boot.exists():
+    from wifi_setup import status
+    status()
     content = boot.read_bytes()
     for word in (b'kernel:', b'Darwin Kernel Version', b'launchd', b'SpringBoard', b'backboardd',
                  b'guest ready: first frame', b'panic(', b'panic(cpu', b'no such file', b'Fatal',

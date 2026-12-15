@@ -13,6 +13,7 @@ import sys
 import time
 from PIL import Image, ImageChops, ImageOps
 from settings_form import LABELS, verify_form
+import wifi_setup
 
 W, H = (844, 1976) if os.getenv("XNU_PROFILE")=="cover" else (1312, 1456)
 ICONS = set("calendar photos camera mail clock maps weather reminders notes stocks news books podcasts "
@@ -80,7 +81,7 @@ def recognize(frame, mode):
             continue
         x, y, w, h = map(int, fields[6:10])
         word = re.sub("[^a-z]", "", fields[-1].lower())
-        if word in ICONS | PREFS | LABELS | {"search", "swipe", "open", "unlock", "press"}:
+        if word in ICONS | PREFS | LABELS | wifi_setup.LABELS | {"search", "swipe", "open", "unlock", "press"}:
             yield word, (offset+((x+w//2)>>scale_shift), offset+((y+h//2)>>scale_shift), h>>scale_shift)
 
 
@@ -137,6 +138,10 @@ def check(client, finger):
             visits += 1
             time.sleep(8)
             try:
+                if visits == 1:
+                    wifi_setup.connect(lambda:read_frame(client), recognize,
+                                       lambda target:finger.gesture([target]),
+                                       lambda:finger.gesture([(2+W*i//72,H//2) for i in range(58)]))
                 result = verify_form(lambda:read_frame(client), recognize, lambda target:finger.gesture([target]))
             except RuntimeError:
                 # The form is an independent milestone. Always measure Home

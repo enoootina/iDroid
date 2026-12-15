@@ -48,6 +48,7 @@ jobs:
           sudo apt-get -qq update
           sudo apt-get -qy --no-install-recommends install qemu-system-arm libandroid-json-java python3-pil tesseract-ocr tesseract-ocr-eng >/dev/null
           /usr/bin/python3 -B experimental/xnu/host/test_settings_form.py > /dev/null
+          /usr/bin/python3 -B experimental/xnu/host/test_wifi_setup.py > /dev/null
           command -v qemu-system-aarch64
           qemu-system-aarch64 -cpu help | grep -E "cortex-a7[26]"
       - name: Build the setup adapter and the public compression library
@@ -75,7 +76,7 @@ jobs:
         timeout-minutes: 14
         run: bash experimental/xnu/host/run.sh manifest
       - name: Check the Fold cover profile, Settings and the empty form
-        timeout-minutes: 11
+        timeout-minutes: 15
         run: bash experimental/xnu/host/run.sh boot
       - name: Discard guest and diagnostic files
         if: always()

@@ -64,6 +64,19 @@ public final class ArmCheck {
         boolean cover = "cover".equals(System.getenv("XNU_PROFILE"));
         cmd.addAll(List.of("--set",cover?"width=1266":"width=1968",
                 "--set",cover?"height=2964":"height=2184","--set","render=fast"));
+        // Match HostedNet by using a real IPv4 resolver from this runner.
+        outer: for (String config : List.of("/run/systemd/resolve/resolv.conf","/etc/resolv.conf")) {
+            File f = new File(config);
+            if (!f.canRead()) continue;
+            for (String line : Files.readAllLines(f.toPath())) {
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length >= 2 && parts[0].equals("nameserver") &&
+                        parts[1].matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}") && !parts[1].startsWith("127.")) {
+                    cmd.addAll(List.of("--set","wifi-dns="+parts[1]));
+                    break outer;
+                }
+            }
+        }
         ProcessBuilder b = new ProcessBuilder(cmd).directory(x.root).redirectErrorStream(true).redirectOutput(dst);
         b.environment().clear();
         b.environment().put("HOME",x.root.getPath());
@@ -82,7 +95,7 @@ public final class ArmCheck {
                     Process display = new ProcessBuilder("/usr/bin/python3","-u","experimental/xnu/host/interaction.py",
                             x.session.getPath())
                             .inheritIO().start();
-                    if (!display.waitFor(410,TimeUnit.SECONDS)) {
+                    if (!display.waitFor(525,TimeUnit.SECONDS)) {
                         display.destroyForcibly();
                         throw new IOException("No display response");
                     }
