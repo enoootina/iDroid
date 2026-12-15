@@ -35,7 +35,7 @@ class BrowserVision(unittest.TestCase):
         self.assertEqual(self.panel((80, 'iCloud'), (1300, 'Email or Phone Number')),
                          Evidence(blank=True))
         self.assertEqual(self.panel((90, 'Apple Account'), (680, 'Email or Phone Number')),
-                         Evidence())
+                         Evidence(placeholder=True))
 
     def test_landing(self):
         state = self.panel((420, 'iCloud'), (840, 'Sign In'))
@@ -45,9 +45,19 @@ class BrowserVision(unittest.TestCase):
         self.assertAlmostEqual(x, .5, delta=.05)
         self.assertAlmostEqual(y, .6, delta=.02)
 
+    def test_error_or_partial_form_forbids_navigation(self):
+        state = self.panel((420, 'iCloud'), (600, 'Error'), (840, 'Sign In'))
+        self.assertTrue(state.problem)
+        self.assertIsNone(state.button)
+        self.assertFalse(state.field)
+        state = self.panel((420, 'Email or Phone Number'), (840, 'Sign In'))
+        self.assertTrue(state.placeholder)
+        self.assertFalse(state.field)
+        self.assertIsNone(state.button)
+
     def test_labels(self):
         self.assertEqual(self.panel((380, 'Apple Account'), (630, 'Email or Phone Number'),
-                                    (820, 'Sign In')), Evidence(account=True, field=True))
+                                    (820, 'Sign In')), Evidence(account=True, field=True, placeholder=True))
         self.assertEqual(self.panel((400, 'LOCAL TEST'), (700, 'RENDER READY')),
                          Evidence(control=True))
 

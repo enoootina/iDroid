@@ -13,6 +13,8 @@ class Evidence:
     field: bool = False
     blank: bool = False
     control: bool = False
+    placeholder: bool = False
+    problem: bool = False
     button: Optional[Tuple[float, float]] = None
 
 
@@ -67,7 +69,7 @@ def inspect_frame(frame):
         return Evidence(control=True)
 
     ppm = f'P6\n{w} {bottom-top}\n255\n'.encode() + rgb
-    cloud = account = placeholder = blocked = False
+    cloud = account = placeholder = blocked = problem = False
     candidate = None
     for mode in (11, 6):
         lines = _lines(ppm, mode, w, h, top)
@@ -75,6 +77,7 @@ def inspect_frame(frame):
         if {b'render', b'ready', b'local', b'test'} <= labels:
             return Evidence(control=True)
         cloud |= bool(labels & {b'icloud', b'icloudcom'})
+        problem |= bool(labels & {b'error', b'failed', b'cannot', b'unavailable', b'unsupported'})
         blocked |= bool(labels & {b'email', b'phone', b'password', b'verification', b'continue'})
         for line in lines:
             words = [item[0] for item in line]
@@ -85,5 +88,6 @@ def inspect_frame(frame):
                 y = sum(item[2] for item in line) / len(line)
                 if abs(x-.5) < .12 and .27 < y < .79:
                     candidate = (x, y)
-    return Evidence(icloud=cloud, account=account, field=placeholder and (cloud or account),
-                    button=candidate if cloud and not blocked and not account else None)
+    return Evidence(icloud=cloud, account=account, field=placeholder and (cloud or account) and not problem,
+                    placeholder=placeholder, problem=problem,
+                    button=candidate if cloud and not blocked and not account and not problem else None)

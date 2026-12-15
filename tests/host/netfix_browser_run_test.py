@@ -42,7 +42,8 @@ class BrowserRun(unittest.TestCase):
         frame = (10, 10, 1, bytes(400))
         panel.last = (10, 10, 2, bytes(180)+b'1'+bytes(219))
         self.assertFalse(panel.tap(frame, 4, (.5, .45)))
-        panel.last = frame
+        # A new frame with animation elsewhere must still permit the same target.
+        panel.last = (10, 10, 3, bytes(80)+b'1'+bytes(319))
         self.assertFalse(panel.tap(frame, 3, (.5, .45)))
         self.assertFalse(panel.tap(frame, 4, (.1, .95)))
         panel.current.sendall.assert_not_called()

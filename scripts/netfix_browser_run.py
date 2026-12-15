@@ -79,7 +79,9 @@ class Panel(runtime.Panel):
         return super().receive(sock, size, idle)
 
     def tap(self, frame, connection, point):
-        # Recheck the whole content area after OCR, including any page transition.
+        # iCloud animates illustrations independently of the button. On the
+        # same connection require exact pixels in and around the recognized
+        # label. Reject changes under the pointer, even by a single channel.
         x, y = point
         if not (.36 < x < .64 and .25 < y < .79):
             return False
@@ -88,9 +90,13 @@ class Panel(runtime.Panel):
                     or self.last is None or self.last[:2] != frame[:2] or self.current is None):
                 return False
             w, h = frame[:2]
-            rows = slice(4*w*int(.19*h), 4*w*int(.79*h))
-            if memoryview(self.last[3])[rows] != memoryview(frame[3])[rows]:
-                return False
+            left, right = int(w*(x-.10)), min(w, int(w*(x+.10))+1)
+            top, bottom = int(h*(y-.016)), min(h, int(h*(y+.016))+1)
+            current, seen = memoryview(self.last[3]), memoryview(frame[3])
+            for row in range(top, bottom):
+                area = slice(4*(row*w + left), 4*(row*w + right))
+                if current[area] != seen[area]:
+                    return False
             sock = self.current
             sock.sendall(struct.pack('<3I2f', 0x43544449, 0, 0, x, y))
         time.sleep(.09)
@@ -193,7 +199,7 @@ def step(name, seconds, work, proc, panel, server):
     seen = panel.snapshot()[3]
     tapped = painted = form = False
     last = None
-    samples = blank = 0
+    samples = blank = rejected = 0
     record('requested', page=name)
     while time.monotonic() - start < seconds:
         check_alive(proc, panel)
@@ -205,10 +211,12 @@ def step(name, seconds, work, proc, panel, server):
             samples += 1
             blank += int(visual.blank)
             flags = tuple(int(k) for k in (visual.blank, visual.control, visual.icloud,
-                                           visual.account, bool(visual.button), visual.field))
+                                           visual.account, bool(visual.button), visual.field,
+                                           visual.placeholder, visual.problem))
             if flags != last:
                 record('content', page=name, sec=int(time.monotonic()-start), blank=flags[0],
-                       bands=flags[1], cloud=flags[2], account=flags[3], button=flags[4], field=flags[5])
+                       bands=flags[1], cloud=flags[2], account=flags[3], button=flags[4], field=flags[5],
+                       placeholder=flags[6], problem=flags[7])
                 last = flags
             if name == 'control' and visual.control:
                 painted = True
@@ -216,7 +224,12 @@ def step(name, seconds, work, proc, panel, server):
                     tapped = panel.tap(frame, connection, (.5, .47))
             elif name == 'icloud' and visual.button and not tapped:
                 tapped = panel.tap(frame, connection, visual.button)
-            if name != 'control' and visual.field and (name == 'icloud' or visual.account):
+                if tapped:
+                    record('navigation', page=name, sec=int(time.monotonic()-start), action='OPEN_FORM')
+                else:
+                    rejected += 1
+            if visual.field and ((name == 'icloud' and (tapped or visual.icloud))
+                                 or (name == 'account' and visual.account)):
                 form = True
                 break
         if name == 'control':
@@ -224,7 +237,7 @@ def step(name, seconds, work, proc, panel, server):
                 events = server.events - start_counts
             if tapped and all(events[k] for k in ('html', 'js', 'visible', 'timer', 'tap')):
                 break
-    record('result', page=name, samples=samples, blank=blank, tapped=int(tapped), field=int(form))
+    record('result', page=name, samples=samples, blank=blank, tapped=int(tapped), rejected=rejected, field=int(form))
     if name == 'control':
         with server.lock:
             events = server.events - start_counts
