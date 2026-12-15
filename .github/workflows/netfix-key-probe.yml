@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Check the candidate in a clean guest without an account.
-name: NetFix Settings verification on the service and lock candidate
+name: NetFix public error domains and noninteractive policy availability
 
 on:
   push:
-    branches: [netfix-settings-service-test]
+    branches: [netfix-settings-key-cause]
     paths:
       - .github/workflows/netfix-key-probe.yml
       - scripts/netfix-key-probe.py
@@ -22,7 +22,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-settings-service-test-${{ github.ref }}
+  group: netfix-settings-key-cause-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -45,7 +45,7 @@ env:
 
 jobs:
   keyprobe:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-service-test'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-key-cause'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -111,15 +111,17 @@ jobs:
 
   runtime:
     needs: keyprobe
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-service-test'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-key-cause'
     strategy:
       fail-fast: false
       matrix:
         profile: [app]
+        timing: [early, late]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 38
     env:
       SETTINGS_ACM_MODE: normal
+      POLICY_TIMING: ${{ matrix.timing }}
       KEY_COMPARISON: ${{ matrix.profile }}
       APP_KERNEL_SHA256: ${{ needs.keyprobe.outputs.app_kernel }}
       TEST_SOURCE_DIR: ${{ matrix.profile == 'app' && 'app-source' || 'source' }}

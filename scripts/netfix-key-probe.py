@@ -37,7 +37,7 @@ def cause_records(data):
         raise ValueError("wrong number of cause records")
     result = []
     for mode, line in zip(MODES, lines):
-        m = re.fullmatch(rb"NETFIX_CAUSE mode=([a-z_]+) domain=(osstatus|posix|mach|cocoa|other|none) "
+        m = re.fullmatch(rb"NETFIX_CAUSE mode=([a-z_]+) domain=(osstatus|posix|mach|cocoa|ctk|la|url|other|none) "
                          rb"code=(-?[0-9]{1,19})", line)
         if not m or mode != m[1].decode():
             raise ValueError("invalid cause record")
@@ -46,6 +46,38 @@ def cause_records(data):
             raise ValueError("invalid cause code")
         result.append((mode, domain, code))
     return result
+
+
+def readiness(data, timing):
+    allowed = rb"(osstatus|posix|mach|cocoa|ctk|la|url|other|none)"
+    lines = [x for x in data.splitlines() if x.startswith(b"NETFIX_POLICY")]
+    if len(lines) != 1 or timing not in ("early", "late"):
+        raise ValueError("invalid policy result count")
+    match = re.fullmatch(rb"NETFIX_POLICY timing=(early|late) stage=(framework|runtime|context|policy) "
+                         rb"available=([01]) domain=" + allowed + rb" code=(-?[0-9]{1,19})", lines[0])
+    if not match or timing != match[1].decode():
+        raise ValueError("invalid policy record")
+    stage, ok, domain, code = match[2].decode(), int(match[3]), match[4].decode(), int(match[5])
+    if not -(2**63) <= code < 2**63 or (domain == "none" and code) or (
+            ok and (stage, domain, code) != ("policy", "none", 0)):
+        raise ValueError("inconsistent policy result")
+    return stage, ok, domain, code
+
+
+def details(data):
+    observed = {mode: (0 if domain == "none" else 1) for mode, domain, _ in cause_records(data)}
+    for line in data.splitlines():
+        if not line.startswith(b"NETFIX_DETAIL"):
+            continue
+        match = re.fullmatch(rb"NETFIX_DETAIL mode=([a-z_]+) level=([23]) "
+                             rb"domain=(osstatus|posix|mach|cocoa|ctk|la|url|other) code=(-?[0-9]{1,19})", line)
+        if not match:
+            raise ValueError("invalid nested result")
+        mode, level, domain, code = match[1].decode(), int(match[2]), match[3].decode(), int(match[4])
+        if observed.get(mode, 0) + 1 != level or not -(2**63) <= code < 2**63:
+            raise ValueError("inconsistent nested result")
+        observed[mode] = level
+        yield mode, level, domain, code
 
 
 def scenario(name):
@@ -107,7 +139,9 @@ def gate(trigger, mode):
     return trigger.with_name(trigger.name + "." + mode)
 
 
-def register(root, probe, digest):
+def register(root, probe, digest, timing="late"):
+    if timing not in ("early", "late"):
+        raise ValueError("invalid readiness timing")
     if (probe.is_symlink() or not probe.is_file() or probe.stat().st_size > 4*1024*1024
             or not re.fullmatch(r"[a-f0-9]{64}", digest) or boot.sha256(probe) != digest):
         raise ValueError("probe digest")
@@ -137,7 +171,7 @@ def register(root, probe, digest):
     name = "/System/Library/LaunchDaemons/dev.netfix.keyprobe.plist"
     if name in jobs:
         raise ValueError("duplicate job")
-    jobs[name] = {"Label": "dev.netfix.keyprobe", "ProgramArguments": [program],
+    jobs[name] = {"Label": "dev.netfix.keyprobe", "ProgramArguments": [program, timing],
                   "UserName": "mobile", "RunAtLoad": True, "POSIXSpawnType": "Interactive",
                   "StandardOutPath": "/private/var/idroid/netfix-key-probe.log"}
     cache.write_bytes(plistlib.dumps(blob, fmt=plistlib.FMT_BINARY, sort_keys=False))
@@ -155,6 +189,7 @@ CHECKS = {
     "anisette": (b"AKAnisetteError", b"-8004"),
     "auth_mode_failed": (b"AKAuthenticationError", b"-7010"),
     "service_absent": (b"com_apple_driver_FairPlayIOKit", b"-> 0"),
+    "acm_absent": (b"IOKit match ", b"AppleCredentialManager", b"-> 0"),
     "missing_chip": (b"Failed to get ChipID",),
     "ctk_invalid_type": (b"Unexpected aks_key_type",),
     "hsa_lookup": (b"AUTH_TRACE role=", b"target=hsa "),
@@ -328,6 +363,8 @@ def compare(proc, kernel, home, status, trigger, counters, trace_aks=False):
     if os.environ.get("KEY_COMPARISON") is not None:
         for mode, domain, code in cause_records(read_status(status)):
             print(f"NETFIX_CAUSE mode={mode} domain={domain} code={code}")
+        for mode, level, domain, code in details(read_status(status)):
+            print(f"NETFIX_DETAIL mode={mode} level={level} domain={domain} code={code}")
     return all(r[1] == "ok" for r in results)
 
 
@@ -348,7 +385,8 @@ def main():
     import netfix_settings_ui as ui
     home = prepare(root, source)
     retained = service_installed(root)
-    status, trigger = register(root, ws / "probe/netfix_key_probe", os.environ["NETFIX_PROBE_SHA256"])
+    timing = os.environ.get("POLICY_TIMING", "late")
+    status, trigger = register(root, ws / "probe/netfix_key_probe", os.environ["NETFIX_PROBE_SHA256"], timing)
     with tempfile.TemporaryDirectory(dir=work) as private:
         kernel = Path(private) / "ikernel"
         shutil.copyfile(source / "build/android/ikernel", kernel)
@@ -372,6 +410,8 @@ def main():
             while b"NETFIX_AUX DONE" not in read_status(status).splitlines() and time.monotonic() < deadline:
                 time.sleep(.25)
             early_status = read_status(status)
+            policy_stage, possible, domain, code = readiness(early_status, timing)
+            print(f"NETFIX_POLICY timing={timing} stage={policy_stage} available={possible} domain={domain} code={code}")
             if b"NETFIX_AUX DONE" not in early_status.splitlines():
                 print("NETFIX_HSA pending=1 probe_live=" +
                       str(int("netfix_key_prob" in boot.kernel_processes(kernel).values())))
@@ -394,6 +434,8 @@ def main():
             else:
                 print("NETFIX_SETTINGS manual=NOT_OBSERVED")
             active = set(boot.kernel_processes(kernel).values())
+            print(f"NETFIX_LIVE coreauthd={int('coreauthd' in active)} ctkd={int('ctkd' in active)} "
+                  f"securityd={int('securityd' in active)}")
             services_ok = auxiliary(read_status(status))
             delta = {k: after[k] - before[k] for k in CHECKS}
             print("NETFIX_SETTINGS during_ui", *(f"{k}={v}" for k, v in delta.items()),

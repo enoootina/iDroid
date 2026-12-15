@@ -213,6 +213,25 @@ class Comparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe.scenario("other")
 
+    def test_bounded_error_domains(self):
+        msgs = [f"NETFIX_CAUSE mode={mode} domain=none code=0\n".encode() for mode in probe.MODES]
+        msgs[2] = msgs[2].replace(b"none code=0", b"ctk code=-2")
+        base = b"".join(msgs)
+        row = b"NETFIX_DETAIL mode=enclave_default level=2 domain=la code=-5\n"
+        self.assertEqual(list(probe.details(base + row)), [("enclave_default", 2, "la", -5)])
+        for wrong in (row + row, row.replace(b"level=2", b"level=3"), row.replace(b"la ", b"raw "),
+                      row.replace(b"enclave_default", b"software_after"), row.replace(b"-5", b"-5 description")):
+            with self.assertRaises(ValueError):
+                list(probe.details(base + wrong))
+
+    def test_policy_is_only_readiness(self):
+        line = b"NETFIX_POLICY timing=early stage=policy available=0 domain=la code=-5\n"
+        self.assertEqual(probe.readiness(line, "early"), ("policy", 0, "la", -5))
+        for wrong in (line + line, line.replace(b"early", b"late"), line.replace(b"available=0", b"available=1"),
+                      line.replace(b"la ", b"unknown "), line.replace(b"-5", b"-5 text")):
+            with self.assertRaises(ValueError):
+                probe.readiness(wrong, "early")
+
     def test_malformed(self):
         for bad in (OK + OK, OK.replace(b"token=yes", b"token=no"), OK.replace(b"domain=none", b"domain=invalid"),
                     OK.replace(b"code=0", b"code=1"), OK.replace(b"mode=enclave", b"mode=software"),
