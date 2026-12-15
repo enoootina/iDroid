@@ -175,6 +175,44 @@ def main():
                 try:os.write(fd,action)
                 finally:os.close(fd)
                 log('public_url_requested',action)
+            inbox=root/'private/var/mobile/Media/iDroidInbox'
+            wake=inbox/'.wake'
+            if wake.resolve()!=wake or not wake.is_fifo():raise ValueError('missing inbox')
+            stage=inbox/'policy.part'
+            shutil.copytree(WS/'build/guest/policy',stage)
+            (stage/'Payload/Policy.app/Policy').chmod(0o755)
+            stage.rename(inbox/'policy')
+            fd=os.open(wake,os.O_WRONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+            try:os.write(fd,b'1')
+            finally:os.close(fd)
+            found=set()
+            apps=root/'private/var/mobile/Containers/Data/Application'
+            # Look only for bounded, fixed result files inside the disposable application's sandbox.
+            def observe_policy():
+                for path in apps.glob('*/Documents/lab-active'):
+                    if path.resolve()!=path or not path.is_file() or path.stat().st_size!=1:continue
+                    for key in ('active','owner','biometry','presented','load'):
+                        flag=path.with_name('lab-'+key)
+                        if key in found or flag.resolve()!=flag or not flag.is_file() or flag.stat().st_size>48:continue
+                        data=flag.read_bytes()
+                        if re.fullmatch(rb'[01]|(available|invalid|no-passcode|no-biometry|not-enrolled|other) -?[0-9]{1,6}',data):
+                            log('FOREGROUND',key,data.decode());found.add(key)
+            pause(17)
+            launch(b'P')
+            entered=elapsed()
+            retried=False
+            while elapsed()-entered<118:
+                pause(6)
+                observe_policy()
+                if not retried and elapsed()-entered>40 and 'active' not in found:
+                    launch(b'P');retried=True
+                f=frames.last
+                if f is None:continue
+                tags,_,field=identify(words(f,11))
+                log('SYSTEM_BROWSER',f[2],sorted(tags),body(f)[1],'field',field,'submitted=0')
+                if 'load' in found and elapsed()-entered>67:break
+            log('POLICY_RESULTS',sorted(found))
+            opened=elapsed()
             launch(b'E')
             control_ok=False; first_safari=None
             while elapsed()-opened<210:

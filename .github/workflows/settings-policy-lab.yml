@@ -17,7 +17,7 @@ env:
 jobs:
   guest-build:
     runs-on: macos-15-intel
-    timeout-minutes: 18
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,6 +35,12 @@ jobs:
           key='static void runAction(char command) {'
           assert s.count(key)==1
           p.write_text(s.replace(key,key+"""
+            if(command=='P') {
+              dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
+              LSApplicationWorkspace *ws=[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+              [ws openApplicationWithBundleID:@"dev.idroid.policylab"];
+              return;
+            }
             if(command=='S' || command=='E' || command=='B') {
               dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
               LSApplicationWorkspace *ws=[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
@@ -48,6 +54,17 @@ jobs:
           sed -i '' 's/miphoneos-version-min=27.0/miphoneos-version-min=26.0/g' scripts/build-dns.sh scripts/build-installer.sh
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -O1 -Wall -fobjc-arc -framework Foundation -framework LocalAuthentication lab/LocalPolicy.m -o build/guest/policy-check
           codesign -f -s - build/guest/policy-check
+          app=build/guest/policy/Payload/Policy.app
+          mkdir -p "$app"
+          cp guest/clipboard/Info.plist "$app/Info.plist"
+          plutil -replace CFBundleExecutable -string Policy "$app/Info.plist"
+          plutil -replace CFBundleIdentifier -string dev.idroid.policylab "$app/Info.plist"
+          plutil -replace CFBundleName -string Policy "$app/Info.plist"
+          plutil -replace CFBundleDisplayName -string "Policy Lab" "$app/Info.plist"
+          plutil -insert NSFaceIDUsageDescription -string "Check if device authentication is available." "$app/Info.plist"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -O1 -Wall -fobjc-arc -framework Foundation -framework UIKit -framework LocalAuthentication -framework SafariServices lab/PolicyApp.m -o "$app/Policy"
+          codesign -f -s - "$app"
+          codesign -v "$app"
           scripts/build-dns.sh
           scripts/build-installer.sh
           cp build/guest-dns/idroid-dns build/guest/netfix-dns-bridge
@@ -111,7 +128,7 @@ jobs:
       - name: Verify ten real executable paths
         run: python3 scripts/check-safari-appos.py "$IDROID_LOCAL_DIR/root"
       - name: Mobile policy, local control and public sign-in pages
-        timeout-minutes: 18
+        timeout-minutes: 22
         run: |
           command -v tesseract || (sudo apt-get update -qq && sudo apt-get install -y tesseract-ocr)
           OMP_THREAD_LIMIT=2 python3 scripts/safari-panel.py
