@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Credential-free comparison on separate disposable guests with identical artifacts.
-name: NetFix Settings verification and guest checks
+name: NetFix temporary keys and Settings on the Android and lab kernels
 
 on:
   push:
-    branches: [netfix-settings-checks]
+    branches: [netfix-settings-key-isolation]
     paths:
       - .github/workflows/netfix-key-probe.yml
       - scripts/netfix-key-probe.py
@@ -16,50 +16,79 @@ on:
       - scripts/netfix-key-build.py
       - tests/host/netfix_key_probe_test.py
   workflow_dispatch:
-    inputs:
-      acm_mode:
-        description: Use the normal boot path or explicitly enable the empty context experiment
-        type: choice
-        default: normal
-        options:
-          - normal
-          - empty-context
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: netfix-settings-checks-${{ github.ref }}
+  group: netfix-settings-key-isolation-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: ea248ec9ef66567a636b245a3b8a33d16ada7f97
+  PRODUCTION_SHA: '460b9cffeab471d6f29009f160be41e00eee4565'
+  ACM_KERNEL_ARTIFACT_ID: '16905478249'
+  ACM_KERNEL_RUN_ID: '49592940019'
+  ACM_KERNEL_ZIP_SHA256: '2c15500b1a812cfc3ff129f2a60488a14ca4b3b76f52da0d6e58646883ff094c'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ARTIFACT_ID: '16834936982'
-  ACM_KERNEL_RUN_ID: '49443272128'
-  ACM_KERNEL_ZIP_SIZE: '8054284'
-  ACM_KERNEL_ZIP_SHA256: 3c0fcf8c975f8fba779ad1444e182fa5aec7f60b87f31c6d8355aae5eb326cd0
-  ACM_KERNEL_SHA256: c9f8ab40e85c4dc229ce63dece46b666760e539db1b54561d2b38cf64d91f95e
+  ACM_KERNEL_ZIP_SIZE: '11340464'
+  ACM_KERNEL_SHA256: 'ec5c2d6983f4b6d2628daaca38f5eb728d638f8491712048c7b10c78978cd785'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+
+  APP_SOURCE: '4d17dd96019b0bb5537ce666f9d76b6a5343f3ad'
+  APP_TREE: 'dff38041efaaf2fb0bddd9ba629f2a9c1730d98a'
 
 jobs:
   keyprobe:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-checks'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-key-isolation'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      app_kernel: ${{ steps.app.outputs.digest }}
+      app_artifact: ${{ steps.app.outputs.name }}
       sha256: ${{ steps.build.outputs.sha256 }}
       artifact: ${{ steps.build.outputs.artifact }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Pinned ordinary Android source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.APP_SOURCE }}
+          path: app-source
+          persist-credentials: false
+      - name: Compile the normal kernel without diagnostic driver support
+        id: app
+        working-directory: app-source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$APP_SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$APP_TREE"
+          export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          if ! test -d "$ANDROID_NDK"; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+          fi
+          scripts/build.sh
+          git diff --exit-code
+          test ! -f kernel/fp_service_lab.h
+          if LC_ALL=C grep -aFq -- '--lab-account-io' build/android/ikernel; then exit 1; fi
+          hash=$(sha256sum build/android/ikernel | awk '{print $1}')
+          [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+          echo "digest=$hash" >> "$GITHUB_OUTPUT"
+          echo "name=ordinary-kernel-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+          echo "NETFIX_APP_KERNEL sha256=$hash"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ordinary-kernel-${{ github.run_attempt }}
+          path: app-source/build/android/ikernel
+          if-no-files-found: error
+          retention-days: 1
       - name: Build the independent C probe with LLVM for iOS
         id: build
         run: |
@@ -82,15 +111,18 @@ jobs:
 
   runtime:
     needs: keyprobe
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-checks'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-key-isolation'
     strategy:
       fail-fast: false
       matrix:
-        acm_mode: ${{ fromJSON(github.event_name == 'push' && '["normal","empty-context"]' || inputs.acm_mode == 'empty-context' && '["empty-context"]' || '["normal"]') }}
+        profile: [app, lab, lab-read]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 38
     env:
-      SETTINGS_ACM_MODE: ${{ matrix.acm_mode }}
+      SETTINGS_ACM_MODE: normal
+      KEY_COMPARISON: ${{ matrix.profile }}
+      APP_KERNEL_SHA256: ${{ needs.keyprobe.outputs.app_kernel }}
+      TEST_SOURCE_DIR: ${{ matrix.profile == 'app' && 'app-source' || 'source' }}
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
       RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source
@@ -130,6 +162,32 @@ jobs:
         run: |
           python3 harness/scripts/netfix-verify-runtime-pins.py
 
+      - name: Pinned Android tree for the independent app arm
+        if: matrix.profile == 'app'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.APP_SOURCE }}
+          path: app-source
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: matrix.profile == 'app'
+        with:
+          name: ${{ needs.keyprobe.outputs.app_artifact }}
+          path: app-source/build/android
+      - name: Verify the Android kernel and use only the two verified shared guest utilities
+        if: matrix.profile == 'app'
+        run: |
+          set -euo pipefail
+          test "$(git -C app-source rev-parse HEAD)" = "$APP_SOURCE"
+          test "$(git -C app-source rev-parse 'HEAD^{tree}')" = "$APP_TREE"
+          test ! -f app-source/kernel/fp_service_lab.h
+          echo "$APP_KERNEL_SHA256  app-source/build/android/ikernel" | sha256sum --check
+          chmod 755 app-source/build/android/ikernel
+          mkdir -p app-source/build/guest
+          for name in netfix-dns-bridge netfix-installer; do
+            install -m755 "source/build/guest/$name" "app-source/build/guest/$name"
+            cmp "source/build/guest/$name" "app-source/build/guest/$name"
+          done
       - name: Local recognition of blank Settings screens
         run: |
           set -euo pipefail
@@ -142,7 +200,7 @@ jobs:
       - name: Native fwprep toolchain
         uses: actions/setup-go@v7
         with:
-          go-version-file: source/tools/fwprep/go.mod
+          go-version-file: ${{ env.TEST_SOURCE_DIR }}/tools/fwprep/go.mod
           cache: false
 
       - name: ARM64 host and room for fresh firmware
@@ -153,19 +211,19 @@ jobs:
           test "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40
 
       - name: Build pinned fwprep on Linux ARM64
-        working-directory: source
+        working-directory: ${{ env.TEST_SOURCE_DIR }}
         run: scripts/build-fwprep.sh host
 
       - name: Download fresh firmware from Apple
         timeout-minutes: 12
         run: |
           curl -fL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
-            --max-time 600 --retry-max-time 660 -C - \
+            --speed-time 45 --speed-limit 100000 --max-time 300 --retry-max-time 600 -C - \
             -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
 
       - name: Prepare disposable iOS root
         timeout-minutes: 10
-        working-directory: source
+        working-directory: ${{ env.TEST_SOURCE_DIR }}
         run: |
           set -o pipefail
           build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \

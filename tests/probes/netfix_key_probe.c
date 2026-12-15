@@ -23,6 +23,11 @@ extern Ref CFNumberCreate(Ref, Index, const void *);
 extern Ref CFDataCreate(Ref, const unsigned char *, Index);
 extern Ref CFErrorGetDomain(Ref);
 extern Index CFErrorGetCode(Ref);
+// Public Core Foundation CFError and CFBase declarations. The probe only
+// inspects errors returned by its own disposable, nonpersistent key requests.
+extern unsigned long CFGetTypeID(Ref), CFErrorGetTypeID(void);
+extern Ref CFErrorCopyUserInfo(Ref);
+extern Ref const kCFErrorUnderlyingErrorKey, kCFErrorDomainPOSIX, kCFErrorDomainMach, kCFErrorDomainCocoa;
 extern Boolean CFEqual(Ref, Ref);
 extern void CFRelease(Ref);
 
@@ -44,6 +49,24 @@ enum { kCFNumberSInt32Type = 3, kSecAccessControlPrivateKeyUsage = 1u << 30,
 static Ref dict(const Ref *keys, const Ref *values, Index count) {
     return CFDictionaryCreate(0, keys, values, count, &kCFTypeDictionaryKeyCallBacks,
                               &kCFTypeDictionaryValueCallBacks);
+}
+
+// Never print the error description, user-info dictionary or any key data.
+static void report_cause(const char *mode, Ref error) {
+    Ref info = error ? CFErrorCopyUserInfo(error) : 0;
+    Ref nested = info ? CFDictionaryGetValue(info, kCFErrorUnderlyingErrorKey) : 0;
+    const char *type = "none";
+    long code = 0;
+    if (nested && CFGetTypeID(nested) == CFErrorGetTypeID()) {
+        Ref domain = CFErrorGetDomain(nested);
+        type = CFEqual(domain, kCFErrorDomainOSStatus) ? "osstatus" :
+               CFEqual(domain, kCFErrorDomainPOSIX) ? "posix" :
+               CFEqual(domain, kCFErrorDomainMach) ? "mach" :
+               CFEqual(domain, kCFErrorDomainCocoa) ? "cocoa" : "other";
+        code = CFErrorGetCode(nested);
+    }
+    if (info) CFRelease(info);
+    printf("NETFIX_CAUSE mode=%s domain=%s code=%ld\n", mode, type, code);
 }
 
 static int exercise(const char *mode, int enclave, int withACL) {
@@ -107,6 +130,7 @@ done:
         domain = CFEqual(CFErrorGetDomain(error), kCFErrorDomainOSStatus) ? "osstatus" : "other";
         code = CFErrorGetCode(error);
     }
+    report_cause(mode, error);
     printf("NETFIX_KEY RESULT mode=%s stage=%s domain=%s code=%ld token=%s\n",
            mode, stage, domain, code, token);
     fflush(0);
@@ -120,20 +144,21 @@ int main(void) {
     puts("NETFIX_KEY READY");
     fflush(0);
     // The host releases each case independently after sampling the preceding interval.
-    const char *modes[] = {"software_default", "software_acl", "enclave_default", "enclave_acl"};
+    const char *modes[] = {"software_default", "software_acl", "enclave_default", "enclave_acl", "software_after"};
     const char *signals[] = {
         "/private/var/idroid/netfix-key-probe.go.software_default",
         "/private/var/idroid/netfix-key-probe.go.software_acl",
         "/private/var/idroid/netfix-key-probe.go.enclave_default",
-        "/private/var/idroid/netfix-key-probe.go.enclave_acl"
+        "/private/var/idroid/netfix-key-probe.go.enclave_acl",
+        "/private/var/idroid/netfix-key-probe.go.software_after"
     };
     int passed = 1;
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
         for (int second = 0; access(signals[i], 0) != 0; ++second) {
             if (second >= (i == 0 ? 390 : 90)) return 2;
             sleep(1);
         }
-        if (!exercise(modes[i], i >= 2, i % 2 != 0)) passed = 0;
+        if (!exercise(modes[i], i == 2 || i == 3, i == 1 || i == 3)) passed = 0;
     }
     puts("NETFIX_KEY DONE");
     fflush(0);

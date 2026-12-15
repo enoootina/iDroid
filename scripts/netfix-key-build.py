@@ -21,7 +21,8 @@ LIBRARIES = {
     "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation":
         "kCFBooleanFalse kCFErrorDomainOSStatus kCFTypeDictionaryKeyCallBacks kCFTypeDictionaryValueCallBacks "
         "CFDictionaryCreate CFDictionaryGetValue CFNumberCreate CFDataCreate CFErrorGetDomain CFErrorGetCode "
-        "CFEqual CFRelease",
+        "CFEqual CFRelease CFGetTypeID CFErrorGetTypeID CFErrorCopyUserInfo kCFErrorUnderlyingErrorKey "
+        "kCFErrorDomainPOSIX kCFErrorDomainMach kCFErrorDomainCocoa",
     "/System/Library/Frameworks/Security.framework/Security":
         "kSecAttrIsPermanent kSecAttrKeyType kSecAttrKeyTypeECSECPrimeRandom kSecAttrKeySizeInBits "
         "kSecPrivateKeyAttrs kSecPublicKeyAttrs kSecAttrAccessibleWhenUnlockedThisDeviceOnly "

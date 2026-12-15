@@ -28,6 +28,8 @@ NETFIX_KEY BEGIN mode=enclave_default
 NETFIX_KEY RESULT mode=enclave_default stage=ok domain=none code=0 token=yes
 NETFIX_KEY BEGIN mode=enclave_acl
 NETFIX_KEY RESULT mode=enclave_acl stage=ok domain=none code=0 token=yes
+NETFIX_KEY BEGIN mode=software_after
+NETFIX_KEY RESULT mode=software_after stage=ok domain=none code=0 token=no
 NETFIX_KEY DONE
 """
 
@@ -93,7 +95,7 @@ class Comparison(unittest.TestCase):
     def test_complete(self):
         results = probe.parse(b"ignored\n"+OK)
         self.assertEqual([r[0] for r in results], list(probe.MODES))
-        self.assertEqual([r[4] for r in results], ["no", "no", "yes", "yes"])
+        self.assertEqual([r[4] for r in results], ["no", "no", "yes", "yes", "no"])
         self.assertTrue(all(r[1:4] == ("ok", "none", 0) for r in results))
 
     def test_components_are_not_authentication(self):
@@ -147,7 +149,7 @@ class Comparison(unittest.TestCase):
 
     def test_control_signals(self):
         names = [probe.gate(Path("netfix-key-probe.go"), mode).name for mode in probe.MODES]
-        self.assertEqual(len(set(names)), 4)
+        self.assertEqual(len(set(names)), 5)
         for file in ("netfix_key_probe.c", "netfix_key_probe.m"):
             source = (script.parents[1] / "tests/probes" / file).read_text()
             for name in names:
@@ -171,7 +173,7 @@ class Comparison(unittest.TestCase):
             def advance(delay):
                 now[0] += delay
                 released = sum(probe.gate(go, m).exists() for m in probe.MODES)
-                end = len(lines) if released == 4 else 1 + 2 * released
+                end = len(lines) if released == len(probe.MODES) else 1 + 2 * released
                 status.write_bytes(b"".join(lines[:end]))
             proc = Mock()
             proc.poll.return_value = None
@@ -182,8 +184,27 @@ class Comparison(unittest.TestCase):
                   patch.object(probe.boot, "kernel_processes", return_value={1:"launchd", 2:"securityd"}),
                   redirect_stdout(output)):
                 self.assertFalse(probe.compare(proc, None, home, status, go, counters))
-            self.assertEqual(output.getvalue().count("NETFIX_KEY RESULT"), 4)
+            self.assertEqual(output.getvalue().count("NETFIX_KEY RESULT"), 5)
             self.assertIn("mode=enclave_acl stage=ok", output.getvalue())
+            self.assertIn("mode=software_after stage=ok", output.getvalue())
+
+    def test_cause_metadata_only(self):
+        msgs = [f"NETFIX_CAUSE mode={mode} domain=none code=0\n".encode() for mode in probe.MODES]
+        msgs[2] = msgs[2].replace(b"none code=0", b"posix code=22")
+        data = b"".join(msgs)
+        self.assertEqual(probe.cause_records(data)[2], ("enclave_default", "posix", 22))
+        for invalid in [data + data, data[:-6], b"".join(reversed(msgs)),
+                        data.replace(b"none", b"untrusted"), data.replace(b"code=0", b"code=99"),
+                        data.replace(b"22", b"100000000000000000000"), data.replace(b"22", b"22 raw")]:
+            with self.assertRaises(ValueError):
+                probe.cause_records(invalid)
+
+    def test_comparison_modes(self):
+        self.assertEqual(probe.scenario("app"), ([], "missing,load,trap"))
+        self.assertEqual(probe.scenario("lab")[0], [])
+        self.assertEqual(probe.scenario("lab-read")[0], ["--lab-account-io", "read-only"])
+        with self.assertRaises(ValueError):
+            probe.scenario("other")
 
     def test_malformed(self):
         for bad in (OK + OK, OK.replace(b"token=yes", b"token=no"), OK.replace(b"domain=none", b"domain=invalid"),

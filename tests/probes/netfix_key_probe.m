@@ -111,20 +111,21 @@ int main(void) {
     puts("NETFIX_KEY READY");
     fflush(stdout);
     // The host releases each case independently after sampling the preceding interval.
-    const char *modes[] = {"software_default", "software_acl", "enclave_default", "enclave_acl"};
+    const char *modes[] = {"software_default", "software_acl", "enclave_default", "enclave_acl", "software_after"};
     const char *signals[] = {
         "/private/var/idroid/netfix-key-probe.go.software_default",
         "/private/var/idroid/netfix-key-probe.go.software_acl",
         "/private/var/idroid/netfix-key-probe.go.enclave_default",
-        "/private/var/idroid/netfix-key-probe.go.enclave_acl"
+        "/private/var/idroid/netfix-key-probe.go.enclave_acl",
+        "/private/var/idroid/netfix-key-probe.go.software_after"
     };
     int passed = 1;
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
         for (int second = 0; access(signals[i], 0) != 0; ++second) {
             if (second >= (i == 0 ? 390 : 90)) return 2;
             sleep(1);
         }
-        if (!probe(modes[i], i >= 2, i % 2 != 0)) passed = 0;
+        if (!probe(modes[i], i == 2 || i == 3, i == 1 || i == 3)) passed = 0;
     }
     puts("NETFIX_KEY DONE");
     fflush(stdout);
