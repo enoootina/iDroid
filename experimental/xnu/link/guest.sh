@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Run only against the audited import, on the same disposable ARM64 host.
+# Rebuild from the staged kit and compare to the audited collection, on the same disposable ARM64 host.
 # Working directory: a pinned netfix-xnu-check checkout under build/.
 set -euo pipefail
 export GUEST=$PWD/build/test-guest XNU_PROFILE=cover
@@ -14,6 +14,19 @@ unset CPPFLAGS LDFLAGS
 sudo apt-get -qy --no-install-recommends install qemu-system-arm libandroid-json-java python3-pil tesseract-ocr tesseract-ocr-eng >/dev/null
 curl -fsSL --retry 3 --max-time 180 'https://github.com/alpersamur3/asoft-ios-android/releases/download/v0.1.9.3/ASoftware-iOS-Android-0.1.9.3.apk' -o build/engine.apk
 python3 -B experimental/xnu/stage.py build/adapter build/engine.apk build/check host
+python3 -B ../../experimental/xnu/link/phone_kit.py ../phone build/check
+cp ../../experimental/xnu/link/return_home.py experimental/xnu/host/
+python3 -B - <<'PYHOME'
+from pathlib import Path
+p=Path("experimental/xnu/host/interaction.py")
+s=p.read_text()
+anchor = '                wanted = "returned"'
+if s.count(anchor) != 1:
+    raise ValueError("unrecognized interaction test")
+p.write_text(s.replace(anchor, '''                from return_home import confirm_home
+                finger.home()
+                return confirm_home(lambda:read_frame(client), finger, classify, recognize)'''))
+PYHOME
 /usr/bin/python3 -B -m unittest discover -s experimental/xnu/host >/dev/null
 javac --release 17 -cp /usr/share/java/com.android.json.jar -d build/classes build/check/src/*.java
 JDK=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")
@@ -24,10 +37,7 @@ mkdir -p "$GUEST"
 for stage in decrypt kit kernel; do
     bash experimental/xnu/host/run.sh "$stage"
 done
-# Use HostedKernelImport's normal file/hash path. The original download
-# recipe remains untouched. Detect an unintended fallback to the stock kit.
-mkdir "$GUEST/hosted27/import"
-cp ../audited/kernel.kc{,.hashes} "$GUEST/hosted27/import/"
+# Demand identical output from the isolated helper VM and the host recipe.
 bash experimental/xnu/host/run.sh manifest
 echo "$digest  $GUEST/hosted27/image/kernel.kc" | sha256sum -c
 cmp ../audited/kernel.kc.hashes "$GUEST/hosted27/image/kernel.kc.hashes"

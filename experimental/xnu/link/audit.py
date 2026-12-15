@@ -141,6 +141,9 @@ def main(binary):
             return
         shutil.copy2(binary,root/"kit/kernel/xnu.macho")
         run(root,plan,True)
+        if binary.parent.name == "phone":
+            from phone_kit import build
+            build(binary.parent,plan,root/"kwork")
         # Keep just the two audited files on this runner for the local boot
         # test. Cleanup removes them even if a later phase fails.
         target = Path("build/audited")

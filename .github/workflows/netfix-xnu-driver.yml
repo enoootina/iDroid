@@ -114,14 +114,17 @@ jobs:
           llvm-nm -u "$obj" | grep -w _ifnet_set_link_quality
           test -s out/kernel/current-hosted-netfix/xnu.macho
           sha256sum out/kernel/current-hosted-netfix/xnu.macho
+      - name: Verify the phone variant uses only the intended build inputs
+        id: phone
+        run: python3 -B experimental/xnu/link/phone_build.py
       - name: Audit the reference and candidate kernel collections without exporting them
         if: always() && (steps.compile.outcome == 'success' || steps.compile.outcome == 'failure')
         timeout-minutes: 12
         run: |
           set -euo pipefail
           test -x "$ONEIOS_TOOL"
-          candidate=build/engine/out/kernel/current-hosted-netfix/xnu.macho
-          if test "${{ steps.compile.outcome }}" != success; then
+          candidate=build/phone/xnu.macho
+          if test "${{ steps.phone.outcome }}" != success; then
             echo "Only the reference control can run because the build failed."
             candidate=--reference
           fi
@@ -141,6 +144,16 @@ jobs:
         working-directory: build/control
         timeout-minutes: 48
         run: bash ../../experimental/xnu/link/guest.sh
+      - name: Keep only the verified phone setup inputs and their notices
+        uses: actions/upload-artifact@v7
+        with:
+          name: NetFix-phone-setup
+          path: |
+            build/phone/hosted27.json
+            build/phone/netfix-phone.tar
+            build/phone/notices
+          retention-days: 7
+          if-no-files-found: error
       - name: Discard imported files and the disposable guest
         if: always()
         run: rm -rf -- build/audited build/control/build/test-guest build/control/build/errors build/control/build/engine.apk
