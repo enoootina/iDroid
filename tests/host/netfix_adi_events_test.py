@@ -114,6 +114,18 @@ class EventsTest(unittest.TestCase):
         for key in events._WINDOW:
             self.assertEqual(snapshot["paired_" + key], snapshot[key], key)
 
+    def test_global_iokit_and_restricted_bsd_results(self):
+        self.check(b"IOKit match <dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict> -> 1\n",
+                   b"IOKit match <dict><key>IOClass</key><string>AppleCredentialManager</string></dict> -> 0\n",
+                   b"IOKit match <dict><key>unrelated</key><string>AppleKeyStore</string></dict> -> 0\n",
+                   b"[123] open_extended(0, 0, 0, 0) = errno 0x4e\n",
+                   b"[123] open_extended(0, 0, 0, 0) = 0x4e\n",
+                   b"[1] kevent_qos(0, 0, 0, 0) = errno 0x9\n",
+                   b"[1] unrelated(0, 0, 0, 0) = errno 0x66\n",
+                   b"[1] kevent(0, 0, 0, 0) = errno 0x90\n",
+                   io_global_store_found=1, io_global_acm_empty=1, bsd_open_extended_enosys=1,
+                   bsd_open_extended_ok=1, bsd_kevent_qos_badfd=1, bsd_other_notsup=1, bsd_traps_observed=4)
+
     def test_named_semaphore_roles(self):
         self.check(b"NETFIX AUTH_SEM role=akd op=post\n", b"NETFIX AUTH_SEM role=adid op=wait\n",
                    b"NETFIX AUTH_SEM role=other op=post\n", b"NETFIX AUTH_SEM role=akd op=wait other\n",

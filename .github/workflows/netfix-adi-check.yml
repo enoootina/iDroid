@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix Settings stage controls
+name: NetFix Settings manual form after named semaphore fix
 
 on:
   push:
-    branches: [netfix-settings-stages]
+    branches: [netfix-settings-ipc-test]
     paths:
       - .github/workflows/netfix-adi-check.yml
       - scripts/netfix-adi-check.py
@@ -25,33 +25,33 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-settings-stages-${{ github.ref }}
+  group: netfix-settings-ipc-test-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: '0e02da30ee0d8610065ca9ff638efb0debd6f119'
-  ACM_KERNEL_ARTIFACT_ID: '16888941140'
-  ACM_KERNEL_RUN_ID: '49559850310'
-  ACM_KERNEL_ZIP_SHA256: '57ba2e329f07a6fd6886b29463bbf46d8cca183fe8378c5ce14eeb71f38e7c28'
+  PRODUCTION_SHA: '92170a85b9ff56bf060478554e18ef0d5fd288b4'
+  ACM_KERNEL_ARTIFACT_ID: '16892963936'
+  ACM_KERNEL_RUN_ID: '49566639576'
+  ACM_KERNEL_ZIP_SHA256: '744e3e1852cd15ad8ae42955692d9a9fe7b1362f28459a05bc405f0414acf57c'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ZIP_SIZE: '9793570'
-  ACM_KERNEL_SHA256: 'e49dc8e40daec045df022b687e897610f784a1ff6de3bf36be20e409e778258f'
+  ACM_KERNEL_ZIP_SIZE: '9797579'
+  ACM_KERNEL_SHA256: 'c698a953856e40ebc842a90780f46a056b10ac7954c817a97e4c7357ca90e7a2'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   runtime:
     name: Settings (${{ matrix.stage }})
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-stages'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-ipc-test'
     strategy:
       fail-fast: false
       matrix:
         # Use default on-demand dependencies as in the two earlier control boots.
-        stage: [settings, account_options, manual_form]
+        stage: [manual_form]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:

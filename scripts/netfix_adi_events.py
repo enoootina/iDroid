@@ -27,6 +27,20 @@ SETTINGS_SERVICES = {
     "search": ("com.apple.spotlightknowledged", "com.apple.spotlightknowledged"),
 }
 _SETTINGS_NAMES = {service.encode(): alias for alias, (_, service) in SETTINGS_SERVICES.items()}
+# --only restricts BSD trap results to the four observed processes.
+# IOKit kMissing is global and must not be attributed to an individual caller.
+_BSD_OUTCOME = re.compile(rb"\[[1-9]\d{0,9}\] ([a-z0-9_]{1,60})\(.{0,96}\) = (?:errno (0x4e|0x2d|0x66|0x9)|(?:0|0x[0-9a-f]{1,16}))")
+_OPERATIONS = ("open_extended", "openat", "getattrlist", "getattrlistbulk", "getattrlistat",
+               "fgetattrlist", "fsgetpath", "getfsstat64", "statfs64", "statfs", "getxattr",
+               "fgetxattr", "renameatx_np", "fcntl", "kqueue", "kevent",
+               "kevent64", "kevent_qos", "kevent_id", "kqueue_workloop_ctl", "sem_wait",
+               "sem_trywait", "sem_post", "sem_open", "shm_open", "fileport_makefd",
+               "fileport_makeport", "clonefileat", "fsctl", "ffsctl")
+_IO_MATCH = re.compile(rb"IOKit match <dict>(.{0,300})</dict> -> ([0-9]{1,8})")
+_IO_CLASS = re.compile(rb"<key>(?:IOProviderClass|IOClass|IONameMatch)</key><string>"
+                       rb"(AppleKeyStore|AppleCredentialManager|AppleSEPManager|com_apple_driver_FairPlayIOKit|AppleAPFSVolume)</string>")
+_IO_TYPES = {b"AppleKeyStore": "store", b"AppleCredentialManager": "acm", b"AppleSEPManager": "sep",
+             b"com_apple_driver_FairPlayIOKit": "fairplay", b"AppleAPFSVolume": "apfs"}
 _SEMAPHORE = re.compile(rb"NETFIX AUTH_SEM role=(akd|adid) op=(wait|post)")
 _FAMILIES = {
     b"com.apple.devicecheck": "devicecheck", b"com.apple.findmy": "findmy",
@@ -127,6 +141,11 @@ _OUTCOMES = (
       for relation in ("same", "different", "unknown")),
 )
 _FIELDS = frozenset((
+    *("bsd_" + op + "_" + outcome for op in (*_OPERATIONS, "other")
+      for outcome in ("enosys", "notsup", "badfd")),
+    "bsd_open_extended_ok", "bsd_traps_observed",
+    *("io_global_" + name + "_" + outcome for name in _IO_TYPES.values()
+      for outcome in ("empty", "found")),
     "sem_akd_wait", "sem_akd_post", "sem_adid_wait", "sem_adid_post",
     "lookup_typed", "lookup_pruned", "lookup_pruned_error", "lookup_pruned_no_port",
     *("pruned_" + name for name in (*_FAMILIES.values(), "other")),
@@ -182,6 +201,22 @@ class Events:
 
     def _consume(self, line):
         counts = self._counts
+        if line.startswith(b"[") and (match := _BSD_OUTCOME.fullmatch(line)):
+            # Discard all arguments. Only allow fixed operation and error groups.
+            counts["bsd_traps_observed"] += 1
+            if match[2]:
+                name = match[1].decode("ascii")
+                name = name if name in _OPERATIONS else "other"
+                error = {b"0x4e": "enosys", b"0x9": "badfd"}.get(match[2], "notsup")
+                counts["bsd_" + name + "_" + error] += 1
+            elif match[1] == b"open_extended":
+                counts["bsd_open_extended_ok"] += 1
+            return
+        if line.startswith(b"IOKit match ") and (match := _IO_MATCH.fullmatch(line)):
+            if service := _IO_CLASS.search(match[1]):
+                suffix = "empty" if match[2] == b"0" else "found"
+                counts["io_global_" + _IO_TYPES[service[1]] + "_" + suffix] += 1
+            # Keep the existing independent empty-service marker below.
         if line.startswith(b"NETFIX AUTH_SEM "):
             if m := _SEMAPHORE.fullmatch(line):
                 counts["sem_" + m[1].decode("ascii") + "_" + m[2].decode("ascii")] += 1
