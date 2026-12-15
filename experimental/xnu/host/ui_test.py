@@ -36,7 +36,7 @@ def find(label):
             time.sleep(2)
             continue
         for node in view.iter('node'):
-            if node.get("text") == label:
+            if node.get("text", "").casefold() == label.casefold():
                 return node
         time.sleep(0.7)
     capture("unexpected")
