@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix registration before and after restart
+name: NetFix Settings and idle registration comparison
 
 on:
   push:
@@ -9,11 +9,13 @@ on:
       - .github/workflows/netfix-adi-check.yml
       - scripts/netfix-adi-check.py
       - scripts/netfix_adi_events.py
+      - scripts/netfix_origin.py
       - scripts/netfix_panel_sample.py
       - scripts/netfix-runtime-probe.py
       - scripts/netfix_settings_ui.py
       - scripts/netfix-verify-runtime-pins.py
       - tests/host/netfix_adi_events_test.py
+      - tests/host/netfix_origin_test.py
       - tests/host/netfix_adi_check_test.py
       - tests/host/netfix_panel_sample_test.py
   workflow_dispatch:
@@ -27,18 +29,18 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: '6884e765e7312c639a7017e650c01f0d20a404f8'
-  ACM_KERNEL_ARTIFACT_ID: '16856651437'
-  ACM_KERNEL_RUN_ID: '49493539619'
-  ACM_KERNEL_ZIP_SHA256: '05fa0b0ef4cf8fddc30c117f9e7268ad9cb3fe756a4c16c89d76038e1a929d3c'
+  PRODUCTION_SHA: '424636cfab81fc8a2b3f8509d4f95c2b96a77216'
+  ACM_KERNEL_ARTIFACT_ID: '16859651648'
+  ACM_KERNEL_RUN_ID: '49498718994'
+  ACM_KERNEL_ZIP_SHA256: '96bb3db109142b9a5f4f9dd9f343269f9f4c6baa2f2ce64ca80a6bf2f1b2c69e'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ZIP_SIZE: '8063126'
-  ACM_KERNEL_SHA256: fa79bdf9cbafb424f9f802445ebc76c193a9dff28cdd85a2185baf9214428c82
+  ACM_KERNEL_ZIP_SIZE: '8079440'
+  ACM_KERNEL_SHA256: '0737c78ab047bb5dca440d7c513c99c18b9261767388a13477607e8af5a64653'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
@@ -48,12 +50,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Both restarts require a new Settings frame and the same form.
+        # Separate fresh volumes and the same observation period after boot.
         first_screen: [settings, home]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
       SETTINGS_ACM_MODE: normal
+      SETTINGS_SCOPE: first
       SETTINGS_STOP_MODE: immediate
       SETTINGS_PROFILE: restored
       SETTINGS_FIRST_SCREEN: ${{ matrix.first_screen }}
@@ -82,6 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 harness/tests/host/netfix_adi_events_test.py
+          python3 harness/tests/host/netfix_origin_test.py
           python3 harness/tests/host/netfix_adi_check_test.py
           python3 harness/tests/host/netfix_panel_sample_test.py
           python3 harness/tests/host/netfix_key_probe_test.py
@@ -142,7 +146,7 @@ jobs:
           test -f "$IDROID_LOCAL_DIR/root/sbin/launchd"
           df -h "$IDROID_LOCAL_DIR"
 
-      - name: Check native registration at first boot and restart
+      - name: Observe pre-account registration and writer identity
         timeout-minutes: 32
         run: |
           ulimit -c 0

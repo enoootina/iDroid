@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Synthetic kernel origin records only."""
+import importlib.util
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+script = Path(__file__).resolve().parents[2] / "scripts/netfix_origin.py"
+spec = importlib.util.spec_from_file_location("netfix_origin", script)
+origin = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(origin)
+
+
+def record(event, channel="write", role="adid", pid=28, tid=312, capped=0):
+    return (f"NETFIX AUTH_ORIGIN role={role} pid={pid} tid={tid} ms=3333 "
+            f"channel={channel} event={event} capped={capped}\n").encode()
+
+
+class OriginTest(unittest.TestCase):
+    def setUp(self):
+        self.events = origin.OriginEvents()
+
+    def feed(self, *lines):
+        for line in lines:
+            self.events.feed(record(line) if isinstance(line, str) else line)
+
+    def check(self, **expected):
+        counts = self.events.snapshot()
+        for name, value in expected.items():
+            self.assertEqual(counts["origin_" + name], value, name)
+
+    def test_strict_records(self):
+        start = record("start")
+        self.feed(start[:-1], start[:-1] + b"\r\n", start + start, b"guest " + start,
+                  b"ADIProvisioningEnd failed -43004\n", record("start", "open"),
+                  record("start", pid=0), record("end_ok", tid=-1), record("start", capped=2),
+                  record("start", role="settings"), record("key_context", "notify"),
+                  record("read_missing", "match"), record("service_absent"), record("unknown"))
+        self.assertFalse(any(self.events.snapshot().values()))
+
+    def test_first_marker_and_repeats(self):
+        self.feed("key_decode", record("service_absent", "notify"), "start",
+                  record("read_missing", "open"), record("key_context", "fallback"),
+                  record("key_decode", "writev", "akd", pid=88),
+                  record("acm_absent", "notify"), record("service_absent", "match"),
+                  record("service_absent", "notify", "ctkd"), "end_fail", "end_fail")
+        self.check(outside_key=1, outside_service_absent=1, inside_key=2, inside_service_absent=2,
+                   key_adid=2, key_akd=1, service_absent_ctkd=1, start_adid=1, end_fail_adid=2,
+                   paired_failures=1, unpaired_end=1, failure_key_adid=1, failure_key_akd=0,
+                   failure_service_absent_adid=1, failure_service_absent_ctkd=0,
+                   failure_key_before_service_same_tid=1, failure_all_same_pid=1,
+                   failure_all_same_tid=1, failure_read_missing_before_key=1,
+                   failure_acm_absent_before_key=0, failure_acm_absent_before_service=1,
+                   failure_read_missing_same_tid_as_end=1)
+
+    def test_thread_and_process_identity(self):
+        self.feed("start", record("service_absent", "notify", tid=2), "key_context", "end_fail",
+                  "start", record("key_decode", "other", "mobileactivationd", pid=57),
+                  record("service_absent", "match", "akd", pid=58), "end_fail")
+        self.check(paired_failures=2, failure_service_before_key_same_pid=1,
+                   failure_service_before_key_same_tid=0, failure_key_before_service=1,
+                   failure_key_before_service_same_pid=0, failure_key_end_same_tid=1,
+                   failure_key_service_same_tid=0, failure_service_end_same_tid=0,
+                   failure_key_mobileactivationd=1, failure_service_absent_akd=1)
+
+    def test_ambiguity_and_recovery(self):
+        self.feed("start", "start", "end_ok", "end_fail", "start", record("end_ok", pid=29),
+                  "start", record("end_ok", role="akd"), "start", "start_fail", "end_ok",
+                  "start", "end_other")
+        self.check(ambiguous=4, paired_successes=0, paired_failures=0, unpaired_end=5)
+        self.feed("start", record("end_ok", tid=9))
+        self.check(paired_successes=1)
+
+    def test_boundary_discards_open_windows(self):
+        self.feed("start", "key_context")
+        self.events.boundary()
+        self.events.boundary()
+        self.feed("end_ok", "start", "end_fail", "start", "start")
+        self.events.boundary()
+        self.feed("end_fail", "end_ok", record("start", capped=1), "end_ok")
+        self.check(crossing=3, unpaired_end=3, paired_successes=1, paired_failures=1,
+                   failure_key=0, capped=1)
+
+    def test_counters_only(self):
+        before = self.events.snapshot()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda _: self.feed("reference", "anisette"), range(100)))
+        after = self.events.snapshot()
+        self.assertEqual(before.keys(), after.keys())
+        self.assertFalse(any(before.values()))
+        self.assertTrue(all(k.startswith("origin_") and len(k) < 63 and type(v) is int
+                            for k, v in after.items()))
+        self.check(reference=100, anisette=100)
+
+
+if __name__ == "__main__":
+    unittest.main()

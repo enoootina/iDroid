@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Observe the unmodified account form on two boots of one disposable data volume."""
+"""Observe the unmodified account form or an idle control on a disposable volume."""
 
 import importlib.util
 import os
@@ -19,16 +19,40 @@ import time
 import netfix_settings_ui as ui
 import netfix_panel_sample
 from netfix_adi_events import Events, SETTINGS_SERVICES
+from netfix_origin import OriginEvents
 
 spec = importlib.util.spec_from_file_location("netfix_key_host", Path(__file__).with_name("netfix-key-probe.py"))
 host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 boot = host.boot
-FIELDS = tuple(sorted(Events().snapshot()))
+FIELDS = tuple(sorted(Events().snapshot() | OriginEvents().snapshot()))
+SCREEN_SECONDS = 90
 REQUIRED = {"start_http_200", "start_ok", "end_failed", "end_ok", "anisette", "key_context",
             "key_decode", "reference", "storage_events", "storage_capped", "paired_failures",
             "paired_successes"}
 SWAPS = re.compile(rb"frames: ([0-9]{1,9}) swaps in [0-9]{1,12} ms; behind others ")
+
+
+class Observations:
+    """Keep the text counters as a coverage check, never as writer records."""
+    def __init__(self):
+        self._legacy = Events()
+        self._origin = OriginEvents()
+        self._lock = threading.Lock()
+
+    def feed(self, line):
+        with self._lock:
+            if line.startswith(b"NETFIX AUTH_ORIGIN "):
+                self._origin.feed(line)
+            else:
+                self._legacy.feed(line)
+
+    def snapshot(self, boundary=False):
+        with self._lock:
+            data = self._legacy.snapshot() | self._origin.snapshot()
+            if boundary:
+                self._origin.boundary()
+            return data
 
 
 class Reader(threading.Thread):
@@ -36,7 +60,7 @@ class Reader(threading.Thread):
     def __init__(self, stream):
         super().__init__(daemon=True)
         self.stream = stream
-        self.events = Events()
+        self.events = Observations()
         self.failed = False
         self.skipped = 0
         self.reported_swaps = 0
@@ -301,15 +325,27 @@ def evaluate(data, form, retained, skipped):
                                      "end_other", "anisette"))
 
 
+def verified_phase(data):
+    # A clean background transaction cannot certify a later screen. Each
+    # positive pair must have both writer records within this phase.
+    if not (0 < data["origin_paired_successes"] == data["origin_start"] == data["origin_end_ok"]
+            == data["paired_successes"] == data["start_ok"] == data["end_ok"]):
+        return False
+    return not any(data["origin_" + key] for key in (
+        "crossing", "ambiguous", "unpaired_end", "capped", "start_fail", "end_fail", "end_other",
+        "key_context", "key_decode", "reference", "anisette"))
+
+
 def observe_screen(label, first_screen, panel, kernel, work):
     if first_screen not in ("home", "settings"):
         raise ValueError("unexpected first screen")
     if label == "first" and first_screen == "home":
         print("NETFIX_SETTINGS home_control=1 request=none")
-        time.sleep(45)
+        time.sleep(SCREEN_SECONDS)
         return None
+    deadline = time.monotonic() + SCREEN_SECONDS
     form = ui.reach_form(boot, panel, kernel, work) is True
-    time.sleep(18)
+    time.sleep(max(18, deadline - time.monotonic()))
     return form
 
 
@@ -342,7 +378,7 @@ def run_guest(label, root, work, source, flags, identity):
             raise ValueError("kernel digest")
         panel = ui.settings_panel(boot, port)
         args = [str(kernel), "--root", str(root), "--scratch", private, "--panel-port", str(port),
-                "--log", "missing,load,trap,auth-storage,frames", "--only", "akd,adid,ctkd,mobileactivationd",
+                "--log", "missing,load,trap,auth-storage,auth-origin,frames", "--only", "akd,adid,ctkd,mobileactivationd",
                 "--guest-env", "OS_ACTIVITY_DT_MODE=1", *flags, "/sbin/launchd"]
         proc = subprocess.Popen(args, cwd=work, env=boot.child_environment(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -351,23 +387,27 @@ def run_guest(label, root, work, source, flags, identity):
             reader.start()
             panel.start()
             ready = wait_home(label, home, kernel, proc, panel, reader)
-            baseline = reader.events.snapshot()
-            metrics(label, "before", baseline)
+            baseline = reader.events.snapshot(boundary=True)
+            observed_at = time.monotonic()
             form = observe_screen(label, os.environ.get("SETTINGS_FIRST_SCREEN", "settings"), panel, kernel, work)
             if proc.poll() is not None or reader.failed or not reader.is_alive():
                 raise RuntimeError("incomplete monitoring")
             final = checked_snapshot(reader.events.snapshot())
             change = {k: final[k] - baseline[k] for k in FIELDS}
+            elapsed = time.monotonic() - observed_at
+            matched = abs(elapsed - SCREEN_SECONDS) <= 2
+            print(f"NETFIX_ADI {label} screen_seconds={elapsed:.2f} matched_window={int(matched)}")
+            metrics(label, "before", baseline)
             metrics(label, "ui", change)
             metrics(label, "total", final)
             marker = home_marker(root)
             if form is None:
-                # This control only checks the starting conditions for the
-                # restart. It cannot provide a positive registration verdict.
-                passed = verified and retained and marker is not None and not reader.skipped
+                # A completed idle control says nothing about account access.
+                passed = verified and retained and matched and marker is not None and not reader.skipped
                 gate = "NOT_RUN"
             else:
-                passed = verified and evaluate(final, form, retained, reader.skipped)
+                passed = (verified and evaluate(final, form, retained, reader.skipped)
+                          and verified_phase(final) and verified_phase(change))
                 gate = str(int(passed))
             print(f"NETFIX_ADI {label} form={int(bool(form))} provider={int(retained)} skips={reader.skipped} "
                   f"ready_before_action={int(ready)} home_after_action={int(marker is not None)} "
@@ -396,12 +436,18 @@ def main():
     root = work / "root"
     if any(p.resolve() != p for p in (work, source, root)):
         raise ValueError("invalid workspace")
+    scope = os.environ.get("SETTINGS_SCOPE", "both")
+    if scope not in ("first", "both"):
+        raise ValueError("unreviewed boot scope")
     flags = host.acm_flags(os.environ["SETTINGS_ACM_MODE"])
     identity = data_id(root)
     disk = disk_id(root)
     # A registration failure must not suppress the second observation. An
     # infrastructure exception or incomplete teardown must prevent a restart.
     first = run_guest("first", root, work, source, flags, identity)
+    if scope == "first":
+        print(f"NETFIX_ADI complete=1 first_conditions={int(first)} restart_gate=NOT_RUN signin=NOT_RUN")
+        return 0 if first else 1
     marker = home_marker(root)
     prepare_restart(root, source, identity, disk)
     verify_marker(root, marker, "after_prepare")

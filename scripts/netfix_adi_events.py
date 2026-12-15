@@ -52,6 +52,18 @@ def _pid(line):
     return int(match[1]) if match else 0
 
 
+def _source(line):
+    if line.startswith(b"  writev fd "):
+        return "writev"
+    if line.startswith(b"  write fd "):
+        return "write"
+    if _WRAPPER.match(line):
+        return "wrapper"
+    if _PROCESS.match(line):
+        return "process"
+    return "other"
+
+
 def _relation(first, second):
     if not first or not second:
         return "unknown"
@@ -93,6 +105,8 @@ _OUTCOMES = (
 _FIELDS = frozenset((
     *("settings_" + alias + "_" + suffix for alias in SETTINGS_SERVICES
       for suffix in ("configured", "pruned", "unknown", "descriptor", "known", "errors")),
+    *("source_" + marker + "_" + family for marker in ("start", "end", "key")
+      for family in ("writev", "write", "wrapper", "process", "other")),
     "paired_successes", "anisette", "key_context", "key_decode",
     *(prefix + name for prefix in ("failure_", "success_") for name in _OUTCOMES),
     "start_http_200", "start_http_other", "start_ok", "start_without_http_200",
@@ -172,6 +186,8 @@ class Events:
             counts["key_context"] += context
             counts["key_decode"] += decode
             key = context or decode
+            if key:
+                counts["source_key_" + _source(line)] += 1
         if self._baseline is not None:
             # First observations only. A single line may contain both key codes.
             if absent and not self._service_seen:
@@ -191,6 +207,7 @@ class Events:
             counts["start_http_200" if self._http_ok else "start_http_other"] += 1
         if b"ADIProvisioningStart" in line and _START_OK.search(line):
             counts["start_ok"] += 1
+            counts["source_start_" + _source(line)] += 1
             counts["start_without_http_200"] += not self._http_ok
             self._reset()
             self._start_pid = _pid(line)
@@ -199,6 +216,7 @@ class Events:
         elif b"ADIProvisioningStart failed" in line:
             self._reset()
         if b"ADIProvisioningEnd" in line:
+            counts["source_end_" + _source(line)] += 1
             if _END_ERROR.search(line):
                 counts["end_failed"] += 1
                 if self._baseline is not None:

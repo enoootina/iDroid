@@ -60,7 +60,7 @@ class BootIsolation(unittest.TestCase):
 
     def test_restart_after_failed_registration(self):
         with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
-              patch.dict(os.environ, GITHUB_WORKSPACE=tmp, SETTINGS_ACM_MODE="normal"),
+              patch.dict(os.environ, GITHUB_WORKSPACE=tmp, SETTINGS_ACM_MODE="normal", SETTINGS_SCOPE="both"),
               patch.object(adi, "disk_id", return_value=(1, 2, 3)),
               patch.object(adi, "prepare_restart") as prepare):
             (Path(tmp) / "work/runtime/root/private/var").mkdir(parents=True)
@@ -74,6 +74,22 @@ class BootIsolation(unittest.TestCase):
                     adi.main()
                 self.assertEqual(run.call_count, 1)
                 prepare.assert_called_once()
+
+    def test_first_boot_failure_is_preserved(self):
+        with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out,
+              patch.dict(os.environ, GITHUB_WORKSPACE=tmp, SETTINGS_ACM_MODE="normal", SETTINGS_SCOPE="first"),
+              patch.object(adi, "disk_id", return_value=(1, 2, 3)),
+              patch.object(adi, "prepare_restart") as prepare,
+              patch.object(adi, "run_guest", return_value=False) as run):
+            (Path(tmp) / "work/runtime/root/private/var").mkdir(parents=True)
+            self.assertEqual(adi.main(), 1)
+            self.assertIn("restart_gate=NOT_RUN signin=NOT_RUN", out.getvalue())
+            self.assertEqual(run.call_count, 1)
+            prepare.assert_not_called()
+            os.environ["SETTINGS_SCOPE"] = "invalid"
+            with self.assertRaises(ValueError):
+                adi.main()
+            self.assertEqual(run.call_count, 1)
 
     def test_existing_disk_required_for_refresh(self):
         with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
@@ -163,7 +179,7 @@ class BootIsolation(unittest.TestCase):
               redirect_stdout(io.StringIO())):
             self.assertIsNone(adi.observe_screen("first", "home", None, None, None))
             reach.assert_not_called()
-            sleep.assert_called_once_with(45)
+            sleep.assert_called_once_with(adi.SCREEN_SECONDS)
             reach.return_value = None
             self.assertIs(adi.observe_screen("restart", "home", None, None, None), False)
             reach.assert_called_once()
@@ -244,6 +260,60 @@ class BootIsolation(unittest.TestCase):
         self.assertFalse(adi.evaluate(d, False, True, 0))
         for key in ("end_failed", "end_other", "storage_capped", "key_context", "key_decode", "anisette"):
             self.assertFalse(adi.evaluate(dict(d, **{key: 1}), True, True, 0))
+
+    def test_background_and_crossing_cannot_certify_screen(self):
+        events = adi.Observations()
+        def message(event, shadow):
+            events.feed(f"NETFIX AUTH_ORIGIN role=akd pid=17 tid=88 ms=12 channel=writev event={event} capped=0\n".encode())
+            events.feed(shadow)
+        def start():
+            message("start", b"ADIProvisioningStart succeeded\n")
+        def stop():
+            message("end_ok", b"ADIProvisioningEnd succeeded\n")
+        def delta(before):
+            return {k: v - before[k] for k, v in events.snapshot().items()}
+        start()
+        stop()
+        before = events.snapshot(boundary=True)
+        self.assertTrue(adi.verified_phase(before))
+        self.assertFalse(adi.verified_phase(delta(before)))
+        start()
+        before = events.snapshot(boundary=True)
+        stop()
+        self.assertFalse(adi.verified_phase(delta(before)))
+        self.assertEqual(delta(before)["origin_crossing"], 1)
+        self.assertEqual(delta(before)["origin_unpaired_end"], 1)
+        before = events.snapshot(boundary=True)
+        start()
+        stop()
+        self.assertTrue(adi.verified_phase(delta(before)))
+        self.assertFalse(adi.verified_phase(events.snapshot()))
+        for key in ("origin_capped", "origin_ambiguous", "origin_key_context", "origin_start_fail"):
+            self.assertFalse(adi.verified_phase(dict(delta(before), **{key: 1})))
+        events.feed(b"ADIProvisioningEnd succeeded\n")
+        self.assertFalse(adi.verified_phase(delta(before)))
+
+    def test_observation_period_includes_navigation(self):
+        with (patch.object(adi.ui, "reach_form", return_value=True),
+              patch.object(adi.time, "monotonic", side_effect=[100, 145, 300, 399]),
+              patch.object(adi.time, "sleep") as sleep):
+            self.assertTrue(adi.observe_screen("first", "settings", None, None, None))
+            sleep.assert_called_with(adi.SCREEN_SECONDS - 45)
+            self.assertTrue(adi.observe_screen("first", "settings", None, None, None))
+            sleep.assert_called_with(18)
+
+    def test_unattributed_sources_stay_separate(self):
+        reader = adi.Reader(io.BytesIO(
+            b"  writev fd 2: ADIProvisioningStart succeeded\n"
+            b"  write fd 7: SecKeyCreateRandomKey -26276\n"
+            b"unknown writer ADIProvisioningEnd -43004\n"))
+        reader.run()
+        data = reader.events.snapshot()
+        self.assertEqual(data["source_start_writev"], 1)
+        self.assertEqual(data["source_key_write"], 1)
+        self.assertEqual(data["source_end_other"], 1)
+        self.assertEqual(data["paired_failures"], 1)
+        self.assertEqual(data["origin_paired_failures"], 0)
 
     def test_bounded_output(self):
         r = adi.Reader(io.BytesIO(b"x" * 80000 + b"ADIProvisioningEnd -43004\n"

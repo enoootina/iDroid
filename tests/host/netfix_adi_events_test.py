@@ -46,6 +46,7 @@ class EventsTest(unittest.TestCase):
         initial["unexpected"] = 1
         self.assertNotIn("unexpected", self.events.snapshot())
         self.check(HTTP, START, FAIL, start_http_200=1, start_ok=1, end_failed=1, paired_failures=1,
+                   source_start_other=1, source_end_other=1,
                    failure_keys_0=1, failure_start_end_pid_unknown=1,
                    failure_no_service_absent=1, failure_no_open_read_missing=1)
         self.assertEqual(initial["start_ok"], 0)
@@ -54,6 +55,7 @@ class EventsTest(unittest.TestCase):
         self.check(trace("stat"), HTTP, START, trace("write"), START, trace("stat", 2),
                    FAIL, FAIL, HTTP, HTTP.replace(b"200", b"500"), START, trace("write"),
                    FAIL, start_http_200=2, start_http_other=1, start_ok=3,
+                   source_start_other=3, source_end_other=3,
                    start_without_http_200=2, end_failed=3, paired_failures=2,
                    storage_events=4, stat=2, write=2, storage_missing=1, storage_errors=1,
                    stat_missing=1, paired_storage_events=2, paired_stat=1, paired_write=1,
@@ -65,6 +67,7 @@ class EventsTest(unittest.TestCase):
         absent = b"com_apple_driver_FairPlayIOKit -> 0\n"
         self.check(HTTP, START, absent, b"ADIProvisioningStart failed\n", FAIL,
                    HTTP, START, absent, FAIL, start_http_200=2, start_ok=2, end_failed=2,
+                   source_start_other=2, source_end_other=2,
                    paired_failures=1, service_absent=2, paired_service_absent=1,
                    failure_keys_0=1, failure_start_end_pid_unknown=1,
                    failure_service_absent=1, failure_no_open_read_missing=1)
@@ -86,6 +89,7 @@ class EventsTest(unittest.TestCase):
                    HTTP, START, b"ADIProvisioningEnd failed -430040\n", FAIL,
                    b"ADIProvisioningEnd unknown\n", start_http_200=2, start_ok=2,
                    end_ok=1, end_other=2, end_failed=2, paired_successes=1,
+                   source_start_other=2, source_end_other=5,
                    success_keys_0=1, success_start_end_pid_unknown=1,
                    success_no_service_absent=1, success_no_open_read_missing=1)
 
@@ -98,7 +102,7 @@ class EventsTest(unittest.TestCase):
                    open_read_missing=1, parent_present=1, open_write=1, open_write_errors=1,
                    open_create=1, open_create_errors=1, write=1, write_errors=1,
                    fileport_makefd=1, fileport_makefd_errors=1, fileport_makeport=1,
-                   start_http_200=1, start_ok=1)
+                   start_http_200=1, start_ok=1, source_start_other=1)
         self.events.feed(FAIL)
         snapshot = self.events.snapshot()
         for key in events._WINDOW:
@@ -165,13 +169,13 @@ class EventsTest(unittest.TestCase):
     def test_independent_markers(self):
         self.check(b"AKAnisetteError -8004 -43004\n", b"SecKeyCreateRandomKey -26275\n",
                    b"Failed to create reference key\n", b"SecKeyCreateRandomKey -26276\n",
-                   anisette=1, key_decode=1, key_context=1, reference=1)
+                   anisette=1, key_decode=1, key_context=1, reference=1, source_key_other=2)
 
     def test_exact_markers(self):
         self.check(b"AKAnisetteError -80040\n", b"SecKeyCreateRandomKey -262750 -262760\n",
                    b"SecKeyCreateRandomKey 1-26276 -26275x\n", ABSENT[:-1] + b"1\n",
                    ABSENT[:-1] + b"x0\n", b"ADIProvisioningStart succeededLater\n",
-                   b"ADIProvisioningEnd succeededLater\n", end_other=1)
+                   b"ADIProvisioningEnd succeededLater\n", end_other=1, source_end_other=1)
 
     def test_distribution_and_order(self):
         previous = self.events.snapshot()
