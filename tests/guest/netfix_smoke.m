@@ -360,7 +360,7 @@ static void webkit_spin(void) {
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
     if(![message.body isKindOfClass:NSNumber.class]) return;
-    unsigned bits=[message.body unsignedIntValue] & 511u;
+    unsigned bits=[message.body unsignedIntValue] & 4095u;
     if(bits & ~self.observed) {
         self.observed |= bits;
         printf("NETFIX_ICLOUD_DOM seen=%u elapsed_ms=%lld\n",self.observed,
@@ -389,14 +389,18 @@ static int icloud_readiness(void) {
         "function inspect(){"
         "let bits=(self===top?1:0)|(auth?2:0);"
         "if(any('input#account_name_text_field:not([readonly]),input[autocomplete=username]:not([readonly]),input[type=email]:not([readonly])'))bits|=4;"
-        "const landing='.landing-page ui-button.sign-in-button.redirect:not(.authenticated),.landing-page button.sign-in-button:not(.authenticated)';"
-        "const start=Array.from(document.querySelectorAll(landing)).find(visible);"
-        "if(start)bits|=8;"
+        "const landing='.landing-page .sign-in-button:not(.authenticated)';"
+        "const control=Array.from(document.querySelectorAll(landing)).find(x=>!x.closest('form'));"
+        "if(control)bits|=512;"
+        "const start=control && (control.querySelector('button:not(:disabled),[role=button]')||control);"
+        "if(document.querySelector('.unsupported-content'))bits|=1024;"
+        "if(any('input:not([type=hidden])'))bits|=2048;"
+        "if(start && visible(start))bits|=8;"
         "if(document.querySelector('.landing-page'))bits|=32;"
         "if(document.querySelector('iframe'))bits|=64;"
         "if(document.hidden)bits|=128;"
         "if(n>0)bits|=256;"
-        "const open=!!start && !auth && self===top && !opened && location.pathname==='/' && !start.closest('form') && !document.querySelector('input[type=password],input[autocomplete=username],input[type=email]');"
+        "const open=!!start && visible(start) && !auth && self===top && !opened && location.pathname==='/' && !start.closest('form') && !document.querySelector('input[type=password],input[autocomplete=username],input[type=email]');"
         "if(open)opened=true;"
         "if(opened)bits|=16;"
         "if(bits!==prev){window.webkit.messageHandlers.readyBits.postMessage(bits);prev=bits;}"
@@ -417,10 +421,11 @@ static int icloud_readiness(void) {
     [view stopLoading];
     view.navigationDelegate=nil;
     [controller removeScriptMessageHandlerForName:@"readyBits" contentWorld:world];
-    printf("NETFIX_ICLOUD_READY accepted=%d finished=%d failed=%d error=%ld main_seen=%d idmsa_seen=%d username_seen=%d button_seen=%d landing_click=%d landing_seen=%d frame_seen=%d hidden_seen=%d timer_seen=%d submitted=0\n",
+    printf("NETFIX_ICLOUD_READY accepted=%d finished=%d failed=%d error=%ld main_seen=%d idmsa_seen=%d username_seen=%d button_seen=%d landing_click=%d landing_seen=%d frame_seen=%d hidden_seen=%d timer_seen=%d control_seen=%d unsupported_seen=%d input_seen=%d submitted=0\n",
            nav!=nil,probe.finished,probe.failed,(long)probe.errorCode,
            !!(probe.observed&1u),!!(probe.observed&2u),!!(probe.observed&4u),!!(probe.observed&8u),!!(probe.observed&16u),!!(probe.observed&32u),
-           !!(probe.observed&64u),!!(probe.observed&128u),!!(probe.observed&256u));
+           !!(probe.observed&64u),!!(probe.observed&128u),!!(probe.observed&256u),
+           !!(probe.observed&512u),!!(probe.observed&1024u),!!(probe.observed&2048u));
     return nav && !probe.failed && (probe.observed&4u) ? 0 : 2;
 }
 
