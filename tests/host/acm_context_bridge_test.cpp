@@ -150,7 +150,7 @@ static void negative_frames() {
   extra = header(0x02);
   extra.insert(extra.end(), 16, 0);
   rejected(reference(pool, method(extra, 1)), bridge::kBadArgument, "Delete rejects output capacity");
-  for (uint8_t command : {0x01, 0x03, 0x04, 0x09, 0x12, 0x13, 0x16, 0x19,
+  for (uint8_t command : {0x01, 0x03, 0x04, 0x09, 0x12, 0x16, 0x19,
                           0x1a, 0x25, 0x28, 0x29, 0x2c, 0x34, 0xff})
     rejected(reference(pool, method(header(command))), bridge::kUnsupported,
              "non-Create commands cannot claim credentials or policy success");
@@ -206,6 +206,84 @@ static void packing_ownership_and_errors() {
   rejected(reference(pool, create), bridge::kNoResources, "exhaustion has no success payload");
 }
 
+static void external_form_is_owner_only() {
+  test_task = 3;
+  test_pid = live_task_pid = 100;
+  acm_context::State state;
+  Entropy e;
+  acm_context::Pool pool(state, entropy, &e);
+  const auto handle = handle_of(reference(pool, method(header())));
+  Bytes input = header(0x13);
+  input.insert(input.end(), handle.bytes.begin(), handle.bytes.end());
+  const Bytes request = method(input, 0);
+  const unsigned entropy_calls = e.calls;
+  const auto reply = reference(pool, request);
+  expect(reply.status == 0 && reply.size == 16,
+         "GetExternalForm validates the owner's live handle with exact empty MIG outputs");
+  for (uint8_t byte : reply.payload)
+    expect(byte == 0, "GetExternalForm returns no handle, context data or policy result");
+  expect(reference(pool, request).status == 0,
+         "repeated GetExternalForm does not consume the live context");
+
+  test_task = 4;
+  rejected(reference(pool, request), bridge::kNotFound,
+           "another task cannot export the handle even with the same PID");
+  test_task = 3;
+  test_pid = live_task_pid = 101;
+  rejected(reference(pool, request), bridge::kNotFound,
+           "a reused task with a different PID cannot export the handle");
+  test_pid = 100;
+  rejected(reference(pool, request), bridge::kNotPrivileged,
+           "mismatched live task identity cannot export");
+  live_task_pid = 100;
+
+  Bytes unknown = input;
+  unknown.back() ^= 0x80;
+  rejected(reference(pool, method(unknown, 0)), bridge::kNotFound,
+           "unknown handle cannot export");
+  unknown = header(0x13);
+  unknown.insert(unknown.end(), 16, 0);
+  rejected(reference(pool, method(unknown, 0)), bridge::kNotFound,
+           "zero handle cannot export");
+  for (size_t length : {size_t{8}, size_t{23}, size_t{25}}) {
+    Bytes malformed = input;
+    malformed.resize(length, 0);
+    rejected(reference(pool, method(malformed, 0)), bridge::kBadArgument,
+             "GetExternalForm rejects missing, short and excess handle bytes");
+  }
+  for (uint32_t capacity : {1u, 16u, 21u})
+    rejected(reference(pool, method(input, capacity)), bridge::kBadArgument,
+             "GetExternalForm rejects any requested output bytes");
+  Bytes malformed = request;
+  malformed.pop_back();
+  rejected(reference(pool, malformed), bridge::kBadArgument,
+           "truncated GetExternalForm MIG envelope rejected");
+  malformed = input;
+  malformed[7] = 0;
+  rejected(reference(pool, method(malformed, 0)), bridge::kUnsupported,
+           "GetExternalForm requires the reference header profile");
+  rejected(reference(pool, request, true), bridge::kUnsupported,
+           "GetExternalForm cannot use an asynchronous frame");
+  rejected(reference(pool, request, false, true), bridge::kUnsupported,
+           "GetExternalForm cannot use descriptors");
+
+  for (uint8_t command : {0x12, 0x25, 0x03, 0x28}) {
+    Bytes unsupported = input;
+    unsupported[4] = command;
+    rejected(reference(pool, method(unsupported, command == 0x25 ? 9 : 0)),
+             bridge::kUnsupported, "export cannot authorize import, policy or context data");
+  }
+  expect(e.calls == entropy_calls, "export and all rejected requests allocate no new context");
+  expect(pool.lookup(acm_context::current_owner(), handle) == acm_context::Result::Success,
+         "export and malformed requests preserve the original live context");
+  input[4] = 0x02;
+  expect(reference(pool, method(input, 0)).status == 0,
+         "owner can delete the context after exporting it");
+  rejected(reference(pool, request), bridge::kNotFound,
+           "deleted context cannot be exported or recreated by export");
+  expect(e.calls == entropy_calls, "stale export does not allocate a replacement");
+}
+
 int main() {
   expect(!bridge::enabled && !acm_audit::enabled, "both modes are default OFF");
   expect(bridge::is_connection(bridge::connection(0)) &&
@@ -217,5 +295,6 @@ int main() {
          "local indices, GPU tags and unknown upper bits are not ACM routes");
   negative_frames();
   packing_ownership_and_errors();
+  external_form_is_owner_only();
   printf("acm_context_bridge_test: %u checks passed\n", checks);
 }

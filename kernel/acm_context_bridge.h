@@ -8,6 +8,8 @@
 // nitestarzz/iDroid 0b92f50683e3dd49f96f33c9cad8f34034d4a232 (iPadOS 27.2.1).
 // That source documents version2 at header byte7 and a 21-byte Create response
 // with a zeroed five-byte tail; its reported UI test did not cover Apple Account.
+// It also describes GetExternalForm (0x13) as a 24-byte request with no output:
+// the client library copies its existing 16-byte identifier after this call succeeds.
 // Header bytes5..6 and the response-field meanings remain hypotheses for this
 // iPhone guest. The experiment does not claim authorization or verified credentials.
 // IOKit envelope/return codes: XNU xnu-12377.1.9 osfmk/device/device.defs and
@@ -51,7 +53,7 @@ inline constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
 
 // The MIG payload only: RetCode is supplied by mig.cpp. No pointers or descriptors.
 // Success Create: inline count4 + data21 + pad3 + scalar count4 + OOL size8 = 40.
-// Success Delete: inline count4 + scalar count4 + OOL size8 = 16.
+// Success GetExternalForm/Delete: inline count4 + scalar count4 + OOL size8 = 16.
 struct Reply {
   int32_t status = kUnsupported;
   uint32_t size = 0;
@@ -125,6 +127,20 @@ Reply perform(acm_context::Pool& pool, const uint8_t* data, size_t size,
       return created(handle);
     }
   }
+  if (input[4] == 0x13) {
+    // Reference GetExternalForm shape, pending a matching native trace. This only
+    // validates the creator's live context; it grants no cross-process access and
+    // returns no credentials, policy result, handle bytes or serialized context.
+    if (m.inline_input != 24 || m.inline_output != 0) return failure(kBadArgument);
+    acm_context::Handle handle;
+    memcpy(handle.bytes.data(), input + 8, handle.bytes.size());
+    const auto result = pool.lookup(acm_context::current_owner(), handle);
+    if (result != acm_context::Result::Success) return failure(result_status(result));
+    Reply out;
+    out.status = 0;
+    out.size = 16;
+    return out;
+  }
   if (input[4] == 0x02) {
     // Reference-only Delete hypothesis. Connection close is intentionally unrelated.
     if (m.inline_input != 24 || m.inline_output != 0) return failure(kBadArgument);
@@ -137,7 +153,7 @@ Reply perform(acm_context::Pool& pool, const uint8_t* data, size_t size,
     out.size = 16;
     return out;
   }
-  // Includes activate, import, credentials, policy, data, seeds, and key operations.
+  // Includes import, credentials, policy, data, seeds, and key operations.
   return failure(kUnsupported);
 }
 }  // namespace detail
