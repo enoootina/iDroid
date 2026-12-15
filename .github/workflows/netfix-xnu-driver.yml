@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix XNU driver
+on:
+  push:
+    branches: [netfix-xnu-driver]
+    paths: ['experimental/xnu/link/**', '.github/workflows/netfix-xnu-driver.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  driver:
+    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-driver'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      JOBS: 4
+      HOSTED_OUT: netfix
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      GIT_TERMINAL_PROMPT: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: alpersamur3/asoft-hosted
+          ref: 1fdda34971a6e85e234e20c5048365165d9d9fed
+          path: build/engine
+          persist-credentials: false
+      - name: Compare to the pinned OnePlus reference and stage the driver
+        run: |
+          set -euo pipefail
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/50d5355ed9f69f7c539806ac1d28bec8fe44ea32/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h -o build/reference.h
+          python3 -B experimental/xnu/link/verify.py build/reference.h build/engine/kernel/hosted-patches/net/OneiOSWifi.cpp
+          python3 -B experimental/xnu/link/integrate.py build/engine
+          cd build/engine
+          bash layout.sh
+          git diff --check
+          sha256sum kernel/patches/oneios-hosted/net/OneiOSWifi.cpp
+      - name: Stage hosted sources, dependencies and toolchain inputs
+        working-directory: build/engine
+        run: |
+          set -euo pipefail
+          bash ../../experimental/xnu/link/prepare.sh
+      - name: Build OneiOS host tool from the pinned workspace
+        working-directory: build/engine
+        run: |
+          set -euo pipefail
+          cargo build --locked --quiet --manifest-path kernel/tool/Cargo.toml -p oneios-tool
+          echo "ONEIOS_TOOL=$PWD/kernel/tool/target/debug/oneios-tool" >> "$GITHUB_ENV"
+      - name: Build Linux tools for XNU
+        working-directory: build/engine
+        run: |
+          set -euo pipefail
+          bash kernel/linux/setup-toolchain.sh > ../compiler.log 2>&1 || { tail -60 ../compiler.log; exit 1; }
+          bash kernel/linux/unixnu-layout.sh
+          for name in xcrun plutil codesign csh; do
+            test -e "/usr/bin/$name" || sudo ln -s "$PWD/out/toolchain/unixnu/usrbin/$name" "/usr/bin/$name"
+          done
+      - name: Compile the hosted controller and link the development kernel
+        working-directory: build/engine
+        run: |
+          set -euo pipefail
+          bash kernel/build-hosted.sh > ../build.log 2>&1 || { tail -48 ../build.log; exit 1; }
+          obj=$(find out/kernel-hosted-netfix -name OneiOSWifi.o -type f -print -quit)
+          llvm-nm -u "$obj" | grep -w _ifnet_set_link_quality
+          test -s out/kernel/current-hosted-netfix/xnu.macho
+          sha256sum out/kernel/current-hosted-netfix/xnu.macho
