@@ -2,6 +2,7 @@
 """Boot-wide ADI counters. Only fixed counters and bounded numeric window state survive feed()."""
 import re
 from threading import Lock
+from pathlib import Path
 
 
 # Read-only state queries only. Count calls, never arguments or return data.
@@ -42,6 +43,19 @@ _ATTR_VOLUME = re.compile(rb" common (?:0|0x[0-9a-f]{1,8}) vol (0|0x[0-9a-f]{1,8
                           rb"dir (?:0|0x[0-9a-f]{1,16}) file (?:0|0x[0-9a-f]{1,8}) "
                           rb"fork (?:0|0x[0-9a-f]{1,8}) opts (?:0|0x[0-9a-f]{1,16}) size [0-9]{1,20}$")
 _VOLUME_PROPERTY = re.compile(rb"IOKit property UUID of (?:System|Data|Preboot): (found|not found)")
+
+
+def _bsd_numbers():
+    # Allow only the checked-in syscall table. Never retain unknown names or arguments.
+    header = Path(__file__).resolve().parents[1] / "kernel/gen/trap_names.inc"
+    rows = header.read_bytes().split(b"kBsd[558] = {\n", 1)[1].split(b"};", 1)[0].splitlines()
+    if len(rows) != 558:
+        raise ValueError("BSD table changed")
+    return {match[1]: i for i, row in enumerate(rows)
+            if (match := re.fullmatch(rb'  \{"([a-z0-9_]{1,60})", [0-9]+\},', row))}
+
+
+_BSD_NUMBERS = _bsd_numbers()
 _IO_MATCH = re.compile(rb"IOKit match <dict>(.{0,300})</dict> -> ([0-9]{1,8})")
 _IO_CLASS = re.compile(rb"<key>(?:IOProviderClass|IOClass|IONameMatch)</key><string>"
                        rb"(AppleKeyStore|AppleCredentialManager|AppleSEPManager|com_apple_driver_FairPlayIOKit|AppleAPFSVolume)</string>")
@@ -155,6 +169,8 @@ _FIELDS = frozenset((
     *("io_global_" + name + "_" + outcome for name in _IO_TYPES.values()
       for outcome in ("empty", "found")),
     "sem_akd_wait", "sem_akd_post", "sem_adid_wait", "sem_adid_post",
+    "catalog_replies", "catalog_pruned", "catalog_pruned_no_port",
+    *("catalog_pruned_" + name for name in (*_FAMILIES.values(), "other")),
     "lookup_typed", "lookup_pruned", "lookup_pruned_error", "lookup_pruned_no_port",
     *("pruned_" + name for name in (*_FAMILIES.values(), "other")),
     *("pruned_caller_" + name for name in ("akd", "adid", "ctkd", "coreauthd", "securityd",
@@ -188,6 +204,7 @@ class Events:
     def __init__(self):
         self._lock = Lock()
         self._counts = dict.fromkeys(_FIELDS, 0)
+        self._unsupported = {}
         self._previous_503 = False
         self._reset()
 
@@ -200,6 +217,10 @@ class Events:
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return self._counts.copy()
+
+    def unsupported(self):
+        with self._lock:
+            return self._unsupported.copy()
 
     def feed(self, line: bytes) -> None:
         if not line.endswith(b"\n") or line.count(b"\n") != 1:
@@ -226,6 +247,9 @@ class Events:
                 name = name if name in _OPERATIONS else "other"
                 error = {b"0x4e": "enosys", b"0x9": "badfd"}.get(match[2], "notsup")
                 counts["bsd_" + name + "_" + error] += 1
+                code = _BSD_NUMBERS.get(match[1], -1)
+                key = (code, error, int(self._baseline is not None))
+                self._unsupported[key] = self._unsupported.get(key, 0) + 1
             elif match[1] == b"open_extended":
                 counts["bsd_open_extended_ok"] += 1
             return
@@ -273,6 +297,16 @@ class Events:
         if b"NETFIX AUTH_LOOKUP" in line:
             if match := _LOOKUP.search(line):
                 role, service, state, known, error, descriptors = match.groups()
+                # A bounded catalog token is weaker evidence than a typed request.
+                if (role != b"settings" and match.start() == 0
+                        and b" method=catalog-token " in line and service.startswith(b"com.apple.")):
+                    counts["catalog_replies"] += 1
+                    if state == b"pruned":
+                        counts["catalog_pruned"] += 1
+                        counts["catalog_pruned_no_port"] += descriptors == b"0"
+                        family = next((name for prefix, name in _FAMILIES.items()
+                                       if service.lower().startswith(prefix)), "other")
+                        counts["catalog_pruned_" + family] += 1
                 if (role != b"settings" and match.start() == 0
                         and b" method=typed-field " in line and service.startswith(b"com.apple.")):
                     counts["lookup_typed"] += 1

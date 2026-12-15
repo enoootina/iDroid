@@ -55,9 +55,12 @@ class Observations:
                     self._origin.peer(line)
                 self._legacy.feed(line)
 
-    def mark(self):
+    def mark(self, *, report_calls=False):
         with self._lock:
             data = self._legacy.snapshot() | self._origin.snapshot()
+            if report_calls:
+                for (number, outcome, during), count in sorted(self._legacy.unsupported().items()):
+                    print(f"NETFIX_BSD number={number} outcome={outcome} during_text_pair={during} count={count}")
             return checked_snapshot(data), self._origin.pending()
 
     def snapshot(self, boundary=False):
@@ -464,7 +467,7 @@ class Stages:
     def advance(self, following):
         if following not in (*ui.STOPS, "stop"):
             raise ValueError("unreviewed phase")
-        data, pending = self.events.mark()
+        data, pending = self.events.mark(report_calls=following == "stop")
         now = time.monotonic()
         delta = {k: data[k] - self.previous[k] for k in FIELDS}
         valid = not (self.pending or pending)

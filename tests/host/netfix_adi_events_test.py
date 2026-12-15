@@ -135,6 +135,22 @@ class EventsTest(unittest.TestCase):
                    io_global_store_found=1, io_global_acm_empty=1, bsd_open_extended_enosys=1,
                    bsd_open_extended_ok=1, bsd_kevent_qos_badfd=1, bsd_other_notsup=1, bsd_traps_observed=4)
 
+    def test_restricted_syscall_numbers(self):
+        self.events.feed(b"[9] open_extended(0, 0, 0, 0) = errno 0x4e\n")
+        self.events.feed(START)
+        self.events.feed(b"[9] private_string(0, 0, 0, 0) = errno 0x2d\n")
+        self.events.feed(FAIL)
+        self.assertEqual(self.events.unsupported(), {(277, "enosys", 0): 1, (-1, "notsup", 1): 1})
+        copy = self.events.unsupported()
+        copy.clear()
+        self.assertEqual(len(self.events.unsupported()), 2)
+
+    def test_untyped_lookup_is_separate(self):
+        line = LOOKUP.replace(b"typed-field", b"catalog-token").replace(b"adid", b"devicecheckd")
+        line = line.replace(b"configured", b"pruned")
+        self.check(line + b"error_known=0 error=0 descriptors=0\n", catalog_replies=1,
+                   catalog_pruned=1, catalog_pruned_no_port=1, catalog_pruned_devicecheck=1)
+
     def test_named_semaphore_roles(self):
         self.check(b"NETFIX AUTH_SEM role=akd op=post\n", b"NETFIX AUTH_SEM role=adid op=wait\n",
                    b"NETFIX AUTH_SEM role=other op=post\n", b"NETFIX AUTH_SEM role=akd op=wait other\n",
