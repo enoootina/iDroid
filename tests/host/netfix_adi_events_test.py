@@ -114,6 +114,11 @@ class EventsTest(unittest.TestCase):
         for key in events._WINDOW:
             self.assertEqual(snapshot["paired_" + key], snapshot[key], key)
 
+    def test_named_semaphore_roles(self):
+        self.check(b"NETFIX AUTH_SEM role=akd op=post\n", b"NETFIX AUTH_SEM role=adid op=wait\n",
+                   b"NETFIX AUTH_SEM role=other op=post\n", b"NETFIX AUTH_SEM role=akd op=wait other\n",
+                   b"user NETFIX AUTH_SEM role=akd op=wait\n", sem_akd_post=1, sem_adid_wait=1)
+
     def test_lookup_and_network(self):
         reply = LOOKUP + b"error_known=0 error=0 descriptors=1\n"
         self.check(reply, reply.replace(b"adid", b"other"), reply.replace(b"akd", b"other"),
@@ -123,7 +128,7 @@ class EventsTest(unittest.TestCase):
                    trace(stage="socket-error"), trace(stage="socket-error", status=61),
                    trace(stage="exit"), trace(stage="exit", role="akd"),
                    b"NSURLErrorDomain Code=-1001\n", b"NSURLErrorDomain Code=0\n",
-                   lookup_replies=4, lookup_descriptor=2, lookup_known=2, lookup_errors=1,
+                   lookup_typed=5, lookup_replies=4, lookup_descriptor=2, lookup_known=2, lookup_errors=1,
                    adid_socket_error=1, adid_exit=1, url_error=1, url_error_1001=1)
 
     def test_url_codes_are_fixed(self):
@@ -153,6 +158,7 @@ class EventsTest(unittest.TestCase):
         self.check(prefix + tail, policy + tail, screen + tail, missing + b"error_known=1 error=3 descriptors=0\n",
                    missing.replace(b"role=settings", b"role=akd") + tail,
                    policy.replace(b"policy", b"policy.extra") + tail, screen.replace(b"reply", b"request") + tail,
+                   lookup_typed=1, lookup_pruned=1, pruned_caller_akd=1, pruned_other=1,
                    settings_policy_configured=1, settings_policy_descriptor=1,
                    settings_screen_time_configured=1, settings_screen_time_descriptor=1,
                    settings_search_pruned=1, settings_search_known=1, settings_search_errors=1)

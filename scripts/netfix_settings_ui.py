@@ -92,7 +92,12 @@ def transition(expected, screen):
     return None
 
 
-def reach_form(boot, panel, kernel, work):
+STOPS = ("settings", "account_options", "manual_form")
+
+
+def reach_form(boot, panel, kernel, work, *, stop_at="manual_form", before_tap=None):
+    if stop_at not in STOPS:
+        raise ValueError("unreviewed navigation target")
     end = time.monotonic() + 28
     while time.monotonic() < end:
         sent_after = time.monotonic()
@@ -155,8 +160,12 @@ def reach_form(boot, panel, kernel, work):
             if following is None:
                 continue
             print(f"NETFIX_SETTINGS screen={screen}")
-            if following == "done":
+            if screen == stop_at:
                 return True
+            if following == "done":
+                return False
+            if before_tap is not None:
+                before_tap(following)
             if not panel.tap(target, connections):
                 print("NETFIX_SETTINGS panel_changed=1")
                 return False

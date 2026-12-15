@@ -55,6 +55,11 @@ class Observations:
                     self._origin.peer(line)
                 self._legacy.feed(line)
 
+    def mark(self):
+        with self._lock:
+            data = self._legacy.snapshot() | self._origin.snapshot()
+            return checked_snapshot(data), self._origin.pending()
+
     def snapshot(self, boundary=False):
         with self._lock:
             data = self._legacy.snapshot() | self._origin.snapshot()
@@ -430,7 +435,8 @@ def evaluate(data, form, retained, skipped):
 def verified_phase(data):
     # A clean background transaction cannot certify a later screen. Each
     # positive pair must have both writer records within this phase.
-    if not (0 < data["origin_paired_successes"] == data["origin_start"] == data["origin_end_ok"]
+    if not (0 < data["origin_akd_pairs_ok"] == data["origin_start_akd"]
+            == data["origin_paired_successes"] == data["origin_start"] == data["origin_end_ok"]
             == data["paired_successes"] == data["start_ok"] == data["end_ok"]):
         return False
     return not any(data["origin_" + key] for key in (
@@ -438,7 +444,39 @@ def verified_phase(data):
         "key_context", "key_decode", "reference", "anisette"))
 
 
-def observe_screen(label, first_screen, panel, kernel, work):
+STAGE_KEYS = (
+    "start_http_200", "origin_start_akd", "origin_akd_pairs_failed", "origin_akd_pairs_ok",
+    "origin_key_context", "origin_key_decode", "origin_ref_prefix", "origin_service_absent",
+    "origin_read_missing", "origin_anisette", "origin_ambiguous", "origin_unpaired_end",
+    "origin_capped", "origin_incomplete", "lookup_typed", "lookup_pruned", "lookup_pruned_error",
+)
+
+
+class Stages:
+    """Tap-to-tap windows, including rendering time. Never reset a boot pair at a tap."""
+    def __init__(self, events, baseline, start):
+        self.events = events
+        self.previous = baseline
+        self.pending = 0  # action_baseline closed any pre-UI interval
+        self.start = start
+        self.name = "entry"
+
+    def advance(self, following):
+        if following not in (*ui.STOPS, "stop"):
+            raise ValueError("unreviewed phase")
+        data, pending = self.events.mark()
+        now = time.monotonic()
+        delta = {k: data[k] - self.previous[k] for k in FIELDS}
+        valid = not (self.pending or pending)
+        ok = valid and verified_phase(delta)
+        print(f"NETFIX_STAGE phase={self.name} seconds={now-self.start:.2f} "
+              f"pending_in={self.pending} pending_out={pending} akd_clean={int(ok)}",
+              *(f"{k}={delta[k]}" for k in STAGE_KEYS))
+        self.start, self.previous, self.pending, self.name = now, data, pending, following
+        return data, ok
+
+
+def observe_screen(label, first_screen, panel, kernel, work, *, stages=None, target="manual_form"):
     if first_screen not in ("home", "settings"):
         raise ValueError("unexpected first screen")
     if label == "first" and first_screen == "home":
@@ -446,7 +484,8 @@ def observe_screen(label, first_screen, panel, kernel, work):
         time.sleep(SCREEN_SECONDS)
         return None
     deadline = time.monotonic() + SCREEN_SECONDS
-    form = ui.reach_form(boot, panel, kernel, work) is True
+    form = ui.reach_form(boot, panel, kernel, work, stop_at=target,
+                         before_tap=stages.advance if stages else None) is True
     time.sleep(max(18, deadline - time.monotonic()))
     return form
 
@@ -510,10 +549,19 @@ def run_guest(label, root, work, source, flags, identity):
             if proc.poll() is not None or reader.failed or not reader.is_alive():
                 raise RuntimeError("observation stopped before navigation")
             observed_at = time.monotonic()
-            form = observe_screen(label, os.environ.get("SETTINGS_FIRST_SCREEN", "settings"), panel, kernel, work)
+            first_screen = os.environ.get("SETTINGS_FIRST_SCREEN", "settings")
+            target = os.environ.get("SETTINGS_TARGET", "manual_form")
+            if target not in ui.STOPS or (first_screen == "home" and target != "manual_form"):
+                raise ValueError("unexpected Settings control")
+            stages = Stages(reader.events, baseline, observed_at)
+            reached = observe_screen(label, first_screen, panel, kernel, work, stages=stages, target=target)
+            form = reached if target == "manual_form" else None
             if proc.poll() is not None or reader.failed or not reader.is_alive():
                 raise RuntimeError("incomplete monitoring")
-            final = checked_snapshot(reader.events.snapshot())
+            last_phase = stages.name
+            final, last_clean = stages.advance("stop")
+            print(f"NETFIX_STAGE target={target} reached={int(bool(reached))} "
+                  f"last_phase={last_phase} last_akd_clean={int(last_clean)} signin=NOT_RUN")
             change = {k: final[k] - baseline[k] for k in FIELDS}
             elapsed = time.monotonic() - observed_at
             matched = abs(elapsed - SCREEN_SECONDS) <= 2
@@ -526,11 +574,13 @@ def run_guest(label, root, work, source, flags, identity):
             metrics(label, "total", final)
             marker = home_marker(root)
             if form is None:
-                # A completed idle control says nothing about account access.
-                passed = verified and retained and matched and marker is not None and not reader.skipped
+                # Neither a stop before manual sign-in nor an idle control proves access.
+                passed = (verified and retained and matched and marker is not None and not reader.skipped
+                          and (reached is True or (first_screen == "home" and label == "first")))
                 gate = "NOT_RUN"
             else:
-                passed = (verified and evaluate(final, form, retained, reader.skipped)
+                passed = (verified and matched and last_phase == "manual_form" and last_clean
+                          and evaluate(final, form, retained, reader.skipped)
                           and verified_phase(final) and verified_phase(change))
                 gate = str(int(passed))
             print(f"NETFIX_ADI {label} form={int(bool(form))} provider={int(retained)} skips={reader.skipped} "

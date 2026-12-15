@@ -29,6 +29,7 @@ _FIELDS = (
     *(f"channel_{channel}" for channel in _CHANNELS),
     *_MESSAGES, *_SERVICES, "read_missing", "capped", "crossing", "ambiguous",
     "unpaired_end", "paired_failures", "paired_successes",
+    "akd_pairs_ok", "akd_pairs_failed",
     *(f"{event}_{role}" for event in _AUTHORS
       for role in _ROLES),
     *(f"{scope}_{name}" for scope in ("inside", "outside") for name in _MARKERS),
@@ -71,6 +72,10 @@ class OriginEvents:
     def snapshot(self):
         with self._lock:
             return {"origin_" + name: count for name, count in self._counts.items()}
+
+    def pending(self):
+        with self._lock:
+            return self._depth
 
     def boundary(self):
         with self._lock:
@@ -147,9 +152,11 @@ class OriginEvents:
                     counts["unpaired_end"] += 1
                 elif event == "end_fail":
                     counts["paired_failures"] += 1
+                    counts["akd_pairs_failed"] += role == "akd"
                     self._failure(actor)
                 elif event == "end_ok":
                     counts["paired_successes"] += 1
+                    counts["akd_pairs_ok"] += role == "akd"
                 self._first.clear()
                 self._owner = None
             elif name in _MARKERS:

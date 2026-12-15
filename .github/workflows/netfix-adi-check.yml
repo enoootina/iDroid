@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix Settings verification on the final event socket build
+name: NetFix Settings stage controls
 
 on:
   push:
-    branches: [netfix-settings-link-test]
+    branches: [netfix-settings-stages]
     paths:
       - .github/workflows/netfix-adi-check.yml
       - scripts/netfix-adi-check.py
@@ -25,7 +25,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-settings-event-verify-${{ github.ref }}
+  group: netfix-settings-stages-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -45,13 +45,13 @@ env:
 
 jobs:
   runtime:
-    name: Settings (${{ matrix.startup }})
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-link-test'
+    name: Settings (${{ matrix.stage }})
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-stages'
     strategy:
       fail-fast: false
       matrix:
         # Use default on-demand dependencies as in the two earlier control boots.
-        startup: [control]
+        stage: [settings, account_options, manual_form]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
@@ -61,7 +61,8 @@ jobs:
       SETTINGS_PROFILE: restored
       SETTINGS_FIRST_SCREEN: settings
       SETTINGS_HOME_DELAY: "0"
-      SETTINGS_STARTUP: ${{ matrix.startup }}
+      SETTINGS_STARTUP: control
+      SETTINGS_TARGET: ${{ matrix.stage }}
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
       RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source

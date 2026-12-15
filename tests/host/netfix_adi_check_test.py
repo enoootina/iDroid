@@ -438,6 +438,74 @@ class BootIsolation(unittest.TestCase):
         events.feed(b"ADIProvisioningEnd succeeded\n")
         self.assertFalse(adi.verified_phase(delta(before)))
 
+    def test_wrong_service_cannot_certify_account_registration(self):
+        for role in ("adid", "ctkd", "mobileactivationd", "akd"):
+            events = adi.Observations()
+            for name, line in (("start", "ADIProvisioningStart"), ("end_ok", "ADIProvisioningEnd")):
+                events.feed((f"NETFIX AUTH_ORIGIN role={role} pid=3 tid=5 ms=42 "
+                             f"channel=write event={name} capped=0\n").encode())
+                events.feed(f"{line} succeeded\n".encode())
+            self.assertEqual(adi.verified_phase(events.snapshot()), role == "akd")
+
+    def test_phase_crossing_is_retained_but_never_certifies_tap(self):
+        events = adi.Observations()
+        stages = adi.Stages(events, events.snapshot(), adi.time.monotonic())
+        def push(name, line):
+            events.feed((f"NETFIX AUTH_ORIGIN role=akd pid=3 tid=5 ms=42 "
+                         f"channel=write event={name} capped=0\n").encode())
+            events.feed(f"{line} succeeded\n".encode())
+        with redirect_stdout(io.StringIO()) as out:
+            push("start", "ADIProvisioningStart")
+            self.assertFalse(stages.advance("account_options")[1])
+            push("end_ok", "ADIProvisioningEnd")
+            self.assertFalse(stages.advance("manual_form")[1])
+            push("start", "ADIProvisioningStart")
+            push("end_ok", "ADIProvisioningEnd")
+            final, passed = stages.advance("stop")
+            self.assertTrue(passed)
+            self.assertEqual(final["origin_akd_pairs_ok"], 2)
+            self.assertIn("pending_in=1 pending_out=0 akd_clean=0", out.getvalue())
+            self.assertNotIn("pid=", out.getvalue())
+            with self.assertRaises(ValueError):
+                stages.advance("unreviewed")
+
+    def test_ui_stop_has_no_extra_tap(self):
+        with tempfile.TemporaryDirectory() as work:
+            for n, target in enumerate(adi.ui.STOPS, 1):
+                boot, panel = Mock(), Mock()
+                boot.open_wifi_settings.return_value = "REQUEST_SENT"
+                boot.kernel_processes.return_value = {1: "Preferences"}
+                boot.write_png.side_effect = lambda path, *args: path.touch()
+                frame = (1170, 2532, 0, None, float("inf"), None)
+                panel.snapshot.side_effect = [(frame, True, True, i, 1, None) for i in range(4)]
+                marks = []
+                frames = [(name, (1, 1)) for name in ("wifi", *adi.ui.STOPS)]
+                with (patch.object(adi.ui, "recognize", side_effect=frames),
+                      patch.object(adi.ui.time, "sleep"), redirect_stdout(io.StringIO())):
+                    self.assertTrue(adi.ui.reach_form(boot, panel, None, Path(work), stop_at=target,
+                                                     before_tap=marks.append))
+                self.assertEqual(marks, list(adi.ui.STOPS[:n]))
+                self.assertEqual(panel.tap.call_count, n)
+            with self.assertRaises(ValueError):
+                adi.ui.reach_form(None, None, None, None, stop_at="unknown")
+
+    def test_typed_missing_services_only_use_fixed_buckets(self):
+        events = adi.Observations()
+        line = (b"NETFIX AUTH_LOOKUP role=adid pid=2 stage=reply id=1 request=3 "
+                b"service=com.apple.devicecheckd state=pruned method=typed-field "
+                b"error_known=1 error=3 descriptors=0\n")
+        events.feed(line)
+        events.feed(line.replace(b"typed-field", b"catalog-token"))
+        events.feed(line.replace(b"adid", b"other"))
+        events.feed(line.replace(b"devicecheckd", b"PRIVATE"))
+        counts = events.snapshot()
+        self.assertEqual(counts["lookup_typed"], 2)
+        self.assertEqual(counts["lookup_pruned_no_port"], 2)
+        self.assertEqual(counts["pruned_caller_adid"], 2)
+        self.assertEqual(counts["pruned_devicecheck"], 1)
+        self.assertEqual(counts["pruned_other"], 1)
+        self.assertNotIn("PRIVATE", str(counts))
+
     def test_observation_period_includes_navigation(self):
         with (patch.object(adi.ui, "reach_form", return_value=True),
               patch.object(adi.time, "monotonic", side_effect=[100, 145, 300, 450]),

@@ -27,8 +27,18 @@ SETTINGS_SERVICES = {
     "search": ("com.apple.spotlightknowledged", "com.apple.spotlightknowledged"),
 }
 _SETTINGS_NAMES = {service.encode(): alias for alias, (_, service) in SETTINGS_SERVICES.items()}
+_SEMAPHORE = re.compile(rb"NETFIX AUTH_SEM role=(akd|adid) op=(wait|post)")
+_FAMILIES = {
+    b"com.apple.devicecheck": "devicecheck", b"com.apple.findmy": "findmy",
+    b"com.apple.fmip": "findmy", b"com.apple.fmf": "findmy",
+    b"com.apple.fairplay": "fairplay", b"com.apple.authkit": "authkit",
+    b"com.apple.ak.": "authkit", b"com.apple.aps": "push",
+    b"com.apple.hsa-": "hsa", b"com.apple.ctkd": "ctkd",
+    b"com.apple.securityd": "security", b"com.apple.coreauth": "coreauth",
+    b"com.apple.identityservices": "ids", b"com.apple.mobileactivation": "activation",
+}
 _LOOKUP = re.compile(
-    rb"NETFIX AUTH_LOOKUP role=(akd|settings) pid=\d+ stage=reply id=\d+ request=\d+ "
+    rb"NETFIX AUTH_LOOKUP role=(akd|settings|adid|ctkd|coreauthd|securityd|appleaccountd|appleidsetupd) pid=\d+ stage=reply id=\d+ request=\d+ "
     rb"service=([a-zA-Z0-9._-]{1,160}) state=(configured|pruned|unknown) "
     rb"method=(?:typed-field|catalog-token|unresolved) "
     rb"error_known=([01]) error=(-?\d+) descriptors=(\d+)$"
@@ -117,6 +127,11 @@ _OUTCOMES = (
       for relation in ("same", "different", "unknown")),
 )
 _FIELDS = frozenset((
+    "sem_akd_wait", "sem_akd_post", "sem_adid_wait", "sem_adid_post",
+    "lookup_typed", "lookup_pruned", "lookup_pruned_error", "lookup_pruned_no_port",
+    *("pruned_" + name for name in (*_FAMILIES.values(), "other")),
+    *("pruned_caller_" + name for name in ("akd", "adid", "ctkd", "coreauthd", "securityd",
+                                           "appleaccountd", "appleidsetupd")),
     "link_capped", "link_invalid", "subscriber_good", "subscriber_off",
     "state_read_7", "state_read_17", "state_read_35",
     *("link_" + role + "_" + outcome for role in ("push", "account", "other")
@@ -167,6 +182,10 @@ class Events:
 
     def _consume(self, line):
         counts = self._counts
+        if line.startswith(b"NETFIX AUTH_SEM "):
+            if m := _SEMAPHORE.fullmatch(line):
+                counts["sem_" + m[1].decode("ascii") + "_" + m[2].decode("ascii")] += 1
+            return
         if line.startswith(b"NETFIX_EVENT "):
             if line == b"NETFIX_EVENT subscribed=1 initial=good":
                 counts["subscriber_good"] += 1
@@ -202,6 +221,17 @@ class Events:
         if b"NETFIX AUTH_LOOKUP" in line:
             if match := _LOOKUP.search(line):
                 role, service, state, known, error, descriptors = match.groups()
+                if (role != b"settings" and match.start() == 0
+                        and b" method=typed-field " in line and service.startswith(b"com.apple.")):
+                    counts["lookup_typed"] += 1
+                    if state == b"pruned":
+                        counts["lookup_pruned"] += 1
+                        counts["lookup_pruned_error"] += known == b"1" and error != b"0"
+                        counts["lookup_pruned_no_port"] += descriptors == b"0"
+                        counts["pruned_caller_" + role.decode("ascii")] += 1
+                        family = next((name for prefix, name in _FAMILIES.items()
+                                       if service.lower().startswith(prefix)), "other")
+                        counts["pruned_" + family] += 1
                 if role == b"akd" and service == b"com.apple.adid":
                     prefix = "lookup_"
                     counts["lookup_replies"] += 1
