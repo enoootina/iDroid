@@ -78,6 +78,32 @@ class BootIsolation(unittest.TestCase):
         self.assertEqual(result, {"lifecycle_akd_start": 1, "lifecycle_akd_exit": 1,
                                   "lifecycle_appleaccountd_start": 1})
 
+    def test_idle_delay_excludes_background_from_action(self):
+        events = adi.Observations()
+        def message(event):
+            events.feed(f"NETFIX AUTH_ORIGIN role=akd pid=17 tid=88 ms=12 channel=writev event={event} capped=0\n".encode())
+        def during_idle(seconds):
+            self.assertEqual(seconds, 90)
+            message("start")
+            message("end_fail")
+            message("start")
+        with patch.object(adi.time, "sleep", side_effect=during_idle) as sleep:
+            zero, same = adi.action_baseline(events, "0")
+            self.assertEqual(zero, same)
+            sleep.assert_not_called()
+            with self.assertRaises(ValueError):
+                adi.action_baseline(events, "10")
+            at_home, before = adi.action_baseline(events, "90")
+            sleep.assert_called_once_with(90)
+        self.assertEqual(at_home["origin_start"], 0)
+        self.assertEqual(before["origin_start"], 2)
+        self.assertEqual(before["origin_paired_failures"], 1)
+        message("end_fail")
+        after = events.snapshot()
+        self.assertEqual(after["origin_paired_failures"], 1)
+        self.assertEqual(after["origin_crossing"], 1)
+        self.assertEqual(after["origin_unpaired_end"], 1)
+
     def test_guest_probe_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -345,7 +371,7 @@ class BootIsolation(unittest.TestCase):
         stop()
         self.assertTrue(adi.verified_phase(delta(before)))
         self.assertFalse(adi.verified_phase(events.snapshot()))
-        for key in ("origin_capped", "origin_ambiguous", "origin_incomplete", "origin_key_context", "origin_start_fail"):
+        for key in ("origin_capped", "origin_ambiguous", "origin_incomplete", "origin_ref_prefix", "origin_key_context", "origin_start_fail"):
             self.assertFalse(adi.verified_phase(dict(delta(before), **{key: 1})))
         events.feed(b"ADIProvisioningEnd succeeded\n")
         self.assertFalse(adi.verified_phase(delta(before)))

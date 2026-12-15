@@ -52,6 +52,7 @@ if runtime_kind == 'acm-empty-context-experiment':
                       'tools/fwprep/launchd.go', 'tools/fwprep/netfix_hsa_test.go'}
 reviewed_tree = 'a0a207f05456b142dc811b891b1b4da48e108d81'
 profiles = {
+    '3d7484f7d3ffab7f28c40d901c2aa6845a2ab66f': ('restored', '9775ff3dc6f6d9e0a2973c98ebd63efc9a0aa7c8'),
     'd374be53d5aaafa08c94a4522993ebcb9b2ef310': ('restored', '40318724a441feab9bc250133e03502ce4a1527b'),
     '424636cfab81fc8a2b3f8509d4f95c2b96a77216': ('restored', '2a638dad1e2a2646879cec9385c0b6d732d83832'),
     '211d59584085e634e09748548245f37e9c927889': ('control', 'df1fd2450edb67e3218a16e6c29cae619a8844ec'),
@@ -67,7 +68,8 @@ if production in profiles and runtime_kind == 'acm-empty-context-experiment':
     probe_allowed |= {'kernel/auth_parent.h', 'kernel/auth_storage.h', 'kernel/log.cpp', 'kernel/log.h',
                       'kernel/trap.cpp', 'tests/host/auth_parent_test.cpp', 'tests/host/auth_storage_test.cpp'}
     if production in ('424636cfab81fc8a2b3f8509d4f95c2b96a77216',
-                       'd374be53d5aaafa08c94a4522993ebcb9b2ef310'):
+                       'd374be53d5aaafa08c94a4522993ebcb9b2ef310',
+                       '3d7484f7d3ffab7f28c40d901c2aa6845a2ab66f'):
         probe_allowed.add('kernel/auth_origin.h')
 if production_tree != reviewed_tree:
     raise SystemExit('Unexpected kernel and fwprep tree')

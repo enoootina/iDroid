@@ -119,7 +119,7 @@ _FIELDS = frozenset((
       for family in ("writev", "write", "wrapper", "process", "other")),
     "paired_successes", "anisette", "key_context", "key_decode",
     *(prefix + name for prefix in ("failure_", "success_") for name in _OUTCOMES),
-    *_HTTP_OTHER.values(), "start_status_other",
+    *_HTTP_OTHER.values(), "start_status_other", "start_200_after_503",
     "start_http_200", "start_http_other", "start_ok", "start_without_http_200",
     "end_ok", "end_failed", "end_other", "paired_failures",
     "lookup_replies", "lookup_descriptor", "lookup_known", "lookup_errors",
@@ -135,6 +135,7 @@ class Events:
     def __init__(self):
         self._lock = Lock()
         self._counts = dict.fromkeys(_FIELDS, 0)
+        self._previous_503 = False
         self._reset()
 
     def _reset(self):
@@ -217,6 +218,10 @@ class Events:
             counts[_URL_CODES.get(failure[1], "url_error_other")] += 1
         if response := _HTTP.search(line):
             self._http_ok = response[1] == b"200"
+            # Adjacent start-response codes in log order only. This does
+            # not imply a retry or the same HTTP transaction.
+            counts["start_200_after_503"] += self._http_ok and self._previous_503
+            self._previous_503 = response[1] == b"503"
             if not self._http_ok:
                 counts[_HTTP_OTHER.get(response[1], "start_status_other")] += 1
             counts["start_http_200" if self._http_ok else "start_http_other"] += 1

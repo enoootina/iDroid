@@ -37,6 +37,12 @@ class EventsTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in result.items() if v}, expected)
         self.assertTrue(all(type(v) is int for v in result.values()))
 
+    def test_observed_next_response(self):
+        unavailable = HTTP.replace(b"200", b"503")
+        self.check(unavailable, HTTP, HTTP, unavailable, HTTP.replace(b"200", b"403"), HTTP,
+                   start_status_503=2, start_status_403=1, start_http_other=3, start_http_200=3,
+                   start_200_after_503=1)
+
     def test_allowlist_and_frames(self):
         initial = self.events.snapshot()
         for key in initial:

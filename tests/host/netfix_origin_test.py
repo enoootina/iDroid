@@ -52,6 +52,15 @@ class OriginTest(unittest.TestCase):
         self.feed(akd("end_fail"))
         self.check(failure_peer_both=1, failure_peer_before_match=2)
 
+    def test_complete_phrase_in_truncated_description(self):
+        self.feed("start", "key_context", "ref_prefix", "ref_prefix",
+                  record("service_absent", "match"), "end_fail")
+        self.check(ref_prefix=2, reference=0, inside_reference=2, failure_reference=1,
+                   failure_reference_after_key=1, failure_reference_before_match=1,
+                   reference_adid=2, paired_failures=1, incomplete=0)
+        self.feed("start", "incomplete", "end_fail")
+        self.check(incomplete=1, unpaired_end=1, paired_failures=1)
+
     def test_strict_records(self):
         start = record("start")
         self.feed(start[:-1], start[:-1] + b"\r\n", start + start, b"guest " + start,

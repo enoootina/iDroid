@@ -6,7 +6,7 @@ from threading import Lock
 
 _ROLES = ("akd", "adid", "ctkd", "mobileactivationd")
 _MESSAGES = ("start", "start_fail", "end_fail", "end_ok", "end_other",
-             "key_context", "key_decode", "reference", "anisette", "incomplete")
+             "key_context", "key_decode", "reference", "anisette", "incomplete", "ref_prefix")
 _SERVICES = ("service_absent", "acm_absent")
 _CHANNELS = {
     **{channel: _MESSAGES for channel in ("write", "writev", "fallback", "other")},
@@ -114,6 +114,10 @@ class OriginEvents:
             counts[event] += 1
             counts[f"channel_{channel}"] += 1
             name = "key" if event in ("key_context", "key_decode") else event
+            # A complete reference-error phrase in a cut description is
+            # auxiliary only. It cannot certify any start or end result.
+            if name == "ref_prefix":
+                name = "reference"
             if name in _AUTHORS:
                 counts[f"{name}_{role}"] += 1
             actor = (role, pid, tid)

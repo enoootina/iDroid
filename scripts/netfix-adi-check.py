@@ -387,7 +387,7 @@ def verified_phase(data):
             == data["paired_successes"] == data["start_ok"] == data["end_ok"]):
         return False
     return not any(data["origin_" + key] for key in (
-        "crossing", "ambiguous", "unpaired_end", "capped", "incomplete", "start_fail", "end_fail", "end_other",
+        "crossing", "ambiguous", "unpaired_end", "capped", "incomplete", "ref_prefix", "start_fail", "end_fail", "end_other",
         "key_context", "key_decode", "reference", "anisette"))
 
 
@@ -402,6 +402,16 @@ def observe_screen(label, first_screen, panel, kernel, work):
     form = ui.reach_form(boot, panel, kernel, work) is True
     time.sleep(max(18, deadline - time.monotonic()))
     return form
+
+
+def action_baseline(events, delay):
+    if delay not in ("0", "90"):
+        raise ValueError("unreviewed home delay")
+    at_home = checked_snapshot(events.snapshot(boundary=True))
+    if delay == "0":
+        return at_home, at_home
+    time.sleep(90)
+    return at_home, checked_snapshot(events.snapshot(boundary=True))
 
 
 def run_guest(label, root, work, source, flags, identity):
@@ -444,7 +454,10 @@ def run_guest(label, root, work, source, flags, identity):
             reader.start()
             panel.start()
             ready = wait_home(label, home, kernel, proc, panel, reader)
-            baseline = reader.events.snapshot(boundary=True)
+            delay = os.environ.get("SETTINGS_HOME_DELAY", "0") if label == "first" else "0"
+            at_home, baseline = action_baseline(reader.events, delay)
+            if proc.poll() is not None or reader.failed or not reader.is_alive():
+                raise RuntimeError("observation stopped before navigation")
             observed_at = time.monotonic()
             form = observe_screen(label, os.environ.get("SETTINGS_FIRST_SCREEN", "settings"), panel, kernel, work)
             if proc.poll() is not None or reader.failed or not reader.is_alive():
@@ -454,6 +467,9 @@ def run_guest(label, root, work, source, flags, identity):
             elapsed = time.monotonic() - observed_at
             matched = abs(elapsed - SCREEN_SECONDS) <= 2
             print(f"NETFIX_ADI {label} screen_seconds={elapsed:.2f} matched_window={int(matched)}")
+            print(f"NETFIX_ADI {label} home_delay={delay}")
+            metrics(label, "at_home", at_home)
+            metrics(label, "idle", {k: baseline[k] - at_home[k] for k in FIELDS})
             metrics(label, "before", baseline)
             metrics(label, "ui", change)
             metrics(label, "total", final)
