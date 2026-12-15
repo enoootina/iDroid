@@ -108,6 +108,8 @@ def reach_form(boot, panel, kernel, work):
 
     expected = "entry"
     started = time.monotonic()
+    first_settings = None
+    wifi_handled = False
     last = -1
     screen, inspected, preferences = "none", 0, False
     with tempfile.TemporaryDirectory(dir=work) as private:
@@ -129,6 +131,23 @@ def reach_form(boot, panel, kernel, work):
             screen, target = recognize(shot)
             shot.unlink()
             inspected += 1
+            # The W quick action can render Settings briefly before pushing
+            # Wi-Fi. Wait and re-recognize the current frame before acting on
+            # a direct Settings entry, even if no new frame has arrived.
+            if expected == "entry" and screen == "settings":
+                if first_settings is None:
+                    first_settings = time.monotonic()
+                if time.monotonic() - first_settings < 4:
+                    last = -1
+                    continue
+            elif expected == "entry":
+                first_settings = None
+            # A late W transition can still beat the first Account tap.
+            # Allow one Back only from positively identified Wi-Fi. Never
+            # replay the tap from Settings on a different screen.
+            if expected == "account_options" and screen == "wifi" and not wifi_handled:
+                print("NETFIX_SETTINGS delayed_wifi=1")
+                expected = "entry"
             following = transition(expected, screen)
             if following is None:
                 continue
@@ -138,6 +157,7 @@ def reach_form(boot, panel, kernel, work):
             if not panel.tap(target, connections):
                 print("NETFIX_SETTINGS panel_changed=1")
                 return False
+            wifi_handled |= screen == "wifi"
             expected = following
             time.sleep(2)
     _, on, connected, count, _, error = panel.snapshot()

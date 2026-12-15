@@ -53,7 +53,12 @@ class Comparison(unittest.TestCase):
             self.assertIsNone(ui.transition("entry", screen))
         self.assertIsNone(ui.transition("account_options", "manual_form"))
 
-    def test_only_recognized_taps(self):
+    def assert_path(self, path, taps, counts=None):
+        targets = {"settings": (500, 530), "account_options": (610, 1900), "wifi": (109, 208)}
+        screens = [(name, targets.get(name)) for name in path]
+        now = [0.]
+        def sleep(delay):
+            now[0] += delay
         with tempfile.TemporaryDirectory() as work, redirect_stdout(io.StringIO()):
             boot = Mock()
             boot.open_wifi_settings.return_value = "REQUEST_SENT"
@@ -61,13 +66,26 @@ class Comparison(unittest.TestCase):
             boot.write_png.side_effect = lambda path, *args: path.touch()
             panel = Mock()
             frame = (1170, 2532, 0, b"", 0, 0)
-            panel.snapshot.side_effect = [(frame, True, True, i, 1, None) for i in range(9)]
-            screens = [("unknown", None), ("settings", (500, 530)), ("settings", (500, 530)),
-                       ("account_options", (610, 1900)), ("manual_form", None)]
-            with patch.object(ui, "recognize", side_effect=screens), patch.object(ui.time, "sleep"):
+            panel.snapshot.side_effect = [(frame, True, True, i, 1, None) for i in (counts or range(len(path)))]
+            with (patch.object(ui, "recognize", side_effect=screens),
+                  patch.object(ui.time, "monotonic", lambda: now[0]),
+                  patch.object(ui.time, "sleep", sleep)):
                 self.assertTrue(ui.reach_form(boot, panel, None, Path(work)))
             self.assertEqual([call.args for call in panel.tap.call_args_list],
-                             [((500, 530), 1), ((610, 1900), 1)])
+                             [(targets[name], 1) for name in taps])
+
+    def test_direct_entry_no_refresh(self):
+        self.assert_path(["unknown"] + ["settings"] * 4 + ["account_options", "manual_form"],
+                         ["settings", "account_options"], [1, 2, 2, 2, 3, 4, 5])
+
+    def test_wifi_entry(self):
+        for prefix in ([], ["settings"], ["settings", "settings"]):
+            self.assert_path(prefix + ["wifi", "settings", "account_options", "manual_form"],
+                             ["wifi", "settings", "account_options"])
+
+    def test_delayed_wifi_after_account_tap(self):
+        self.assert_path(["settings"] * 3 + ["wifi", "wifi", "settings", "account_options", "manual_form"],
+                         ["settings", "wifi", "settings", "account_options"])
 
     def test_complete(self):
         results = probe.parse(b"ignored\n"+OK)

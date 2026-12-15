@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Credential-free comparison of key providers and access controls on one disposable guest.
+# Credential-free comparison on separate disposable guests with identical artifacts.
 name: NetFix Settings verification and guest checks
 
 on:
@@ -41,7 +41,6 @@ env:
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  SETTINGS_ACM_MODE: ${{ inputs.acm_mode || 'normal' }}
   ACM_KERNEL_ARTIFACT_ID: '16834936982'
   ACM_KERNEL_RUN_ID: '49443272128'
   ACM_KERNEL_ZIP_SIZE: '8054284'
@@ -84,9 +83,14 @@ jobs:
   runtime:
     needs: keyprobe
     if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-checks'
+    strategy:
+      fail-fast: false
+      matrix:
+        acm_mode: ${{ fromJSON(github.event_name == 'push' && '["normal","empty-context"]' || inputs.acm_mode == 'empty-context' && '["empty-context"]' || '["normal"]') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 38
     env:
+      SETTINGS_ACM_MODE: ${{ matrix.acm_mode }}
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
       RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source
