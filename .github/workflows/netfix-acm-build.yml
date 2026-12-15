@@ -3,11 +3,11 @@
 # Diagnostic kernel only. This workflow neither builds an APK nor reports a
 # successful sign-in. Both ACM modes remain off unless explicitly enabled by
 # the isolated native-runtime harness. Empty-context responses are experimental.
-name: NetFix Settings named semaphore build
+name: NetFix Settings local APFS consistency build
 
 on:
   push:
-    branches: [netfix-settings-ipc]
+    branches: [netfix-settings-volumes]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   fwprep:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-ipc'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-volumes'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -35,12 +35,12 @@ jobs:
         working-directory: tools/fwprep
         run: |
           set -euo pipefail
-          test -z "$(gofmt -l netfix_hsa_test.go netfix_settings_test.go)"
+          test -z "$(gofmt -l netfix_hsa_test.go netfix_settings_test.go netfix_volume_test.go)"
           go vet ./...
-          go test -count=1 -run '^Test(HSAProvider|NetFixSettings)' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
+          go test -count=1 -run '^Test(HSAProvider|NetFixSettings|NetFixVolume)' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
           go test -count=1 ./...
   build:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-ipc'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-volumes'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

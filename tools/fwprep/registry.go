@@ -342,11 +342,19 @@ func strs(s ...string) vArray {
 	return a
 }
 
-// volumeUUID stands for a volume's UUID: made from the BSD name, the same every time.
+// The mounted phone volumes already have a binary UUID in kernel/bsd_fs.cpp
+// (kMounts and ATTR_VOL_UUID). Publish the same bytes via IOKit. This only
+// describes the local filesystem. It never uses the platform or account ID.
 func volumeUUID(bsd string) string {
+	switch bsd {
+	case "disk0s1s1", "disk0s1s2", "disk0s1s3":
+		return fmt.Sprintf("%02X000000-0000-0000-0000-000000000000", bsd[len(bsd)-1]-'0')
+	}
+	// Auxiliary volumes have no matching ikernel mount. Retain the existing
+	// BSD-name hash in the 8-digit field, without a second 4-digit prefix.
 	h := fnv.New32a()
 	h.Write([]byte(bsd))
-	return fmt.Sprintf("D27A%08X-0000-4000-8000-000000000001", h.Sum32()%0xFFFFFFFF)
+	return fmt.Sprintf("%08X-0000-4000-8000-000000000001", h.Sum32()%0xFFFFFFFF)
 }
 
 func cameraServices(id *ids) []*regNode {
