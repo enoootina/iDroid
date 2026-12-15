@@ -1218,6 +1218,39 @@ void trace_empty_match(const Value& m, auth_origin::Channel channel) {
   }
 }
 
+// Distinguish an absent class from a real provider excluded by extra predicates.
+// Only record fixed categories. Never log the query, registry data or a port.
+void trace_adid_lookup(const Value& m, uint32_t method, bool empty, const ReplySpec& out) {
+  if (!auth_origin::enabled()) return;
+  const char* role = auth_trace::active();
+  if (!role || std::string_view(role) != "adid") return;
+  constexpr const char* cls = "com_apple_driver_FairPlayIOKit";
+  const char* field = nullptr;
+  for (const char* key : {"IOProviderClass", "IOClass", "IONameMatch"}) {
+    const auto* v = m.get(key);
+    if (v && v->t == Value::kString && v->s == cls) { field = key; break; }
+  }
+  if (!field) return;
+  const int saved = errno;
+  static auth_trace::WindowBudget budget;
+  const auto count = budget.take(auth_trace::monotonic_ms(), auth_trace::kLimit);
+  if (count) {
+    bool service = false, tree = false;
+    for (const auto& n : g_nodes) {
+      if (!conforms(n, cls)) continue;
+      service |= (n.planes & 1) != 0;
+      tree |= (n.planes & 2) != 0;
+    }
+    const char* result = "other";
+    if (out.ret == kIOReturnNotFound && out.ports.empty()) result = "not-found";
+    else if (!out.ret && out.ports.size() == 1 && out.ports.front())
+      result = empty ? "empty-iterator" : "found";
+    logf("NETFIX_IO_MATCH role=adid method=%u field=%s service=%u tree=%u result=%s capped=%u",
+         method, field, unsigned(service), unsigned(tree), result, unsigned(count == auth_trace::kLimit));
+  }
+  errno = saved;
+}
+
 std::string describe(const Value& m) {
   std::string x;
   xml(x, m);
@@ -2531,12 +2564,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2802: {  // io_iterator_next
-      int item = -1;
-      if (kind == Kobj::kIoIterator && rq.kobj_data < g_iters.size()) {
+      // An exhausted iterator is valid, but has no object to return.
+      if (kind != Kobj::kIoIterator || rq.kobj_data >= g_iters.size()) {
+        out.ret = kIOReturnBadArgument;
+      } else {
         Iterator& it = g_iters[rq.kobj_data];
-        if (it.pos < it.items.size()) item = it.items[it.pos++];
+        if (it.pos >= it.items.size()) out.ret = kIOReturnNoDevice;
+        else out.ports.push_back(object_port(it.items[it.pos++]));
       }
-      out.ports.push_back(object_port(item));
       return true;
     }
     case 2803:  // io_iterator_reset
@@ -2557,12 +2592,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // get_matching_service(s): XML c_string (2873/2804) or binary inband (2880/2881)
       std::string ms = (rq.id == 2873 || rq.id == 2804) ? rd.cstr() : rd.inband();
       Value m;
-      if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
+      if (!parse_matching(ms, &m) || m.t != Value::kDict) {
+        out.ret = kIOReturnBadArgument;
+        return true;
+      }
+      const bool single = rq.id == 2873 || rq.id == 2880;
       std::vector<int> found = match_all(m);
       if (found.empty()) trace_empty_match(m, auth_origin::Channel::Match);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
-      if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
-      else out.ports.push_back(iterator_port(found));
+      // The single-result MIG operation needs a real object or a simple error
+      // reply. A collection, including an empty one, still has an iterator.
+      // Keep the existing XML compatibility entry points as well as binary MIG.
+      if (single) {
+        if (found.empty()) out.ret = kIOReturnNotFound;
+        else out.ports.push_back(object_port(found.front()));
+      } else {
+        out.ports.push_back(iterator_port(found));
+      }
+      trace_adid_lookup(m, rq.id, found.empty(), out);
       return true;
     }
     case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64): current matches

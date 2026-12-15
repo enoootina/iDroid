@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../../kernel/battery.h"
+#include "../../kernel/auth_trace.h"
 #include "../../kernel/acm_audit.h"
 #include "../../kernel/acm_context_bridge.h"
 #include "../../kernel/commpage.h"
@@ -254,11 +255,66 @@ static uint64_t connection_data(uint32_t port) {
   return data;
 }
 
-static uint32_t find_acm() {
+static constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+static constexpr int32_t kNoDevice = static_cast<int32_t>(0xe00002c0);
+static constexpr int32_t kBadArgument = static_cast<int32_t>(0xe00002c2);
+
+static std::string matching_request(const char* cls, bool binary) {
+  std::string wire;
+  if (binary) {
+    std::string body;
+    put32(body, 0xd3);
+    encode(Val::dictOf({{"IOProviderClass", Val(cls)}}), true, body);
+    put32(wire, static_cast<uint32_t>(body.size()));
+    wire += body;
+  } else {
+    auto xml = std::string("<dict><key>IOProviderClass</key><string>") + cls + "</string></dict>";
+    putCStr(wire, xml.c_str());
+  }
+  return wire;
+}
+
+static void check_matching_contract() {
+  using K = mig::Kobj;
+  std::vector<uint32_t> ports;
+  for (bool binary : {false, true}) {
+    const auto one = binary ? 2880u : 2873u;
+    const auto many = binary ? 2881u : 2804u;
+    const auto missing = matching_request("com_apple_driver_FairPlayIOKit", binary);
+    const auto present = matching_request("TestService", binary);
+    expect("single missing service", ask(one, 0, missing, nullptr, K::kIoMain, &ports), kNotFound);
+    expect("no descriptor for missing service", ports.empty(), 1);
+    expect("single existing service", ask(one, 0, present, nullptr, K::kIoMain, &ports), 0);
+    expect("existing service port", ports.size() == 1 && ports[0] == 0x4001, 1);
+    for (bool populated : {false, true}) {
+      expect("multiple lookup status", ask(many, 0, populated ? present : missing, nullptr,
+                                           K::kIoMain, &ports), 0);
+      if (ports.size() != 1 || ports[0] < 0x4000) { ++failures; continue; }
+      const auto iter = ports[0] - 0x4000;
+      if (populated) {
+        expect("iterator result", ask(2802, iter, "", nullptr, K::kIoIterator, &ports), 0);
+        expect("result port", ports.size() == 1 && ports[0] == 0x4001, 1);
+      }
+      expect("iterator end", ask(2802, iter, "", nullptr, K::kIoIterator, &ports), kNoDevice);
+      expect("no descriptor at end", ports.empty(), 1);
+      expect("iterator reset", ask(2803, iter, "", nullptr, K::kIoIterator), 0);
+      expect("after reset", ask(2802, iter, "", nullptr, K::kIoIterator), populated ? 0 : kNoDevice);
+    }
+  }
+  expect("invalid iterator", ask(2802, 0, "", nullptr, K::kIoObject, &ports), kBadArgument);
+  expect("no invalid iterator port", ports.empty(), 1);
+  std::string scalar;
+  putCStr(scalar, "<string>not-a-dictionary</string>");
+  expect("non-dictionary query", ask(2873, 0, scalar, nullptr, K::kIoMain, &ports), kBadArgument);
+  expect("no port for non-dictionary", ports.empty(), 1);
+}
+
+static uint32_t find_acm(int32_t expected = 0) {
   std::string match;
   putCStr(match, "<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>");
   std::vector<uint32_t> ports;
-  expect("ACM service lookup", ask(2873, 0, match, nullptr, mig::Kobj::kIoMain, &ports), 0);
+  expect("ACM service lookup", ask(2873, 0, match, nullptr, mig::Kobj::kIoMain, &ports), expected);
+  if (expected) expect("absent ACM has no port descriptor", ports.empty(), 1);
   return ports.size() == 1 ? ports[0] : 0;
 }
 
@@ -594,7 +650,7 @@ static void check_acm_transfer(const char* root) {
 static void check_acm_conflict(const char*) {
   acm_audit::enabled = acm_context_bridge::enabled = true;
   iokit::init();
-  expect("conflicting modes publish no ACM endpoint", find_acm(), 0);
+  expect("conflicting modes publish no ACM endpoint", find_acm(kNotFound), 0);
 }
 
 static uint32_t open_trace_service(const char* cls, uint32_t type = 0) {
@@ -823,6 +879,30 @@ static void check_auth_io_metadata(const char* root) {
   fclose(capture);
 }
 
+static void check_lookup_trace(const char* root) {
+  FILE* capture = capture_log(root);
+  if (!capture) return;
+  const auto query = matching_request("com_apple_driver_FairPlayIOKit", true);
+  auth_trace::start("/usr/libexec/adid", 1);
+  g_log_mask = 0;
+  expect("miss without diagnostics", ask(2880, 0, query, nullptr, mig::Kobj::kIoMain), kNotFound);
+  g_log_mask = static_cast<uint32_t>(Log::kAuthOrigin);
+  expect("miss with diagnostics", ask(2880, 0, query, nullptr, mig::Kobj::kIoMain), kNotFound);
+  expect("empty set with diagnostics", ask(2881, 0, query, nullptr, mig::Kobj::kIoMain), 0);
+  auth_trace::start("/usr/libexec/akd", 2);
+  expect("unrelated role still gets a miss", ask(2880, 0, query, nullptr, mig::Kobj::kIoMain), kNotFound);
+  const auto logs = captured_log(capture);
+  const std::string prefix = "NETFIX_IO_MATCH role=adid method=";
+  const std::string single = prefix + "2880 field=IOProviderClass service=0 tree=0 result=not-found capped=0";
+  const std::string many = prefix + "2881 field=IOProviderClass service=0 tree=0 result=empty-iterator capped=0";
+  expect("missing class status", logs.find(single) != std::string::npos, 1);
+  expect("empty collection status", logs.find(many) != std::string::npos, 1);
+  expect("trace only for enabled adid", logs.find(single) == logs.rfind(single), 1);
+  expect("no raw class in match trace", logs.find("com_apple_driver_FairPlayIOKit") == std::string::npos, 1);
+  close(kLogFd);
+  fclose(capture);
+}
+
 static void run_child(const char* label, void (*check)(const char*), const char* root) {
   fflush(stdout);
   const pid_t child = fork();
@@ -915,7 +995,9 @@ int main() {
   run_child("conflicting modes child", check_acm_conflict, root);
   run_child("auth IOKit legacy behavior child", check_auth_io_legacy, root);
   run_child("auth IOKit safe metadata child", check_auth_io_metadata, root);
-  expect("ACM absent with default OFF", find_acm(), 0);
+  expect("ACM absent with default OFF", find_acm(kNotFound), 0);
+  check_matching_contract();
+  run_child("matching diagnostic", check_lookup_trace, root);
 
   std::string payload;
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's
