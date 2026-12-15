@@ -11,7 +11,11 @@ import java.util.regex.Pattern;
  * bridge at 1fdda34 (user_net.c, frames.c) and the hosted en0 driver.
  * The service polls off the UI thread. No raw lines leave the reader. */
 final class XnuNetwork {
-    private static final Pattern DNS = Pattern.compile(", DNS: ([0-9]{1,15}) queries, ([0-9]{1,15}) answers");
+    // dns_summary() reports replies with a nonzero RCODE separately, omitting
+    // the suffix only when this count is zero. Never infer packet loss from
+    // these totals: queries and replies are counted independently.
+    private static final Pattern DNS = Pattern.compile(
+            ", DNS: ([0-9]{1,15}) queries, ([0-9]{1,15}) answers(?: \\(([0-9]{1,15}) negative\\))?\\s*$");
     private static final Pattern QUALITY = Pattern.compile("ONEIOS WIFI: en0 link quality (-2|-1|20|50|100)\\b");
     private static final String USER = "wifi: user: ";
     private final byte[] block = new byte[16384];
@@ -20,7 +24,7 @@ final class XnuNetwork {
     private long offset;
     private boolean joined, lease, unavailable;
     private int metric = -1;
-    private long queries, answers;
+    private long queries, answers, negative;
 
     String poll(File file) {
         try (RandomAccessFile in = new RandomAccessFile(file,"r")) {
@@ -28,7 +32,7 @@ final class XnuNetwork {
                 offset = used = 0;
                 joined = lease = unavailable = false;
                 metric = -1;
-                queries = answers = 0;
+                queries = answers = negative = 0;
                 Arrays.fill(line,(byte)0);
             }
             in.seek(offset);
@@ -56,8 +60,11 @@ final class XnuNetwork {
         String q = metric == -1 ? "нет данных" : metric == -2 ? "отключён" : Integer.toString(metric);
         return "ASoftware подключена\n" + (lease ? "Адрес получен по DHCP" : "Жду подтверждения DHCP")
                 + "\nКачество линии в iOS — " + q
-                + "\n\nDNS за этот запуск\nЗапросов — " + queries + " · Успешных ответов — " + answers
-                + "\n\nСтатистика DNS обновляется примерно раз в 30 секунд. Доступность сервисов Apple проверяется отдельно.";
+                + "\n\nDNS за этот запуск\nЗапросов — " + queries
+                + "\nОтветов без ошибки — " + answers
+                + "\nОтветов с кодом ошибки — " + negative
+                + "\n\nСчётчики обновляются при обмене данными примерно раз в 30 секунд. "
+                + "По ним нельзя определить, с каким сервисом возникла проблема.";
     }
 
     private void observe(String s) {
@@ -79,6 +86,7 @@ final class XnuNetwork {
                 if (dns.find()) {
                     queries = Long.parseLong(dns.group(1));
                     answers = Long.parseLong(dns.group(2));
+                    negative = dns.group(3) == null ? 0 : Long.parseLong(dns.group(3));
                 }
             }
         } else if (joined && s.contains("ONEIOS WIFI:")) {
