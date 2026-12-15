@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix XNU ARM64 host check
+on:
+  push:
+    branches: [netfix-xnu-check]
+    paths-ignore: ['**/*.md']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    if: github.repository == 'enoootina/iDroid'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - name: Fetch and verify the published rootless engine
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 180 'https://github.com/alpersamur3/asoft-ios-android/releases/download/v0.1.9.3/ASoftware-iOS-Android-0.1.9.3.apk' -o upstream.apk
+          echo '216618795eebb1a820e466852b776bda63383c2e103694988d2e5258a6764e63  upstream.apk' | sha256sum -c
+          unzip -Z1 upstream.apk | grep -E '^lib/arm64-v8a/|^assets/(helper/|setup/(phone/jobs/hosted|[^/]+\.json)|hosted/|[^/]+\.txt)' | head -180
+          unzip -p upstream.apk lib/arm64-v8a/libxnuhost.so > xnuhost
+          echo '24372a1f5dea3794e97d3d5cd7ee42a9f9ecccab3dcef9e42e25ef999ab7ccf6  xnuhost' | sha256sum -c
+          chmod 755 xnuhost
+          file xnuhost
+          readelf -d xnuhost | grep NEEDED || true
+      - name: Run actual user-mode engine capability test
+        run: |
+          ulimit -c 0
+          test "$(uname -m)" = aarch64
+          timeout 45 env -i PATH=/usr/bin:/bin ./xnuhost --selftest
+  base:
+    if: github.repository == 'enoootina/iDroid'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: 16780182559
+          run-id: 49334798714
+          github-token: ${{ github.token }}
+          path: base
+      - name: Validate guest payload
+        run: |
+          set -euo pipefail
+          f=$(find base -name NetFix-Next-675c5f2.apk -type f)
+          sha256sum "$f"
+          unzip -Z1 "$f" | grep -E '^lib/arm64|^assets/[^/]+/?$' | head -42
