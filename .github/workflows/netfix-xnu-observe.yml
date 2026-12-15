@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix XNU 0.4 read-only Settings observations
+on:
+  push:
+    branches: [netfix-xnu-diagnostics]
+    paths:
+      - '.github/workflows/netfix-xnu-observe.yml'
+      - 'experimental/xnu/observation/**'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-diagnostics'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: aa8f1b83d38f4aefaa3f81e1486b3805d0ed8fcc
+          path: build/control
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: alpersamur3/asoft-ios-android
+          ref: c6d9f02de10e47fccddaf26c2d2969dfe38102f5
+          path: build/control/build/adapter
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: 16938305513
+          run-id: 49662195314
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: build/apk
+      - name: Check observation filters and match published APK inputs
+        working-directory: build/control
+        run: bash ../../experimental/xnu/observation/observe.sh prepare
+      - name: Stage a disposable guest and match the original kernel hash
+        working-directory: build/control
+        run: bash ../../experimental/xnu/observation/observe.sh image
+      - name: Check About, Wi-Fi and the empty form without credentials
+        working-directory: build/control
+        run: bash ../../experimental/xnu/observation/observe.sh sample
+      - name: Discard the guest, frames, private output and inputs
+        if: always()
+        run: rm -rf -- build/control/build build/phone build/apk
