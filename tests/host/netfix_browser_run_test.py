@@ -62,6 +62,18 @@ class BrowserRun(unittest.TestCase):
                 probe.install_appos(work, 'tool', work/'App')
             tool.assert_not_called()
 
+    def test_settings_tap_uses_only_identified_navigation(self):
+        panel = Mock()
+        adapter = probe.SettingsNavigation(panel)
+        frame = (1170, 2532, 1, None)
+        self.assertFalse(adapter.tap((109, 208), 3))
+        panel.snapshot.return_value = (frame, True, True, 1, 3, None)
+        adapter.snapshot()
+        self.assertFalse(adapter.tap((580, 1200), 3))
+        panel.tap_unchanged.assert_not_called()
+        adapter.tap((109, 208), 3)
+        panel.tap_unchanged.assert_called_once_with(frame, 3, 109/1170, 208/2532)
+
     def test_overlay_requires_expected_drawing_fix(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

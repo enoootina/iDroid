@@ -21,6 +21,7 @@ import time
 import zipfile
 
 from netfix_browser_vision import inspect_frame
+import netfix_settings_ui
 
 spec = importlib.util.spec_from_file_location('runtime', Path(__file__).with_name('netfix-runtime-probe.py'))
 runtime = importlib.util.module_from_spec(spec)
@@ -85,13 +86,16 @@ class Panel(runtime.Panel):
         x, y = point
         if not (.36 < x < .64 and .25 < y < .79):
             return False
+        return self.tap_unchanged(frame, connection, x, y)
+
+    def tap_unchanged(self, frame, connection, x, y):
         with self.lock:
             if (not self.connected or self.on is False or self.connections != connection
                     or self.last is None or self.last[:2] != frame[:2] or self.current is None):
                 return False
             w, h = frame[:2]
-            left, right = int(w*(x-.10)), min(w, int(w*(x+.10))+1)
-            top, bottom = int(h*(y-.016)), min(h, int(h*(y+.016))+1)
+            left, right = max(0, int(w*(x-.10))), min(w, int(w*(x+.10))+1)
+            top, bottom = max(0, int(h*(y-.016))), min(h, int(h*(y+.016))+1)
             current, seen = memoryview(self.last[3]), memoryview(frame[3])
             for row in range(top, bottom):
                 area = slice(4*(row*w + left), 4*(row*w + right))
@@ -102,6 +106,29 @@ class Panel(runtime.Panel):
         time.sleep(.09)
         sock.sendall(struct.pack('<3I2f', 0x43544449, 0, 2, x, y))
         return True
+
+
+class SettingsNavigation:
+    """Match the Settings classifier to the same live image and connection."""
+
+    def __init__(self, panel):
+        self.panel = panel
+        self.frame = None
+
+    def snapshot(self):
+        snapshot = self.panel.snapshot()
+        self.frame = snapshot[0]
+        return snapshot
+
+    def tap(self, target, connection):
+        if not self.frame or self.frame[:2] != (1170, 2532):
+            return False
+        # The existing recognizer only calls this for Back, Apple Account,
+        # and Sign In Manually. It stops before interacting with the form.
+        x, y = target
+        if not (0 < x < 1170 and (target == (109, 208) or 350 < y < 830 or 1460 < y < 2250)):
+            return False
+        return self.panel.tap_unchanged(self.frame, connection, x/1170, y/2532)
 
 
 def navigate(fifo, name):
@@ -186,6 +213,14 @@ def check_alive(proc, panel):
         raise RuntimeError('panel protocol error')
 
 
+def is_form(name, visual, tapped):
+    if not visual.field:
+        return False
+    if name == 'icloud':
+        return tapped or visual.icloud
+    return name == 'account' and visual.account
+
+
 def step(name, seconds, work, proc, panel, server):
     with server.lock:
         start_counts = server.events.copy()
@@ -228,10 +263,15 @@ def step(name, seconds, work, proc, panel, server):
                     record('navigation', page=name, sec=int(time.monotonic()-start), action='OPEN_FORM')
                 else:
                     rejected += 1
-            if visual.field and ((name == 'icloud' and (tapped or visual.icloud))
-                                 or (name == 'account' and visual.account)):
-                form = True
-                break
+            if is_form(name, visual, tapped):
+                # Require the prompt to remain on this display, not merely
+                # flash up during an animation or a transient redirect.
+                time.sleep(2)
+                current, power, live, _, channel, _ = panel.snapshot()
+                if (current and live and power is not False and channel == connection
+                        and is_form(name, inspect_frame(current), tapped)):
+                    form = True
+                    break
         if name == 'control':
             with server.lock:
                 events = server.events - start_counts
@@ -283,15 +323,15 @@ def observe(work, source, layout):
             time.sleep(6)
             control = step('control', 90, work, proc, panel, server)
             cloud = step('icloud', 130, work, proc, panel, server)
+            # Reopen the local control first so a preceding iCloud field
+            # can never qualify as a newly loaded Apple Account page.
             direct = 'SKIPPED'
-            if not cloud:
-                # A second local page establishes the transition so the preceding
-                # site's content cannot be counted for the other destination.
-                if step('control', 50, work, proc, panel, server):
-                    direct = int(step('account', 115, work, proc, panel, server))
+            if step('control', 50, work, proc, panel, server):
+                direct = int(step('account', 115, work, proc, panel, server))
+            native = netfix_settings_ui.reach_form(runtime, SettingsNavigation(panel), kernel, work)
             record('summary', layout=layout, interactive=int(control), icloud_field=int(cloud),
-                   account_field=direct, signin='NOT_RUN')
-            return 0 if control and cloud else 1
+                   account_field=direct, settings_field=int(native), signin='NOT_RUN')
+            return 0 if control and cloud and direct == 1 and native else 1
         finally:
             panel.stop_event.set()
             if proc is not None:

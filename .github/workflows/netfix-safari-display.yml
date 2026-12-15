@@ -8,6 +8,11 @@ on:
       - scripts/netfix_browser*.py
       - tests/host/netfix_browser*_test.py
   workflow_dispatch:
+    inputs:
+      include_appos:
+        description: Compare against a second clean root with the optional AppOS image
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,20 +22,45 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SOURCE_SHA: 603b0625b175e6ad2b0927c94fb1706374880147
+  # Fixed beta 0.8-173. Digests refer to the unmodified public APK
+  # and its lib/arm64-v8a/libikernel.so, not a moving release URL.
+  SOURCE_SHA: 46e3bc2528bbeba11e3b49231c7bc1c7a4ced08a
+  APK_SHA: d982bcd78b5b423dcd79671dc95a3c67fddd7421f9ac90c3d5f7259ade8c645b
+  KERNEL_SHA: f9437e8a98f11265aff42a683a9cd05890f2b82f3a244f2e604e38f62f28cdb2
 
 jobs:
   kernel:
     if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-browser-compat'
     runs-on: ubuntu-24.04
     timeout-minutes: 18
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
           repository: tiann/iDroid
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
-      - name: Build the matching Android kernel
+      - name: Fetch the public beta built by upstream
+        id: beta
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: tiann/iDroid
+          run-id: 49516380398
+          name: iDroid-46e3bc2
+          path: candidate
+      - name: Extract the exact kernel from the verified APK
+        if: steps.beta.outcome == 'success'
+        run: |
+          set -euo pipefail
+          echo "$APK_SHA  candidate/iDroid-46e3bc2.apk" | sha256sum -c -
+          mkdir -p build/android
+          unzip -p candidate/iDroid-46e3bc2.apk lib/arm64-v8a/libikernel.so > build/android/ikernel
+      - name: Rebuild locally when the public artifact is no longer available
+        if: steps.beta.outcome != 'success'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -39,6 +69,10 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null || test -d "$ANDROID_NDK"
           fi
           scripts/build.sh
+      - name: Require exact binary equality with the beta
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "$KERNEL_SHA  build/android/ikernel" | sha256sum -c -
       - uses: actions/upload-artifact@v7
         with:
           name: display-kernel
@@ -95,11 +129,11 @@ jobs:
   browser:
     needs: [kernel, guest-build]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 38
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        layout: [stock, appos]
+        layout: ${{ fromJSON(inputs.include_appos && '["stock","appos"]' || '["stock"]') }}
     env:
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/local
@@ -135,6 +169,7 @@ jobs:
           test "$(uname -m)" = aarch64
           mkdir -p "$IDROID_LOCAL_DIR"
           test "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40
+          echo "$KERNEL_SHA  source/build/android/ikernel" | sha256sum -c -
           chmod 755 source/build/android/ikernel source/build/guest/*
           sudo apt-get -q update
           sudo apt-get -qy install --no-install-recommends tesseract-ocr tesseract-ocr-eng python3-pil fonts-dejavu-core
@@ -156,8 +191,8 @@ jobs:
             < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -32
           /usr/bin/python3 -Bu harness/scripts/netfix_browser_run.py prepare ${{ matrix.layout }}
           rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
-      - name: Check Safari content and stop at an empty form
-        timeout-minutes: 13
+      - name: Verify form visibility in Safari and Settings without entering data
+        timeout-minutes: 16
         run: |
           ulimit -c 0
           /usr/bin/python3 -Bu harness/scripts/netfix_browser_run.py observe ${{ matrix.layout }}

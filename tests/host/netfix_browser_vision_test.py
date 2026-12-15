@@ -55,6 +55,12 @@ class BrowserVision(unittest.TestCase):
         self.assertFalse(state.field)
         self.assertIsNone(state.button)
 
+    def test_help_link_is_not_a_placeholder(self):
+        state = self.panel((420, 'iCloud'), (600, 'Update email and phone settings'))
+        self.assertTrue(state.icloud)
+        self.assertFalse(state.placeholder)
+        self.assertFalse(state.field)
+
     def test_labels(self):
         self.assertEqual(self.panel((380, 'Apple Account'), (630, 'Email or Phone Number'),
                                     (820, 'Sign In')), Evidence(account=True, field=True, placeholder=True))

@@ -82,7 +82,10 @@ def inspect_frame(frame):
         for line in lines:
             words = [item[0] for item in line]
             account |= b'appleaccount' in words or (b'apple' in words and b'account' in words)
-            placeholder |= b'email' in words and b'phone' in words and len(words) <= 6
+            # A support link mentioning both labels is not a field prompt.
+            placeholder |= words in ([b'email', b'or', b'phone', b'number'],
+                                    [b'email', b'or', b'phone'],
+                                    [b'email', b'address', b'or', b'phone', b'number'])
             if words in ([b'sign', b'in'], [b'signin']):
                 x = sum(item[1] for item in line) / len(line)
                 y = sum(item[2] for item in line) / len(line)
