@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
         if (poll(p,2,10000) < 0) return 6;
         struct xhd_rect damage = {0};
         if (p[0].revents && xhd_drain(fd,&f,&damage)<0) return 7;
+        if (damage.w && damage.h) events++;
         if (!p[1].revents) continue;
         char next;
         if (read(STDIN_FILENO,&next,1) != 1 || next!='F') break;
@@ -55,6 +56,7 @@ int main(int argc, char **argv) {
         }
         fflush(stdout);
     }
+    fprintf(stderr,"XNU_FRAME total_flush_batches=%d\n",events);
     xhd_frame_close(&f);
     close(fd);
     return 0;

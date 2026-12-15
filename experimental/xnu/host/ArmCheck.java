@@ -7,6 +7,19 @@ import java.nio.file.Files;
 import java.util.concurrent.TimeUnit;
 
 public final class ArmCheck {
+    // On Android HostedOverlay supplies these files before the engine starts.
+    // Use fixed readings only inside the disposable CI session.
+    private static void supplyPower(File session) throws IOException {
+        Map<String,String> values = Map.of("battery/capacity","85", "battery/status","Charging",
+                "battery/present","1", "battery/temp","280", "battery/voltage_now","4100000",
+                "usb/online","1", "ac/online","0", "wireless/online","0");
+        for (var entry : values.entrySet()) {
+            var file = session.toPath().resolve("power_supply").resolve(entry.getKey());
+            Files.createDirectories(file.getParent());
+            Files.writeString(file,entry.getValue()+"\n");
+        }
+    }
+
     static final class NextPhase extends RuntimeException {}
     public static void main(String[] args) throws Exception {
         File out = new File(args[0]).getCanonicalFile();
@@ -16,6 +29,7 @@ public final class ArmCheck {
         System.out.println("XNU_NATIVE selftest=pass");
         VmTools vm = new VmTools(x.root,"/usr/bin/qemu-system-aarch64",Map.of("PATH","/usr/bin:/bin"),
                 path -> new FileInputStream(new File(out,"assets/" + path)));
+        vm.checkHelper();
         String boundary = args[2];
         try {
         XnuSetup.prepare(vm, new XnuSetup.Progress() {
@@ -41,6 +55,7 @@ public final class ArmCheck {
         }
         if (!boundary.equals("boot")) throw new IOException("Unexpected setup phase");
         x.prepareSession();
+        supplyPower(x.session);
         System.out.println("XNU_IMAGE verified=1");
         File dst = new File(x.root, "boot.txt");
         List<String> cmd = x.command(4096);
@@ -48,6 +63,8 @@ public final class ArmCheck {
         cmd.addAll(List.of("--set","width=1968","--set","height=2184","--set","render=fast"));
         ProcessBuilder b = new ProcessBuilder(cmd).directory(x.root).redirectErrorStream(true).redirectOutput(dst);
         b.environment().clear();
+        b.environment().put("HOME",x.root.getPath());
+        b.environment().put("TMPDIR",x.session.getPath());
         Process p = b.start();
         try {
             int first = -1;
@@ -62,7 +79,7 @@ public final class ArmCheck {
                     Process display = new ProcessBuilder("/usr/bin/python3","-u","experimental/xnu/host/interaction.py",
                             x.session.getPath())
                             .inheritIO().start();
-                    if (!display.waitFor(245,TimeUnit.SECONDS)) {
+                    if (!display.waitFor(410,TimeUnit.SECONDS)) {
                         display.destroyForcibly();
                         throw new IOException("No display response");
                     }

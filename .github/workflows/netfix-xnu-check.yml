@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   native:
     if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-check'
@@ -24,11 +25,22 @@ jobs:
           ref: c6d9f02de10e47fccddaf26c2d2969dfe38102f5
           path: build/adapter
           persist-credentials: false
-      - name: Fetch and verify the published rootless engine
+      - uses: actions/download-artifact@v8
+        with:
+          name: NetFix-XNU
+          run-id: 49623748177
+          github-token: ${{ github.token }}
+          path: build/release
+      - name: Verify the adapter and run the actual engine from NetFix XNU 0.2
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 --max-time 180 'https://github.com/alpersamur3/asoft-ios-android/releases/download/v0.1.9.3/ASoftware-iOS-Android-0.1.9.3.apk' -o build/engine.apk
           python3 experimental/xnu/stage.py build/adapter build/engine.apk build/check host
+          echo '84305ad2ebcc29626fd513454314249fd5eeda49e8ed28fb50502885183ca11f  build/release/NetFix-XNU.apk' | sha256sum -c
+          unzip -p build/release/NetFix-XNU.apk lib/arm64-v8a/libxnuhost.so > build/packaged
+          cmp build/packaged build/check/lib/arm64-v8a/libxnuhost.so
+          install -m755 build/packaged build/check/lib/arm64-v8a/libxnuhost.so
+          python3 -B experimental/xnu/host/test_settings_form.py > /dev/null
           test "$(uname -m)" = aarch64
           df -h .
       - name: Install system emulator for the two image preparation tasks
@@ -61,7 +73,7 @@ jobs:
       - name: Build XNU kernel collection and check its manifest
         timeout-minutes: 14
         run: bash experimental/xnu/host/run.sh manifest
-      - name: Require Fold frame, Settings and a return Home on a fresh guest
+      - name: Require Fold frame, empty Settings form and a return Home
         timeout-minutes: 11
         run: bash experimental/xnu/host/run.sh boot
       - name: Discard guest and diagnostic files

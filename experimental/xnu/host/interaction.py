@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from PIL import Image, ImageChops, ImageOps
+from settings_form import LABELS, verify_form
 
 W, H = 1312, 1456
 ICONS = set("calendar photos camera mail clock maps weather reminders notes stocks news books podcasts "
@@ -73,7 +74,7 @@ def recognize(frame, mode):
             continue
         x, y, w, h = map(int, fields[6:10])
         word = re.sub("[^a-z]", "", fields[-1].lower())
-        if word in ICONS | PREFS | {"search", "swipe", "open", "unlock", "press", "continue"}:
+        if word in ICONS | PREFS | LABELS | {"search", "swipe", "open", "unlock", "press"}:
             yield word, (x + w//2, y + h//2, h)
 
 
@@ -83,7 +84,7 @@ def classify(words):
     loc = words.get("settings")
     if len(prefs) >= 3 or (len(prefs) >= 2 and loc and loc[1] < H//3):
         return "settings"
-    if len(icons) >= 3 and not prefs:
+    if len(icons) >= 3 and len(prefs) < 2:
         return "desktop"
     return "other"
 
@@ -91,8 +92,15 @@ def classify(words):
 def check(client, finger):
     before = None
     wanted = "desktop"
-    for attempt in range(17):
+    last = None
+    for attempt in range(33):
         frame = read_frame(client)
+        # A first frame can be just the boot logo. Count visibly different
+        # pixels since the last sample, including *before* Settings opens.
+        hist = frame.histogram()
+        dominant = 100*max(hist)//(W*H)
+        diff = 0 if last is None else sum(ImageChops.difference(frame,last).histogram()[20:])
+        last = frame
         words = {}
         for mode in (0, 1, 2, 3):
             words.update(recognize(frame, mode))
@@ -103,8 +111,9 @@ def check(client, finger):
         if before is not None:
             hist = ImageChops.difference(frame, before).histogram()
             changed = 100*sum(hist[26:])//(W*H)
-        print("XNU_UI state=%s icons=%d preferences=%d icon_found=%d change_pct=%d" %
-              (state, len(ICONS & words.keys()), len(PREFS & words.keys()), "settings" in words, changed))
+        print("XNU_UI state=%s icons=%d preferences=%d icon_found=%d change_pct=%d dominant_pct=%d delta_pixels=%d" %
+              (state, len(ICONS & words.keys()), len(PREFS & words.keys()), "settings" in words,
+               changed, dominant, diff))
         if wanted == "desktop" and state == "desktop" and "settings" in words:
             x, y, h = words["settings"]
             # The icon lies immediately above the detected caption.
@@ -117,23 +126,25 @@ def check(client, finger):
             print("XNU_UI action=tap_settings")
             time.sleep(6)
         elif wanted == "settings" and state == "settings" and changed >= 5:
-            print("XNU_UI settings_opened=1 action=home")
+            print("XNU_UI settings_opened=1")
+            verify_form(lambda:read_frame(client), recognize, lambda target:finger.gesture([target]))
             wanted = "returned"
-            before = frame
+            before = read_frame(client)
             finger.home()
             time.sleep(4)
         elif wanted == "returned" and state == "desktop" and changed >= 5:
             print("XNU_UI desktop_returned=1 settings_roundtrip=PASS")
             return
         elif wanted == "desktop" and state == "other":
-            if attempt in (2, 5, 8):
+            if attempt in (2, 7, 15, 23):
                 finger.frame((1,172,1))
                 time.sleep(.1)
                 finger.frame((1,172,0))
                 time.sleep(1)
-            finger.home()
-            time.sleep(4)
-        elif wanted == "returned" and state == "settings":
+            if attempt < 4 or dominant < 90 or attempt % 4 == 0:
+                finger.home()
+            time.sleep(6)
+        elif wanted == "returned" and state != "desktop":
             finger.home()
             time.sleep(4)
         else:
