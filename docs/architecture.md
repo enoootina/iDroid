@@ -215,12 +215,22 @@ If the active source is absent (for example on a stacked 464XLAT link), the kern
 queries Linux for that address and its route. A directly connected default route
 identifies the link itself and has no IPv4 gateway.
 
-The initial `en0` link quality comes from `SIOCGIFLINKQUALITYMETRIC`. A
-`PF_SYSTEM / SYSPROTO_EVENT` socket subscribed to matching network events receives
-`KEV_DL_LINK_QUALITY_METRIC_CHANGED` datagrams when the IPv4 source becomes available
-or disappears. This uses the same sampling and network file watch as NECP. It reports
-route availability, not measured radio strength or an authenticated connection. The
-event sequence is local to that queue. Only link-quality events are implemented.
+The `en0` quality metric, interface state and kernel events share the same source.
+Without an IPv4 source the link is off (-2). The active Android default Wi-Fi
+network can attach a signal class to the last word of each matching 16-byte
+`network-v4` record. A zero word still means no default route and one is the
+legacy default. A tagged default is 0x4c510000 OR the Darwin metric in network
+byte order. No SSID, BSSID or RSSI goes to the guest. The thresholds follow
+OnePlus Pad 2 Pro macOS commits 9b89bd75 and 5fb5c66f. Wi-Fi at or above
+-75 dBm is good (100), down to -82 is poor (50), and weaker is minimally viable
+(20). A routed link with no usable reading keeps the previous good default.
+VPNs and cellular data do not inherit an underlying Wi-Fi signal estimate.
+Quality describes link availability and cannot establish Internet or sign-in success.
+
+`SIOCGIFINTERFACESTATE` supplies only quality and availability. Matching
+`PF_SYSTEM / SYSPROTO_EVENT` subscribers receive a link quality change once
+per class transition, including transitions with a stable IP. Only a source
+or route change wakes NECP path readers. The event sequence is per queue.
 
 Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
 the app's network access:

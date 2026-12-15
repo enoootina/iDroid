@@ -3,11 +3,11 @@
 # Diagnostic kernel only. This workflow neither builds an APK nor reports a
 # successful sign-in. Both ACM modes remain off unless explicitly enabled by
 # the isolated native-runtime harness. Empty-context responses are experimental.
-name: NetFix IOKit lab provider (no protected operations)
+name: NetFix Android link and stock Settings dependencies
 
 on:
   push:
-    branches: [netfix-settings-provider]
+    branches: [netfix-settings-oneplus]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   fwprep:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-provider'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-oneplus'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -40,7 +40,7 @@ jobs:
           go test -count=1 -run '^Test(HSAProvider|NetFixSettings|NetFixVolume)' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
           go test -count=1 ./...
   build:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-provider'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-oneplus'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -57,6 +57,19 @@ jobs:
           test -f "$NDK/build/cmake/android.toolchain.cmake"
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
           command -v ninja >/dev/null
+      - name: Compile Android panel and check Wi-Fi handover bands
+        run: |
+          set -euo pipefail
+          mkdir -p build/host/java build/host/gen
+          JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          if ! test -f "$JAR"; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"
+          fi
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT/aapt2" compile --dir app/res -o build/host/res.zip
+          "$BT/aapt2" link -I "$JAR" --manifest app/AndroidManifest.xml --java build/host/gen -o build/host/base.apk build/host/res.zip
+          javac --release 8 -Xlint:-options -cp "$JAR" -d build/host/java $(find app/src build/host/gen -name '*.java') tests/host/LinkQualityTest.java
+          java -cp build/host/java dev.idroid.panel.LinkQualityTest
       - name: ACM audit metadata and rejected inputs
         run: |
           set -euo pipefail
@@ -98,6 +111,8 @@ jobs:
             kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp kernel/acm_context.cpp -o build/host/iokittest
           "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
             tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
+          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+            tests/host/network_link_test.cpp kernel/bsd_if.cpp kernel/darwin.cpp -o build/host/network-link-test
       - name: Build ARM64 empty-context core and bridge tests
         run: |
           set -euo pipefail
@@ -130,6 +145,7 @@ jobs:
             build/host/acm-audit-test
             build/host/iokittest
             build/host/socktest
+            build/host/network-link-test
             build/host/acm_context-test
             build/host/acm_context_bridge-test
           if-no-files-found: error
@@ -154,4 +170,6 @@ jobs:
           timeout 90 build/host/iokittest | tee /tmp/iokit-checks.log
           grep -q '^ok   lab read-only: 0x1' /tmp/iokit-checks.log
           grep -q '^ok   lab enumeration: 0x1' /tmp/iokit-checks.log
+          chmod 755 build/host/network-link-test
+          timeout 25 build/host/network-link-test
           timeout 45 build/host/socktest

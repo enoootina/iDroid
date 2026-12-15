@@ -30,6 +30,7 @@ inline const char* role_for_path(std::string_view p) {
     {"securityd", "securityd"}, {"trustd", "trustd"},
     {"nsurlsessiond", "nsurlsessiond"}, {"cdpd", "cdpd"},
     {"apsd", "apsd"}, {"cloudd", "cloudd"}, {"adid", "adid"},
+    {"fairplayd.H2", "media"}, {"fairplayd", "media"},
     {"ctkd", "ctkd"}, {"coreauthd", "coreauthd"},
     {"mobileactivationd", "mobileactivationd"},
     {"followupd", "followupd"}, {"devicecheckd", "devicecheckd"}, {"imagent", "imagent"},

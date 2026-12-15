@@ -301,7 +301,7 @@ func TestNetFixSettingsMigration(t *testing.T) {
 
 func TestNetFixSettingsStartup(t *testing.T) {
 	jobs := settingsAccountJobs()
-	for _, name := range []string{"apsd", "ctkd", "adid"} {
+	for _, name := range []string{"apsd", "ctkd", "adid", "fairplayd.H2"} {
 		label := "com.apple." + name
 		jobs[name] = map[string]any{
 			"Label":            label,
@@ -315,7 +315,7 @@ func TestNetFixSettingsStartup(t *testing.T) {
 	root, cache, stamp, overrides := settingsAccountRoot(t, "iPhone OS", jobs)
 	original := settingsAccountBytes(t, cache+".orig")
 	var baseline, disabled []byte
-	for n, profile := range []string{"", "push", "providers", "providers", "push", ""} {
+	for n, profile := range []string{"", "push", "push-media", "push-media", "providers", "push", ""} {
 		if err := jobCmd([]string{"-root", root, "-settings-startup", profile}); err != nil {
 			t.Fatal(err)
 		}
@@ -333,14 +333,46 @@ func TestNetFixSettingsStartup(t *testing.T) {
 			}
 		}
 		for _, name := range []string{"apsd", "ctkd", "adid"} {
-			if profile == "push" && name == "apsd" || profile == "providers" && name != "apsd" {
+			if (profile == "push" || profile == "push-media") && name == "apsd" || profile == "providers" && name != "apsd" {
 				expected["LaunchDaemons"].(map[string]any)[name] = jobs[name]
+			}
+		}
+		if profile == "push-media" {
+			delete(flags, mediaJob)
+			expected["LaunchDaemons"].(map[string]any)["fairplayd.H2"] = map[string]any{
+				"Label":            mediaJob,
+				"MachServices":     map[string]any{mediaJob + ".service": true},
+				"ProgramArguments": []any{"/example/fairplayd.H2"},
 			}
 		}
 		if !reflect.DeepEqual(expected, actual) || !reflect.DeepEqual(flags, flagsNow) ||
 			!bytes.Equal(original, settingsAccountBytes(t, cache+".orig")) ||
 			(profile == "") != (string(settingsAccountBytes(t, stamp)) == launchdPruneVersion) {
 			t.Fatalf("unexpected startup changes at step %d", n)
+		}
+	}
+}
+
+func TestNetFixSettingsMediaReject(t *testing.T) {
+	for _, mode := range []string{"missing", "ambiguous", "disabled", "inactive"} {
+		jobs := settingsAccountJobs()
+		jobs["push"] = map[string]any{"Label": "com.apple.apsd", "MachServices": map[string]any{"example.push": true}}
+		media := map[string]any{"Label": mediaJob, "MachServices": map[string]any{"example.media": mode != "inactive"}}
+		if mode != "missing" {
+			jobs["media"] = media
+		}
+		if mode == "ambiguous" {
+			jobs["second"] = media
+		}
+		if mode == "disabled" {
+			media["Disabled"] = true
+		}
+		root, cache, _, overrides := settingsAccountRoot(t, "iPhone OS", jobs)
+		before := settingsAccountBytes(t, overrides)
+		prior := settingsAccountBytes(t, cache)
+		if err := jobCmd([]string{"-root", root, "-settings-startup", "push-media"}); err == nil ||
+			!bytes.Equal(before, settingsAccountBytes(t, overrides)) || !bytes.Equal(prior, settingsAccountBytes(t, cache)) {
+			t.Fatalf("unsafe media job admitted or modified overrides: %s", mode)
 		}
 	}
 }

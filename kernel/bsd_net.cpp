@@ -35,6 +35,7 @@
 #include "gen/trap_names.inc"
 #include "kevent.h"
 #include "log.h"
+#include "network_link.h"
 #include "torch.h"
 #include "memobj.h"
 #include "path.h"
@@ -1146,7 +1147,7 @@ struct LinkState {
   EventFilter filter;
   uint32_t sequence = 0;
   std::atomic<bool> listening{false};
-  bool up = false;
+  int32_t quality = -2;
 };
 struct LinkDescriptor : NetworkDescriptor<LinkState> {
   int sender = -1;
@@ -1382,17 +1383,21 @@ void refresh_route() {
   // Adapted from tiann/iDroid commit 38f7bd92362ca65d290ab869632f10c5fc88aa86 (GPL-3.0-or-later).
   const uint32_t source = net_ipv4_source();
   const bool up = source != 0;
+  int32_t quality = 0;  // unobserved, distinct from every published class
   for (auto& desc : g_links) {
     auto& link = *desc.state;
+    if (!link.listening || desc.sender < 0) continue;
+    if (quality == 0) quality = network_link::quality(source);
     shm::Hold hold(link.lock);
-    if (!link.listening || link.up == up || desc.sender < 0) continue;
+    if (!link.listening || link.quality == quality) continue;
     QualityEvent event;
     event.sequence = link.sequence + 1;
-    event.quality = up ? 100 : -2;  // same source as SIOCGIFLINKQUALITYMETRIC
+    event.quality = quality;
     // Keep the pending transition for the next sample on a full socket.
     if (send(desc.sender, &event, sizeof event, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof event) {
       link.sequence = event.sequence;
-      link.up = up;
+      link.quality = quality;
+      ILOG(kLinkStatus, "NETFIX_EVENT transition=%s", network_link::category(quality));
     }
   }
   for (auto& desc : g_necp) {
@@ -1780,8 +1785,8 @@ Sys net_event_ioctl(int fd, uint32_t cmd, uint64_t arg) {
     // Initial value comes from the ioctl. Never replay a stale transition
     // when joining or changing a filter that did not match network events.
     if (next.matches_link() && !state.listening) {
-      state.up = net_ipv4_source() != 0;
-      ILOG(kLinkStatus, "NETFIX_EVENT subscribed=1 initial=%s", state.up ? "good" : "off");
+      state.quality = network_link::quality(net_ipv4_source());
+      ILOG(kLinkStatus, "NETFIX_EVENT subscribed=1 initial=%s", network_link::category(state.quality));
     }
     state.filter = next;
     state.listening = next.matches_link();

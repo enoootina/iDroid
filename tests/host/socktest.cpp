@@ -168,11 +168,14 @@ static bool readable(int fd, int ms = 0) {
 
 // Publish the same rename as Android's NetworkLink. Stand in for epoll_main
 // by dispatching the actual inotify event; no guest NECP call is involved.
-static bool publish_route(bool up, uint32_t source = htonl(0x0a000001)) {
+static bool publish_route(bool up, uint32_t source = htonl(0x0a000001),
+                          uint32_t flags = 0, uint32_t stored_source = 0) {
   std::string file = test_root + "/../network-v4";
   std::string tmp = file + ".tmp";
   int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd < 0) return false;
+  uint32_t row[] = {stored_source ? stored_source : source, htonl(0xffffff00), 0, htonl(flags)};
+  if (flags && write(fd, row, sizeof row) != sizeof row) { close(fd); return false; }
   close(fd);
   route_addr = up ? source : 0;
   if (rename(tmp.c_str(), file.c_str())) return false;
@@ -236,6 +239,18 @@ static void link_monitor() {
   check("periodic correction reaches both queues", receive(second, 2, 100) && receive(alias, 5, 100));
   trap::necp_route_tick();
   check("steady link has no duplicates", !readable(alias) && !readable(second));
+  auto wifi = [&](uint32_t flags, uint32_t other = 0) {
+    return publish_route(true, htonl(0x0a000003), flags, other);
+  };
+  check("poor Wi-Fi with unchanged IP", wifi(0x4c510032) &&
+        receive(alias, 6, 50) && receive(second, 3, 50));
+  check("same Wi-Fi band has no duplicates", wifi(0x4c510032) && !readable(alias) && !readable(second));
+  check("minimal Wi-Fi is not down", wifi(0x4c510014) &&
+        receive(alias, 7, 20) && receive(second, 4, 20));
+  check("old source cannot lower handover quality", wifi(0x4c510014, htonl(0x0a000002)) &&
+        receive(alias, 8, 100) && receive(second, 5, 100));
+  check("legacy and invalid quality never abort TCP", wifi(1) && wifi(0x4c51000a) &&
+        wifi(0x4c510064) && !readable(alias) && !readable(second));
   trap::necp_before_fork();
   pid_t child = fork();
   trap::necp_after_fork();
@@ -250,7 +265,7 @@ static void link_monitor() {
   route_addr = 0;
   trap::necp_route_tick();
   check("fork shares event state and queue", waited && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-        receive(second, 3, -2) && receive(alias, 6, -2));
+        receive(second, 6, -2) && receive(alias, 9, -2));
   int watch = route_source;
   release(second);
   release(alias);

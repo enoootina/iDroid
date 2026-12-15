@@ -22,6 +22,7 @@ const launchdPruneVersion = "p1-2-v12-netfix-search-owner12\n"
 const netFixIndexService = "com.apple.spotlight.IndexAgent"
 const netFixHSAService = "com.apple.hsa-authentication-server"
 const netFixHSAJob = "com.apple.imagent"
+const mediaJob = "com.apple.fairplayd.H2"
 
 // Retain the actual firmware job only when it uniquely owns this service
 // and its label is itself unique. Never move an endpoint between jobs.
@@ -131,9 +132,17 @@ func originalNetFixOwners(root string) (string, []string, error) {
 }
 
 func disableRootDaemons(root, dir string) error {
+	return disableProfileDaemons(root, dir, "")
+}
+
+func disableProfileDaemons(root, dir, startup string) error {
 	index, owners, err := originalNetFixOwners(root)
 	if err != nil {
 		return err
+	}
+	if startup == "push-media" {
+		// jobCmd already checked this disposable phone's original definitions.
+		owners = append(owners, mediaJob)
 	}
 	return disableDaemons(dir, isWatch(root), append(owners, index)...)
 }
@@ -150,7 +159,7 @@ func disableRootDaemons(root, dir string) error {
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
 	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
-	"com.apple.fairplayd.H2",
+	mediaJob,
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -567,14 +576,16 @@ func pruneLaunchdCache(root string) error {
 	return pruneLaunchdCacheProfile(root, false, "")
 }
 
-// These jobs are already present in the phone cache. Compare the original
-// activation policy with the default on-demand policy, without creating an
-// endpoint, modifying access checks or copying a job from a different root.
+// Compare firmware activation policies on disposable roots. Only push-media
+// also retains an otherwise pruned firmware job, on demand. No new endpoint,
+// executable, access policy or special response is created.
 func startupJobs(doc map[string]any, profile string) (map[string]bool, error) {
 	var labels []string
 	switch profile {
 	case "push":
 		labels = []string{"com.apple.apsd"}
+	case "push-media":
+		labels = []string{"com.apple.apsd", mediaJob}
 	case "providers":
 		labels = []string{"com.apple.adid", "com.apple.ctkd"}
 	default:
@@ -607,7 +618,8 @@ func startupJobs(doc map[string]any, profile string) (map[string]bool, error) {
 		if !active {
 			return nil, fmt.Errorf("no active service for %s", label)
 		}
-		selected[label] = true
+		// Presence selects the job. A false value defers eager activation.
+		selected[label] = label != mediaJob
 	}
 	return selected, nil
 }
@@ -787,6 +799,9 @@ func pruneLaunchdWithStartup(doc map[string]any, watch bool, preserved map[strin
 			for _, label := range netFixSettingsOwners(doc) {
 				delete(disabled, label)
 			}
+			if eager, selected := preserved[mediaJob]; selected && !eager {
+				delete(disabled, mediaJob)
+			}
 		}
 		for key, rawJob := range lds {
 			job, ok := rawJob.(map[string]any)
@@ -905,7 +920,7 @@ func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	accountOnDemand := fl.Bool("account-on-demand", false, "compare phone account job activation on a disposable root")
-	startup := fl.String("settings-startup", "", "retain original push or providers activation on a disposable phone root")
+	startup := fl.String("settings-startup", "", "compare push, providers or push-media on a disposable phone root")
 	recoverPoster := fl.Bool("recover-poster", false, "back up invalid poster state after a confirmed crash loop")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
@@ -931,7 +946,7 @@ func jobCmd(args []string) error {
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
-	if err := disableRootDaemons(*root, filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")); err != nil {
+	if err := disableProfileDaemons(*root, filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), *startup); err != nil {
 		return err
 	}
 	if err := pruneLaunchdCacheProfile(*root, *accountOnDemand, *startup); err != nil {
