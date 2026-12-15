@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix Settings original service activation and link status
+name: NetFix Settings with en0 event delivery
 
 on:
   push:
@@ -29,18 +29,18 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: '027fe3bde02da895301536e813f515f0160110e9'
-  ACM_KERNEL_ARTIFACT_ID: '16887262935'
-  ACM_KERNEL_RUN_ID: '49556515301'
-  ACM_KERNEL_ZIP_SHA256: '81e9fb9d963c74b5bfd214f96e8055d1b2207d4b6c26534ece5860bf7392f664'
+  PRODUCTION_SHA: '6d37f0e1680c52a12aa5f9ffd871b292c326c34d'
+  ACM_KERNEL_ARTIFACT_ID: '16887048470'
+  ACM_KERNEL_RUN_ID: '49558444308'
+  ACM_KERNEL_ZIP_SHA256: 'f55ba432b9ba0dc0ee9070fa4eada8c083af9606daf9646f92bc9a56306a3d50'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ZIP_SIZE: '8086433'
-  ACM_KERNEL_SHA256: 'c89f6f58cc950e7704dbdfd306f647a02fec4ba7297e4deafe8492ecacee0b09'
+  ACM_KERNEL_ZIP_SIZE: '9793111'
+  ACM_KERNEL_SHA256: '2f4aa1c5a1cf17e3bea44aafa9b9a1c249db18f65c68901b91e9202c40d88f0e'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
@@ -50,8 +50,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Observe all three samples for the same interval after opening Settings.
-        startup: [control, push, providers]
+        # Observe both samples for the same interval after opening Settings.
+        startup: [control, push]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:

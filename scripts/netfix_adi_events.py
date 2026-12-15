@@ -4,6 +4,9 @@ import re
 from threading import Lock
 
 
+# Read-only state queries only. Count calls, never arguments or return data.
+_STATE_READ = re.compile(rb"IOConnectCall AppleKeyStore type [0-9]{1,10} selector (7|17|35) "
+                         rb"\(in [0-9]+/[0-9]+, out [0-9]+/[0-9]+/[0-9]+\)")
 _LINK = re.compile(
     rb"NETFIX_LINK query=(quality|state) result=(good|off|fault|unhandled) "
     rb"role=(push|account|other) capped=([01])"
@@ -114,7 +117,8 @@ _OUTCOMES = (
       for relation in ("same", "different", "unknown")),
 )
 _FIELDS = frozenset((
-    "link_capped", "link_invalid",
+    "link_capped", "link_invalid", "subscriber_good", "subscriber_off",
+    "state_read_7", "state_read_17", "state_read_35",
     *("link_" + role + "_" + outcome for role in ("push", "account", "other")
       for outcome in ("good", "off", "fault", "unhandled")),
     *("settings_" + alias + "_" + suffix for alias in SETTINGS_SERVICES
@@ -163,6 +167,18 @@ class Events:
 
     def _consume(self, line):
         counts = self._counts
+        if line.startswith(b"NETFIX_EVENT "):
+            if line == b"NETFIX_EVENT subscribed=1 initial=good":
+                counts["subscriber_good"] += 1
+            elif line == b"NETFIX_EVENT subscribed=1 initial=off":
+                counts["subscriber_off"] += 1
+            else:
+                counts["link_invalid"] += 1
+            return
+        if line.startswith(b"IOConnectCall AppleKeyStore "):
+            if read := _STATE_READ.fullmatch(line):
+                counts["state_read_" + read[1].decode("ascii")] += 1
+            return
         if line.startswith(b"NETFIX_LINK "):
             m = _LINK.fullmatch(line)
             if not m or (m[1] == b"state") != (m[2] == b"unhandled"):

@@ -52,7 +52,9 @@ if runtime_kind == 'acm-empty-context-experiment':
                       'tools/fwprep/launchd.go', 'tools/fwprep/netfix_hsa_test.go'}
 reviewed_tree = 'a0a207f05456b142dc811b891b1b4da48e108d81'
 link_build = '027fe3bde02da895301536e813f515f0160110e9'
+event_build = '6d37f0e1680c52a12aa5f9ffd871b292c326c34d'
 profiles = {
+    event_build: ('restored', '86a2bdaddec8a38fc2ceeed1683d4faca6f6159a'),
     link_build: ('restored', 'f848cd74da6480e529509083a6d83aafe9b4780a'),
     '3d7484f7d3ffab7f28c40d901c2aa6845a2ab66f': ('restored', '9775ff3dc6f6d9e0a2973c98ebd63efc9a0aa7c8'),
     'd374be53d5aaafa08c94a4522993ebcb9b2ef310': ('restored', '40318724a441feab9bc250133e03502ce4a1527b'),
@@ -69,10 +71,12 @@ if production in profiles and runtime_kind == 'acm-empty-context-experiment':
         probe_allowed.add('tools/fwprep/netfix_settings_test.go')
     probe_allowed |= {'kernel/auth_parent.h', 'kernel/auth_storage.h', 'kernel/log.cpp', 'kernel/log.h',
                       'kernel/trap.cpp', 'tests/host/auth_parent_test.cpp', 'tests/host/auth_storage_test.cpp'}
-    if production == link_build:
+    if production == event_build:
+        probe_allowed |= {'docs/architecture.md', 'kernel/bsd_net.cpp', 'tests/host/socktest.cpp'}
+    if production in (link_build, event_build):
         kernel_branch = 'netfix-settings-link'
         probe_allowed.add('kernel/bsd_if.cpp')
-    if production in (link_build, '424636cfab81fc8a2b3f8509d4f95c2b96a77216',
+    if production in (link_build, event_build, '424636cfab81fc8a2b3f8509d4f95c2b96a77216',
                        'd374be53d5aaafa08c94a4522993ebcb9b2ef310',
                        '3d7484f7d3ffab7f28c40d901c2aa6845a2ab66f'):
         probe_allowed.add('kernel/auth_origin.h')

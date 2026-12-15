@@ -78,6 +78,18 @@ class BootIsolation(unittest.TestCase):
                          {"lifecycle_apsd_start": 1, "link_other_good": 1, "link_account_off": 1,
                           "link_push_unhandled": 1, "link_capped": 1, "link_invalid": 2})
 
+    def test_event_and_read_categories(self):
+        events = adi.Observations()
+        for state in (b"good", b"off", b"unexpected"):
+            events.feed(b"NETFIX_EVENT subscribed=1 initial=" + state + b"\n")
+        for selector in (7, 17, 35, 100):
+            line = f"IOConnectCall AppleKeyStore type 0 selector {selector} (in 0/0, out 0/0/0)".encode()
+            events.feed(line + b"\n")
+            events.feed(line + b" extra\n")
+        self.assertEqual({k: v for k, v in events.snapshot().items() if v},
+                         {"subscriber_good": 1, "subscriber_off": 1, "link_invalid": 1,
+                          "state_read_7": 1, "state_read_17": 1, "state_read_35": 1})
+
     def test_startup_isolation(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             root = Path(tmp).resolve()
