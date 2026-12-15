@@ -451,6 +451,8 @@ STAGE_KEYS = (
     "start_http_200", "origin_start_akd", "origin_akd_pairs_failed", "origin_akd_pairs_ok",
     "origin_key_context", "origin_key_decode", "origin_ref_prefix", "origin_service_absent",
     "origin_read_missing", "origin_anisette", "origin_ambiguous", "origin_unpaired_end",
+    "match_requests", "match_service", "match_not_found", "match_empty_iterator", "match_found",
+    "match_capped", "match_invalid", "match_other",
     "origin_capped", "origin_incomplete", "lookup_typed", "lookup_pruned", "lookup_pruned_error",
 )
 

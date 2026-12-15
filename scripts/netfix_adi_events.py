@@ -56,6 +56,13 @@ def _bsd_numbers():
 
 
 _BSD_NUMBERS = _bsd_numbers()
+# Records only come from the opt-in adid trace for the exact driver family.
+_ADID_LOOKUP = re.compile(
+    rb"NETFIX_IO_MATCH role=adid method=(2873|2880|2804|2881) "
+    rb"field=(IOProviderClass|IOClass|IONameMatch) service=([01]) tree=([01]) "
+    rb"result=(not-found|empty-iterator|found|other) capped=([01])"
+)
+_ADID_KIND = {b"IOProviderClass": "provider", b"IOClass": "class", b"IONameMatch": "name"}
 _IO_MATCH = re.compile(rb"IOKit match <dict>(.{0,300})</dict> -> ([0-9]{1,8})")
 _IO_CLASS = re.compile(rb"<key>(?:IOProviderClass|IOClass|IONameMatch)</key><string>"
                        rb"(AppleKeyStore|AppleCredentialManager|AppleSEPManager|com_apple_driver_FairPlayIOKit|AppleAPFSVolume)</string>")
@@ -171,6 +178,9 @@ _FIELDS = frozenset((
     "sem_akd_wait", "sem_akd_post", "sem_adid_wait", "sem_adid_post",
     "catalog_replies", "catalog_pruned", "catalog_pruned_no_port",
     *("catalog_pruned_" + name for name in (*_FAMILIES.values(), "other")),
+    "match_requests", "match_provider", "match_class", "match_name", "match_service",
+    "match_tree", "match_not_found", "match_empty_iterator", "match_found", "match_other",
+    "match_2873", "match_2880", "match_2804", "match_2881", "match_capped", "match_invalid",
     "lookup_typed", "lookup_pruned", "lookup_pruned_error", "lookup_pruned_no_port",
     *("pruned_" + name for name in (*_FAMILIES.values(), "other")),
     *("pruned_caller_" + name for name in ("akd", "adid", "ctkd", "coreauthd", "securityd",
@@ -252,6 +262,23 @@ class Events:
                 self._unsupported[key] = self._unsupported.get(key, 0) + 1
             elif match[1] == b"open_extended":
                 counts["bsd_open_extended_ok"] += 1
+            return
+        if line.startswith(b"NETFIX_IO_MATCH "):
+            if match := _ADID_LOOKUP.fullmatch(line):
+                method, field, service, tree, result, capped = match.groups()
+                single = method in (b"2873", b"2880")
+                if (single and result == b"empty-iterator") or (not single and result == b"not-found"):
+                    counts["match_invalid"] += 1
+                    return
+                counts["match_requests"] += 1
+                counts["match_" + _ADID_KIND[field]] += 1
+                counts["match_" + method.decode("ascii")] += 1
+                counts["match_" + result.decode("ascii").replace("-", "_")] += 1
+                counts["match_service"] += service == b"1"
+                counts["match_tree"] += tree == b"1"
+                counts["match_capped"] += capped == b"1"
+            else:
+                counts["match_invalid"] += 1
             return
         if line.startswith(b"IOKit match ") and (match := _IO_MATCH.fullmatch(line)):
             if service := _IO_CLASS.search(match[1]):

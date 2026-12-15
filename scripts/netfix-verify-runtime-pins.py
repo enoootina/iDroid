@@ -56,7 +56,9 @@ event_build = '6d37f0e1680c52a12aa5f9ffd871b292c326c34d'
 type_build = '0e02da30ee0d8610065ca9ff638efb0debd6f119'
 ipc_build = '92170a85b9ff56bf060478554e18ef0d5fd288b4'
 volume_build = '9d57dfa860126d36acbf1a63e542cc162eedc446'
+matching_build = 'bd085ac15e2b4225925a659cc6f8cc6f1fc0ff65'
 profiles = {
+    matching_build: ('restored', '5b0b1bace1553bcd245e8d3b1da2975ad08258a4'),
     volume_build: ('restored', 'a1d2451acb5da7eafe51b6e3bd6c12848e504221'),
     ipc_build: ('restored', 'b62c89ff5e7867088bba8f485c2a2b5ea2c754d2'),
     type_build: ('restored', '6f16fd8478efa5d4af76c966769370b8d5b1cce4'),
@@ -77,21 +79,23 @@ if production in profiles and runtime_kind == 'acm-empty-context-experiment':
         probe_allowed.add('tools/fwprep/netfix_settings_test.go')
     probe_allowed |= {'kernel/auth_parent.h', 'kernel/auth_storage.h', 'kernel/log.cpp', 'kernel/log.h',
                       'kernel/trap.cpp', 'tests/host/auth_parent_test.cpp', 'tests/host/auth_storage_test.cpp'}
-    if production in (event_build, type_build, ipc_build, volume_build):
+    if production in (event_build, type_build, ipc_build, volume_build, matching_build):
         probe_allowed |= {'docs/architecture.md', 'kernel/bsd_net.cpp', 'kernel/trap.h', 'tests/host/socktest.cpp'}
-    if production in (link_build, event_build, type_build, ipc_build, volume_build):
+    if production in (link_build, event_build, type_build, ipc_build, volume_build, matching_build):
         kernel_branch = 'netfix-settings-link'
         probe_allowed.add('kernel/bsd_if.cpp')
-    if production in (link_build, event_build, type_build, ipc_build, volume_build, '424636cfab81fc8a2b3f8509d4f95c2b96a77216',
+    if production in (link_build, event_build, type_build, ipc_build, volume_build, matching_build, '424636cfab81fc8a2b3f8509d4f95c2b96a77216',
                        'd374be53d5aaafa08c94a4522993ebcb9b2ef310',
                        '3d7484f7d3ffab7f28c40d901c2aa6845a2ab66f'):
         probe_allowed.add('kernel/auth_origin.h')
-    if production in (ipc_build, volume_build):
+    if production in (ipc_build, volume_build, matching_build):
         kernel_branch = 'netfix-settings-ipc'
         probe_allowed |= {'kernel/bsd_fs.cpp', 'kernel/named_sem.h', 'tests/host/named_sem_test.cpp'}
-    if production == volume_build:
+    if production in (volume_build, matching_build):
         kernel_branch = 'netfix-settings-volumes'
         probe_allowed |= {'tools/fwprep/registry.go', 'tools/fwprep/netfix_volume_test.go'}
+    if production == matching_build:
+        kernel_branch = 'netfix-settings-iokit'
 if production_tree != reviewed_tree:
     raise SystemExit('Unexpected kernel and fwprep tree')
 if set(probe_changes) != probe_allowed:

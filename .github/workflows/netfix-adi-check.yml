@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix Settings repeat after transient 503
+name: NetFix Settings on corrected IOKit service lookup
 
 on:
   push:
-    branches: [netfix-settings-ipc-confirm]
+    branches: [netfix-settings-iokit-test]
     paths:
       - .github/workflows/netfix-adi-check.yml
       - scripts/netfix-adi-check.py
@@ -25,33 +25,33 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-settings-ipc-confirm-${{ github.ref }}
+  group: netfix-settings-iokit-test-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: '92170a85b9ff56bf060478554e18ef0d5fd288b4'
-  ACM_KERNEL_ARTIFACT_ID: '16892963936'
-  ACM_KERNEL_RUN_ID: '49566639576'
-  ACM_KERNEL_ZIP_SHA256: '744e3e1852cd15ad8ae42955692d9a9fe7b1362f28459a05bc405f0414acf57c'
+  PRODUCTION_SHA: 'bd085ac15e2b4225925a659cc6f8cc6f1fc0ff65'
+  ACM_KERNEL_ARTIFACT_ID: '16895639403'
+  ACM_KERNEL_RUN_ID: '49573404198'
+  ACM_KERNEL_ZIP_SHA256: '6afb05b0ca6bf7488270b24f896a4f7ded2852695358d8a36088b9738fd9c166'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ZIP_SIZE: '9797579'
-  ACM_KERNEL_SHA256: 'c698a953856e40ebc842a90780f46a056b10ac7954c817a97e4c7357ca90e7a2'
+  ACM_KERNEL_ZIP_SIZE: '9800555'
+  ACM_KERNEL_SHA256: '496c53b45c1cd85889ae073b73d672282a6f309ca4ddd0b5156ea811b3cb2a77'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   runtime:
     name: Settings (${{ matrix.stage }})
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-ipc-confirm'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-iokit-test'
     strategy:
       fail-fast: false
       matrix:
         # Use default on-demand dependencies as in the two earlier control boots.
-        stage: [manual_form]
+        stage: [account_options, manual_form]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:

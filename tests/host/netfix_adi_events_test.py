@@ -135,6 +135,24 @@ class EventsTest(unittest.TestCase):
                    io_global_store_found=1, io_global_acm_empty=1, bsd_open_extended_enosys=1,
                    bsd_open_extended_ok=1, bsd_kevent_qos_badfd=1, bsd_other_notsup=1, bsd_traps_observed=4)
 
+    def test_io_match_result_is_distinct_from_provider_existence(self):
+        one = (b"NETFIX_IO_MATCH role=adid method=2880 field=IOProviderClass "
+               b"service=0 tree=0 result=not-found capped=0\n")
+        many = one.replace(b"2880", b"2881").replace(b"not-found", b"empty-iterator")
+        self.check(one, many, one.replace(b"service=0", b"service=1").replace(b"not-found", b"found"),
+                   one.replace(b"IOProviderClass", b"IONameMatch").replace(b"tree=0", b"tree=1"),
+                   match_requests=4, match_2880=3, match_2881=1, match_provider=3, match_name=1,
+                   match_service=1, match_tree=1, match_not_found=2, match_empty_iterator=1,
+                   match_found=1)
+
+    def test_untrusted_or_contradictory_lookup_is_not_counted(self):
+        base = (b"NETFIX_IO_MATCH role=adid method=2873 field=IOClass "
+                b"service=0 tree=0 result=not-found capped=1\n")
+        self.check(base.replace(b"2873", b"2804"), base.replace(b"not-found", b"empty-iterator"),
+                   base.replace(b"IOClass", b"PRIVATE"), base.replace(b"adid", b"akd"),
+                   b"message " + base, base, match_invalid=4, match_requests=1, match_2873=1,
+                   match_class=1, match_not_found=1, match_capped=1)
+
     def test_restricted_syscall_numbers(self):
         self.events.feed(b"[9] open_extended(0, 0, 0, 0) = errno 0x4e\n")
         self.events.feed(START)
