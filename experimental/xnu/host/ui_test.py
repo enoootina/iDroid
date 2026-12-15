@@ -7,6 +7,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 PKG = "dev.enoootina.netfix.xnu"
+UNSUPPORTED = "Для XNU нужен процессор ARM64 с нативным исполнением. Загрузка не началась."
 
 
 def adb(*args, binary=False):
@@ -62,13 +63,25 @@ def launch():
     find("Открыть iKernel")
 
 
+def assert_unsupported():
+    find(UNSUPPORTED)
+    assert "DualActivity" in focus(), focus()
+    assert find("Подготовить XNU").get("enabled") == "true"
+    assert find("Проверить без загрузки").get("enabled") == "true"
+    crash = adb("logcat", "-d", "-b", "crash")
+    assert "libxnuhost" not in crash and PKG not in crash
+
+
 if __name__ == '__main__':
     assert adb("shell", "getprop", "ro.kernel.qemu").strip()=="1"
-    print("ABI",adb("shell","getprop","ro.product.cpu.abilist").strip())
+    abis = adb("shell","getprop","ro.product.cpu.abilist").strip()
+    print("ABI",abis)
+    assert abis.split(",")[0] == "x86_64"
     adb("install","-r","NetFix-XNU.apk")
     Path("screens").mkdir(exist_ok=True)
     launch()
     find("Подготовить XNU")
+    find("Проверить без загрузки")
     capture("menu")
     tap("Подготовить XNU")
     find("Продолжить")
@@ -82,12 +95,24 @@ if __name__ == '__main__':
     print("PASS iKernel setup on an empty install")
     adb("shell","am","force-stop",PKG)
     launch()
+    tap("Проверить без загрузки")
+    assert_unsupported()
+    capture("offline")
+    print("PASS offline diagnostics report unsupported CPU before native execution")
+    adb("shell","am","force-stop",PKG)
+    launch()
     tap("Подготовить XNU")
     tap("Продолжить")
-    time.sleep(4)
-    if "DualActivity" not in focus():
-        print(focus())
-        raise AssertionError("activity crashed")
+    assert_unsupported()
     capture("selftest")
-    print("PASS non-ARM launch attempt left selector responsive")
+    print("PASS confirmed setup stopped on x86 without an engine crash")
+    try:
+        for size in ("1968x2184", "1080x2520"):
+            adb("shell","wm","size",size)
+            time.sleep(3)
+            assert_unsupported()
+            capture("menu-"+size)
+            print("PASS selector and result after resize to",size)
+    finally:
+        adb("shell","wm","size","reset")
     adb("shell","am","force-stop",PKG)

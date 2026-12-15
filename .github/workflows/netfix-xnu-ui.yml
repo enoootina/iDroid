@@ -19,7 +19,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: NetFix-XNU
-          run-id: 49614917268
+          run-id: 49623748177
           github-token: ${{ github.token }}
       - name: Boot disposable emulator and test Android screens
         run: |
@@ -81,7 +81,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: NetFix-XNU
-          run-id: 49614917268
+          run-id: 49623748177
           github-token: ${{ github.token }}
       - uses: actions/setup-go@v7
         with:
@@ -89,7 +89,7 @@ jobs:
           cache: false
       - name: Verify the actual APK and build firmware preparation
         run: |
-          echo '2306085f9b7992569404902b938ad570592a17743a63945f681a10bca325b475  NetFix-XNU.apk' | sha256sum --check
+          echo '84305ad2ebcc29626fd513454314249fd5eeda49e8ed28fb50502885183ca11f  NetFix-XNU.apk' | sha256sum --check
           if ! command -v tesseract; then
             sudo apt-get -qq update
             sudo apt-get -qy --no-install-recommends install tesseract-ocr tesseract-ocr-eng >/dev/null
