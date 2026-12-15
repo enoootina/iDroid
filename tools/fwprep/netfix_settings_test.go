@@ -11,6 +11,175 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+var settingsAccountPairs = []struct{ label, service string }{
+	{"com.apple.akd", "com.apple.ak.auth.xpc"},
+	{"com.apple.appleaccountd", "com.apple.aa.daemon.xpc"},
+	{"com.apple.appleidsetupd", "com.apple.appleidsetup.xpc"},
+}
+
+func settingsAccountJobs() map[string]any {
+	jobs := map[string]any{
+		"core":  map[string]any{"Label": "com.apple.SpringBoard", "RunAtLoad": true},
+		"other": map[string]any{"Label": "example.other", "RunAtLoad": true, "Program": "/example"},
+	}
+	for i, pair := range settingsAccountPairs {
+		services := map[string]any{pair.service: true, "example." + pair.label: true}
+		if i == 1 {
+			services[pair.service] = map[string]any{"ResetAtClose": true}
+		}
+		jobs[pair.label+".plist"] = map[string]any{
+			"Label":        pair.label,
+			"MachServices": services,
+			"Program":      "/usr/libexec/" + pair.label,
+			"RunAtLoad":    true,
+			"KeepAlive":    map[string]any{"SuccessfulExit": false},
+			"LaunchEvents": map[string]any{"example.event": map[string]any{}},
+		}
+	}
+	return jobs
+}
+
+func settingsAccountRoot(t *testing.T, product string, jobs map[string]any) (root, cache, stamp, overrides string) {
+	t.Helper()
+	root = t.TempDir()
+	cache = filepath.Join(root, "System/Library/xpc/launchd.plist")
+	stamp = filepath.Join(filepath.Dir(cache), ".launchd.pruned")
+	overrides = filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist")
+	write := func(path string, value any) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(path, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"), map[string]any{"ProductName": product})
+	write(cache+".orig", map[string]any{"LaunchDaemons": jobs})
+	write(cache, map[string]any{"LaunchDaemons": map[string]any{"sentinel": map[string]any{"Label": "example.old"}}})
+	write(overrides, map[string]any{"example.user": true, "com.apple.akd": true})
+	if err := os.WriteFile(stamp, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func settingsAccountBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestNetFixSettingsAccountMigration(t *testing.T) {
+	jobs := settingsAccountJobs()
+	root, cache, stamp, overrides := settingsAccountRoot(t, "iPhone OS", jobs)
+	original := settingsAccountBytes(t, cache+".orig")
+	var baseline, demandStamp []byte
+	for pass, demand := range []bool{false, true, true, false} {
+		args := []string{"-root", root}
+		if demand {
+			args = append(args, "-account-on-demand")
+		}
+		if err := jobCmd(args); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		if !bytes.Equal(original, settingsAccountBytes(t, cache+".orig")) {
+			t.Fatalf("pass %d: original changed", pass)
+		}
+		version := settingsAccountBytes(t, stamp)
+		if pass == 1 {
+			demandStamp = version
+		}
+		if demand != (string(version) != launchdPruneVersion) || demand && !bytes.Equal(version, demandStamp) {
+			t.Fatalf("pass %d: unexpected stamp %q", pass, version)
+		}
+		var flags map[string]any
+		if _, err := plist.Unmarshal(settingsAccountBytes(t, overrides), &flags); err != nil {
+			t.Fatal(err)
+		}
+		if flags["example.user"] != true || flags["com.apple.akd"] != nil {
+			t.Fatalf("pass %d: incorrect overrides", pass)
+		}
+		current := settingsAccountBytes(t, cache)
+		if pass == 0 {
+			baseline = current
+		}
+		var got, want map[string]any
+		if _, err := plist.Unmarshal(current, &got); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plist.Unmarshal(baseline, &want); err != nil {
+			t.Fatal(err)
+		}
+		expected := want["LaunchDaemons"].(map[string]any)
+		if !reflect.DeepEqual(expected["core"], jobs["core"]) || expected["other"] == nil {
+			t.Fatal("baseline missing control jobs")
+		}
+		for _, pair := range settingsAccountPairs {
+			key := pair.label + ".plist"
+			if !reflect.DeepEqual(expected[key], jobs[key]) {
+				t.Fatalf("baseline changed %s", key)
+			}
+			if demand {
+				for _, field := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+					delete(expected[key].(map[string]any), field)
+				}
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("pass %d: cache differs from expected launch policy", pass)
+		}
+	}
+}
+
+func TestNetFixSettingsAccountReject(t *testing.T) {
+	check := func(t *testing.T, product string, jobs map[string]any) {
+		t.Helper()
+		root, cache, stamp, overrides := settingsAccountRoot(t, product, jobs)
+		before := map[string][]byte{}
+		for _, path := range []string{cache, cache + ".orig", stamp, overrides} {
+			before[path] = settingsAccountBytes(t, path)
+		}
+		if err := jobCmd([]string{"-root", root, "-account-on-demand"}); err == nil {
+			t.Fatal("accepted invalid account configuration")
+		}
+		for path, data := range before {
+			if !bytes.Equal(data, settingsAccountBytes(t, path)) {
+				t.Errorf("changed %s after rejection", path)
+			}
+		}
+	}
+	for _, product := range []string{"Watch OS", "macOS"} {
+		t.Run(product, func(t *testing.T) { check(t, product, settingsAccountJobs()) })
+	}
+	for _, pair := range settingsAccountPairs {
+		for _, mode := range []string{"missing", "duplicate-label", "duplicate-service", "wrong-owner", "inactive"} {
+			t.Run(pair.label+"/"+mode, func(t *testing.T) {
+				jobs := settingsAccountJobs()
+				key := pair.label + ".plist"
+				services := jobs[key].(map[string]any)["MachServices"].(map[string]any)
+				switch mode {
+				case "missing":
+					delete(jobs, key)
+				case "duplicate-label":
+					jobs["extra"] = map[string]any{"Label": pair.label}
+				case "duplicate-service", "wrong-owner":
+					if mode == "wrong-owner" {
+						delete(services, pair.service)
+					}
+					jobs["extra"] = map[string]any{"Label": "example.extra", "MachServices": map[string]any{pair.service: true}}
+				case "inactive":
+					services[pair.service] = false
+				}
+				check(t, "iPhone OS", jobs)
+			})
+		}
+	}
+}
+
 func TestNetFixSettingsSearchOwner(t *testing.T) {
 	const service = "com.apple.spotlightknowledged"
 	for _, owner := range []string{"com.apple.corespotlightservice", "com.apple.searchd", service + ".updater", "com.apple.bookassetd"} {

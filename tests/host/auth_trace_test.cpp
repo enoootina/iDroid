@@ -88,6 +88,11 @@ int main() {
     origin::empty_match("com_apple_driver_FairPlayIOKit", Channel::Match);
     check(logs == prior+1 && last_line.ends_with("channel=match event=service_absent capped=0"),
           "origin-service-class-match");
+    prior = logs;
+    origin::observe("ADIProvisioningStart succeeded\nADIProvisioningEnd -43004", Channel::Write, true);
+    check(logs == prior+2 && last_line.ends_with("event=incomplete capped=0"), "origin-cut-end-not-counted");
+    origin::observe("unrelated line", Channel::Other, true);
+    check(logs == prior+2, "origin-ignore-unrelated-truncation");
     start("/usr/libexec/securityd", 43);
     prior = logs;
     origin::observe("SecKeyCreateRandomKey -26276", Channel::Writev);

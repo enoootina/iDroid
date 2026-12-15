@@ -13,7 +13,7 @@ namespace idroid::auth_origin {
 enum class Channel { Write, Writev, Fallback, Other, Match, Notify, Open };
 enum class Event {
   Start, StartFail, EndFail, EndOk, EndOther, KeyContext, KeyDecode,
-  Reference, Anisette, ServiceAbsent, AcmAbsent, ReadMissing
+  Reference, Anisette, ServiceAbsent, AcmAbsent, ReadMissing, Incomplete
 };
 
 inline bool enabled() {
@@ -29,7 +29,7 @@ inline void record(Channel channel, Event event) {
   constexpr const char* channels[] = {"write", "writev", "fallback", "other", "match", "notify", "open"};
   constexpr const char* events[] = {
     "start", "start_fail", "end_fail", "end_ok", "end_other", "key_context",
-    "key_decode", "reference", "anisette", "service_absent", "acm_absent", "read_missing"
+    "key_decode", "reference", "anisette", "service_absent", "acm_absent", "read_missing", "incomplete"
   };
   const int saved = errno;
   const auto ms = auth_trace::monotonic_ms();
@@ -60,11 +60,22 @@ inline bool exact(std::string_view line, std::string_view token) {
 
 // Only already-sampled console or trap previews. Never combine unrelated
 // syscalls. A vector split across iovecs is one preview up to the cap.
-inline void observe(std::string_view preview, Channel channel) {
+inline void observe(std::string_view preview, Channel channel, bool truncated = false) {
   if (!enabled()) return;
   while (!preview.empty()) {
     const auto split = preview.find('\n');
     const auto line = preview.substr(0, split);
+    // A cut error number may be a different value, even if the visible
+    // digits match. Only complete lines can establish a strict outcome.
+    if (truncated && split == preview.npos) {
+      for (auto marker : {"ADIProvisioning", "SecKeyCreateRandomKey", "Failed to create reference key", "AKAnisetteError"}) {
+        if (line.find(marker) != line.npos) {
+          record(channel, Event::Incomplete);
+          break;
+        }
+      }
+      break;
+    }
     if (exact(line, "ADIProvisioningStart succeeded"))
       record(channel, Event::Start);
     else if (exact(line, "ADIProvisioningStart failed"))
@@ -99,8 +110,8 @@ struct VectorPreview {
     used += n;
     full = truncated;  // Do not join across an unsampled gap.
   }
-  void finish() const {
-    if (used) observe({data, used}, Channel::Writev);
+  void finish(bool remaining = false) const {
+    if (used) observe({data, used}, Channel::Writev, full || remaining);
   }
 };
 

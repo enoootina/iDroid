@@ -1192,12 +1192,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
       if (net_route_fd(static_cast<int>(a[0]))) return net_route_write(static_cast<int>(a[0]), a[1], a[2]);
       const bool previewed = log_on(Log::kTrap) && a[2] < 1024;
+      char preview[200];
+      size_t sampled = 0;
       if (previewed) {
-        char t[200];
+        char t[sizeof preview];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
         memcpy(t, gp<char>(a[1]), m);
-        auth_origin::observe({t, m}, (a[0] == 1 || a[0] == 2) ?
-                             auth_origin::Channel::Write : auth_origin::Channel::Other);
+        if (auth_origin::enabled()) {
+          memcpy(preview, t, m);
+          sampled = m;
+        }
         for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
         t[m] = 0;
         logf("  write fd %d: %s", static_cast<int>(a[0]), t);
@@ -1207,14 +1211,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         const int length = static_cast<int>(a[2] > 900 ? 900 : a[2]);
-        if (!previewed && auth_origin::enabled()) {
+        // The fallback is longer than the ordinary preview. Classify just
+        // this copy, even if the shorter one was available before write.
+        if (auth_origin::enabled()) {
           char text[901];
           snprintf(text, sizeof text, "%.*s", length, gp<char>(a[1]));
-          auth_origin::observe(text, auth_origin::Channel::Fallback);
+          auth_origin::observe(text, auth_origin::Channel::Fallback, a[2] > 900);
           logf("[pid %d fd %d] %s", proc::self_pid(), static_cast<int>(a[0]), text);
         } else {
           logf("[pid %d fd %d] %.*s", proc::self_pid(), static_cast<int>(a[0]), length, gp<char>(a[1]));
         }
+        errno = EBADF;
+      } else if (sampled) {
+        auto channel = (a[0] == 1 || a[0] == 2) ? auth_origin::Channel::Write : auth_origin::Channel::Other;
+        auth_origin::observe({preview, sampled}, channel, sampled < a[2]);
       }
       return host(r);
     }
@@ -1261,7 +1271,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           t[m] = 0;
           logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
         }
-        preview.finish();
+        preview.finish(a[2] > 8);
       }
       long r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
       if (r < 0 && net_lo_reconnect(static_cast<int>(a[0])))

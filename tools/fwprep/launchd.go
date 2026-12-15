@@ -520,12 +520,57 @@ var launchdCoreKeepLabels = map[string]bool{
 	"dev.idroid.installd":                      true,
 }
 
+func accountEndpoints(doc map[string]any) (map[string]string, error) {
+	endpoints := map[string]string{
+		"com.apple.akd":           "com.apple.ak.auth.xpc",
+		"com.apple.appleaccountd": "com.apple.aa.daemon.xpc",
+		"com.apple.appleidsetupd": "com.apple.appleidsetup.xpc",
+	}
+	for owner, endpoint := range endpoints {
+		if !netFixOwns(doc, owner, endpoint) {
+			return nil, fmt.Errorf("account activation profile needs unique owner %s", owner)
+		}
+	}
+	return endpoints, nil
+}
+
+// Validate the preserved source before touching disabled overrides, even
+// when a stamp would allow the cache to be reused. Only prepared roots
+// participate in this comparison.
+func checkAccountOriginal(root string) error {
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	if _, err := os.Stat(cache); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(cache + ".orig")
+	if err != nil {
+		return err
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	_, err = accountEndpoints(doc)
+	return err
+}
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
 // on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
 // keeping their MachServices intact so they still launch on demand.
 func pruneLaunchdCache(root string) error {
+	return pruneLaunchdCacheProfile(root, false)
+}
+
+// The diagnostic switch changes only how the three existing account jobs
+// start. Each transition rebuilds from the original job cache, including
+// a return to the default. Do not change global job lists between calls.
+func pruneLaunchdCacheProfile(root string, accountOnDemand bool) error {
+	version := launchdPruneVersion
+	if accountOnDemand {
+		version += "accounts-on-demand-v1\n"
+	}
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
 	origPath := cachePath + ".orig"
@@ -535,7 +580,7 @@ func pruneLaunchdCache(root string) error {
 		return nil
 	}
 	if _, err := os.Stat(origPath); err == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
+		if b, err := os.ReadFile(stampPath); err == nil && string(b) == version {
 			return nil
 		}
 	} else if os.IsNotExist(err) {
@@ -568,6 +613,22 @@ func pruneLaunchdCache(root string) error {
 	if err := pruneLaunchdDocFor(doc, watch); err != nil {
 		return err
 	}
+	if accountOnDemand {
+		// Same activation policy as the upstream phone jobs. Keep all
+		// original MachServices and never synthesize a missing provider.
+		endpoints, err := accountEndpoints(doc)
+		if err != nil {
+			return err
+		}
+		jobs, _ := doc["LaunchDaemons"].(map[string]any)
+		for _, rawJob := range jobs {
+			job, _ := rawJob.(map[string]any)
+			label, _ := job["Label"].(string)
+			if _, selected := endpoints[label]; selected {
+				deferLaunchdJob(job)
+			}
+		}
+	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
@@ -581,7 +642,7 @@ func pruneLaunchdCache(root string) error {
 	if err := writeFileAtomic(cachePath, out); err != nil {
 		return fmt.Errorf("write launchd.plist: %w", err)
 	}
-	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
+	return writeFileAtomic(stampPath, []byte(version))
 }
 
 // On a watch the system application is Carousel, and the daemons that keep a phone in
@@ -643,6 +704,12 @@ func disabledLabels(watch bool) []string {
 
 func pruneLaunchdDoc(doc map[string]any) error { return pruneLaunchdDocFor(doc, false) }
 
+func deferLaunchdJob(job map[string]any) {
+	delete(job, "RunAtLoad")
+	delete(job, "KeepAlive")
+	delete(job, "LaunchEvents")
+}
+
 func pruneLaunchdDocFor(doc map[string]any, watch bool) error {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
@@ -673,9 +740,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) error {
 				continue
 			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
-			delete(job, "RunAtLoad")
-			delete(job, "KeepAlive")
-			delete(job, "LaunchEvents")
+			deferLaunchdJob(job)
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {
@@ -775,10 +840,19 @@ func ownJobs(root string, lds map[string]any) bool {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	accountOnDemand := fl.Bool("account-on-demand", false, "compare phone account job activation on a disposable root")
 	recoverPoster := fl.Bool("recover-poster", false, "back up invalid poster state after a confirmed crash loop")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	if *accountOnDemand && (isMac(*root) || isWatch(*root) || *recoverPoster) {
+		return fmt.Errorf("account activation comparison requires an isolated phone root")
+	}
+	if *accountOnDemand {
+		if err := checkAccountOriginal(*root); err != nil {
+			return err
+		}
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
 	// so `fwprep job` only refreshes shared-cache patches for roots prepared by an older build.
@@ -792,7 +866,7 @@ func jobCmd(args []string) error {
 	if err := disableRootDaemons(*root, filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")); err != nil {
 		return err
 	}
-	if err := pruneLaunchdCache(*root); err != nil {
+	if err := pruneLaunchdCacheProfile(*root, *accountOnDemand); err != nil {
 		return err
 	}
 	if err := refreshWatchCachePatches(*root); err != nil {
