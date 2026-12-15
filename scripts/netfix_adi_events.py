@@ -36,6 +36,12 @@ _OPERATIONS = ("open_extended", "openat", "getattrlist", "getattrlistbulk", "get
                "kevent64", "kevent_qos", "kevent_id", "kqueue_workloop_ctl", "sem_wait",
                "sem_trywait", "sem_post", "sem_open", "shm_open", "fileport_makefd",
                "fileport_makeport", "clonefileat", "fsctl", "ffsctl")
+# Only the fixed suffix of the attribute request is used. It describes the
+# requested mask, not whether the operation completed or returned an ID.
+_ATTR_VOLUME = re.compile(rb" common (?:0|0x[0-9a-f]{1,8}) vol (0|0x[0-9a-f]{1,8}) "
+                          rb"dir (?:0|0x[0-9a-f]{1,16}) file (?:0|0x[0-9a-f]{1,8}) "
+                          rb"fork (?:0|0x[0-9a-f]{1,8}) opts (?:0|0x[0-9a-f]{1,16}) size [0-9]{1,20}$")
+_VOLUME_PROPERTY = re.compile(rb"IOKit property UUID of (?:System|Data|Preboot): (found|not found)")
 _IO_MATCH = re.compile(rb"IOKit match <dict>(.{0,300})</dict> -> ([0-9]{1,8})")
 _IO_CLASS = re.compile(rb"<key>(?:IOProviderClass|IOClass|IONameMatch)</key><string>"
                        rb"(AppleKeyStore|AppleCredentialManager|AppleSEPManager|com_apple_driver_FairPlayIOKit|AppleAPFSVolume)</string>")
@@ -143,6 +149,8 @@ _OUTCOMES = (
 _FIELDS = frozenset((
     *("bsd_" + op + "_" + outcome for op in (*_OPERATIONS, "other")
       for outcome in ("enosys", "notsup", "badfd")),
+    "attr_requests", "attr_volume_requests", "attr_volume_uuid_requests",
+    "io_global_volume_uuid_found", "io_global_volume_uuid_missing",
     "bsd_open_extended_ok", "bsd_traps_observed",
     *("io_global_" + name + "_" + outcome for name in _IO_TYPES.values()
       for outcome in ("empty", "found")),
@@ -201,6 +209,15 @@ class Events:
 
     def _consume(self, line):
         counts = self._counts
+        if line.startswith(b"  getattrlist ") and (match := _ATTR_VOLUME.search(line)):
+            requested = int(match[1], 0)
+            counts["attr_requests"] += 1
+            counts["attr_volume_requests"] += requested != 0
+            counts["attr_volume_uuid_requests"] += bool(requested & 0x40000)
+            return
+        if match := _VOLUME_PROPERTY.fullmatch(line):
+            counts["io_global_volume_uuid_" + ("found" if match[1] == b"found" else "missing")] += 1
+            return
         if line.startswith(b"[") and (match := _BSD_OUTCOME.fullmatch(line)):
             # Discard all arguments. Only allow fixed operation and error groups.
             counts["bsd_traps_observed"] += 1

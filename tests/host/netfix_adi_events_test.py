@@ -114,6 +114,15 @@ class EventsTest(unittest.TestCase):
         for key in events._WINDOW:
             self.assertEqual(snapshot["paired_" + key], snapshot[key], key)
 
+    def test_only_volume_requests_and_global_outcomes(self):
+        line = b"  getattrlist PRIVATE common 0x80000000 vol 0x80040000 dir 0 file 0 fork 0 opts 0 size 512\n"
+        self.check(line, line.replace(b"0x80040000", b"0x80000000"), line.replace(b"0x80040000", b"0"),
+                   line.replace(b"0x80040000", b"invalid"), line.replace(b"getattrlist", b"unknown"),
+                   b"IOKit property UUID of Data: found\n", b"IOKit property UUID of Other: found\n",
+                   b"IOKit property UUID of System: not found\n", attr_requests=3, attr_volume_requests=2,
+                   attr_volume_uuid_requests=1, io_global_volume_uuid_found=1, io_global_volume_uuid_missing=1)
+        self.assertNotIn("PRIVATE", str(self.events.snapshot()))
+
     def test_global_iokit_and_restricted_bsd_results(self):
         self.check(b"IOKit match <dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict> -> 1\n",
                    b"IOKit match <dict><key>IOClass</key><string>AppleCredentialManager</string></dict> -> 0\n",
