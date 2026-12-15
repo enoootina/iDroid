@@ -39,3 +39,12 @@ echo "CPPFLAGS=-I$swift_root -I$swift_root/Block" >> "$GITHUB_ENV"
 echo "LDFLAGS=-L$swift_root/linux -Wl,-rpath,$swift_root/linux" >> "$GITHUB_ENV"
 echo "$swift_root/linux" | sudo tee /etc/ld.so.conf.d/netfix-swift.conf >/dev/null
 sudo ldconfig
+# Companion projects of the hosted archive generators. Exact pins from
+# akshaynexus/OneiOS c2d281a, scripts/setup/get-references.sh.
+. kernel/pins.sh
+pin_fetch "$PWD/external" NativeAdreno https://github.com/Droid-VM/NativeAdreno.git 627836d507ef08037fff2f9b12e9274ba7b2a4f3 wip/hackintosh
+pin_fetch "$PWD/external" AdrenoPM4 https://github.com/UniXNU/AdrenoPM4.git 282606b528b2595bc4274ea7490b62b323f35a5f main
+pin_fetch "$PWD/external" ArmSmmu4K https://github.com/UniXNU/ArmSmmu4K.git 83969cd874503e65997ff7639f7dcf3d0a92cd17 main
+pin_fetch "$PWD/external" NativeMetal https://github.com/Droid-VM/NativeMetal.git b0d6a07a3da3e23486593aff235904177e94a3ff wip/hackintosh
+pin_fetch "$PWD/external" NativeMobileDisplay https://github.com/Droid-VM/NativeMobileDisplay.git ed08bd437b93772d4c41d74633af12446918f18a wip/hackintosh
+pin_fetch "$PWD/external" NativeHidInput https://github.com/UniXNU/ShengHidInput.git 24f1f3fbed6feff42e1ca02e2ce386a5c3c36da8 main

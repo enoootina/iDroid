@@ -137,9 +137,11 @@ def main(binary):
         shutil.copy2(Path(os.environ["ONEIOS_TOOL"]).resolve(),root/"kit/bin/oneios-tool")
         (root/"recipe.sh").write_text('A="$PWD"\nprogress() { printf "phase %s\\n" "$1"; }\n'+job)
         run(root,plan,False)
+        if binary is None:
+            return
         shutil.copy2(binary,root/"kit/kernel/xnu.macho")
         run(root,plan,True)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    main(None if sys.argv[1] == "--reference" else Path(sys.argv[1]).resolve())

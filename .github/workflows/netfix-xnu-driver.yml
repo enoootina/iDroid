@@ -88,6 +88,7 @@ jobs:
       - name: Check Mach-O object tools
         run: bash experimental/xnu/link/tools.sh
       - name: Compile the hosted controller and link the development kernel
+        id: compile
         working-directory: build/engine
         run: |
           set -euo pipefail
@@ -113,7 +114,14 @@ jobs:
           test -s out/kernel/current-hosted-netfix/xnu.macho
           sha256sum out/kernel/current-hosted-netfix/xnu.macho
       - name: Audit the reference and candidate kernel collections without exporting them
+        if: always() && (steps.compile.outcome == 'success' || steps.compile.outcome == 'failure')
         timeout-minutes: 12
         run: |
           set -euo pipefail
-          python3 -B -u experimental/xnu/link/audit.py build/engine/out/kernel/current-hosted-netfix/xnu.macho
+          test -x "$ONEIOS_TOOL"
+          candidate=build/engine/out/kernel/current-hosted-netfix/xnu.macho
+          if test "${{ steps.compile.outcome }}" != success; then
+            echo "Only the reference control can run because the build failed."
+            candidate=--reference
+          fi
+          python3 -B -u experimental/xnu/link/audit.py "$candidate"
