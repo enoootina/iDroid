@@ -91,6 +91,8 @@ _OUTCOMES = (
       for relation in ("same", "different", "unknown")),
 )
 _FIELDS = frozenset((
+    *(prefix + phase for prefix in ("failure_", "success_")
+      for phase in ("crossed_into_ui", "within_ui")),
     *("settings_" + alias + "_" + suffix for alias in SETTINGS_SERVICES
       for suffix in ("configured", "pruned", "unknown", "descriptor", "known", "errors")),
     "paired_successes", "anisette", "key_context", "key_decode",
@@ -110,10 +112,23 @@ class Events:
     def __init__(self):
         self._lock = Lock()
         self._counts = dict.fromkeys(_FIELDS, 0)
+        self._in_ui = False
         self._reset()
+
+    def begin_ui(self):
+        """Mark the observation boundary under the same lock as feed().
+
+        A time interval does not establish that the UI caused a registration.
+        """
+        with self._lock:
+            if self._in_ui:
+                raise RuntimeError("UI boundary already set")
+            self._in_ui = True
+            return self._counts.copy()
 
     def _reset(self):
         self._baseline = None
+        self._started_in_ui = False
         self._http_ok = False
         self._start_pid = self._key_pid = self._key_lines = 0
         self._service_seen = self._key_before_service = self._same_line = False
@@ -193,6 +208,7 @@ class Events:
             counts["start_ok"] += 1
             counts["start_without_http_200"] += not self._http_ok
             self._reset()
+            self._started_in_ui = self._in_ui
             self._start_pid = _pid(line)
             # A second start supersedes the first. Never commit partial windows.
             self._baseline = {name: counts[name] for name in _WINDOW}
@@ -217,6 +233,9 @@ class Events:
 
     def _outcome(self, prefix, end_pid):
         counts = self._counts
+        if self._in_ui:
+            phase = "within_ui" if self._started_in_ui else "crossed_into_ui"
+            counts[prefix + phase] += 1
         counts[prefix + ("keys_0", "keys_1", "keys_2plus")[self._key_lines]] += 1
         for field in ("service_absent", "open_read_missing"):
             missing = counts[field] > self._baseline[field]

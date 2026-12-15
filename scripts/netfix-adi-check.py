@@ -329,7 +329,9 @@ def run_guest(label, root, work, source, flags, identity):
             reader.start()
             panel.start()
             ready = wait_home(label, home, kernel, proc, panel, reader)
-            baseline = reader.events.snapshot()
+            # Preserve raw time deltas. Only *_within_ui counts pairs whose
+            # start and end were both observed after this boundary.
+            baseline = reader.events.begin_ui()
             metrics(label, "before", baseline)
             form = ui.reach_form(boot, panel, kernel, work)
             time.sleep(18)

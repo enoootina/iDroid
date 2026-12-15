@@ -37,6 +37,42 @@ class EventsTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in result.items() if v}, expected)
         self.assertTrue(all(type(v) is int for v in result.values()))
 
+    def test_boundary_does_not_reassign_an_open_pair(self):
+        e = self.events
+        e.feed(START)
+        before = e.begin_ui()
+        for line in (FAIL, START, FAIL, START, SUCCESS):
+            e.feed(line)
+        after = e.snapshot()
+        self.assertEqual(after["paired_failures"] - before["paired_failures"], 2)
+        self.assertEqual(after["failure_crossed_into_ui"], 1)
+        self.assertEqual(after["failure_within_ui"], 1)
+        self.assertEqual(after["success_within_ui"], 1)
+        self.assertEqual(after["success_crossed_into_ui"], 0)
+        with self.assertRaises(RuntimeError):
+            e.begin_ui()
+
+    def test_boundary_replacement_and_orphan(self):
+        e = self.events
+        e.feed(START)
+        e.begin_ui()
+        for line in (START, SUCCESS, FAIL):
+            e.feed(line)
+        counts = e.snapshot()
+        self.assertEqual(counts["success_within_ui"], 1)
+        self.assertEqual(counts["success_crossed_into_ui"], 0)
+        self.assertEqual(counts["failure_within_ui"] + counts["failure_crossed_into_ui"], 0)
+
+    def test_boundary_success_and_incomplete(self):
+        e = self.events
+        e.feed(START)
+        e.begin_ui()
+        e.feed(SUCCESS)
+        e.feed(START)
+        counts = e.snapshot()
+        self.assertEqual(counts["success_crossed_into_ui"], 1)
+        self.assertEqual(counts["success_within_ui"], 0)
+
     def test_allowlist_and_frames(self):
         initial = self.events.snapshot()
         for key in initial:
