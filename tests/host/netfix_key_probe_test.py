@@ -65,12 +65,15 @@ class Comparison(unittest.TestCase):
             boot.kernel_processes.return_value = {1: "Preferences"}
             boot.write_png.side_effect = lambda path, *args: path.touch()
             panel = Mock()
-            frame = (1170, 2532, 0, b"", 0, 0)
-            panel.snapshot.side_effect = [(frame, True, True, i, 1, None) for i in (counts or range(len(path)))]
+            frame = (1170, 2532, 0, b"", now[0], 0)
+            stale = (1170, 2532, 0, b"", now[0] - 1, 0)
+            panel.snapshot.side_effect = [(stale, True, True, 0, 1, None)] + [
+                (frame, True, True, i, 1, None) for i in (counts or range(len(path)))]
             with (patch.object(ui, "recognize", side_effect=screens),
                   patch.object(ui.time, "monotonic", lambda: now[0]),
                   patch.object(ui.time, "sleep", sleep)):
                 self.assertTrue(ui.reach_form(boot, panel, None, Path(work)))
+            self.assertEqual(panel.snapshot.call_count, len(path) + 1)
             self.assertEqual([call.args for call in panel.tap.call_args_list],
                              [(targets[name], 1) for name in taps])
 

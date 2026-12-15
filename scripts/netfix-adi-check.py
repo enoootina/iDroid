@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Observe the unmodified account form on two boots of one disposable data volume."""
+
+import importlib.util
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+
+import netfix_settings_ui as ui
+from netfix_adi_events import Events
+
+spec = importlib.util.spec_from_file_location("netfix_key_host", Path(__file__).with_name("netfix-key-probe.py"))
+host = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+boot = host.boot
+FIELDS = tuple(sorted(Events().snapshot()))
+REQUIRED = {"start_http_200", "start_ok", "end_failed", "end_ok", "anisette", "key_context",
+            "key_decode", "reference", "storage_events", "storage_capped", "paired_failures"}
+
+
+class Reader(threading.Thread):
+    """Drain into fixed counters only. A partial or interrupted read is not a clean result."""
+    def __init__(self, stream):
+        super().__init__(daemon=True)
+        self.stream = stream
+        self.events = Events()
+        self.failed = False
+        self.skipped = 0
+
+    def run(self):
+        partial = False
+        try:
+            while line := self.stream.readline(65536):
+                if partial or not line.endswith(b"\n"):
+                    if not partial:
+                        self.skipped += 1
+                    partial = not line.endswith(b"\n")
+                    continue
+                self.events.feed(line)
+        except Exception:
+            self.failed = True
+
+
+def checked_snapshot(data):
+    if (not REQUIRED.issubset(data) or tuple(sorted(data)) != FIELDS
+            or not all(re.fullmatch(r"[a-z][a-z0-9_]{0,62}", k) and type(v) is int
+                       and 0 <= v < 2**53 for k, v in data.items())):
+        raise ValueError("invalid counters")
+    return data
+
+
+def metrics(label, phase, data):
+    checked_snapshot(data)
+    for i in range(0, len(FIELDS), 8):
+        print(f"NETFIX_ADI {label} {phase}", *(f"{k}={data[k]}" for k in FIELDS[i:i+8]))
+
+
+def data_id(root):
+    data = root / "private/var"
+    if data.resolve() != data or not data.is_dir():
+        raise ValueError("data root changed")
+    info = data.stat()
+    return info.st_dev, info.st_ino
+
+
+def check_clean(root):
+    if root.resolve() != root:
+        raise ValueError("invalid root")
+    cache = root / "System/Library/xpc/launchd.plist"
+    control = root / "private/var/idroid"
+    exe = root / "usr/libexec/netfix_key_probe"
+    if any(p.resolve() != p for p in (cache, control, exe)) or exe.exists() or exe.is_symlink():
+        raise ValueError("unexpected guest program")
+    if any(control.glob("netfix-key-probe*")):
+        raise ValueError("stale marker")
+    jobs = plistlib.loads(cache.read_bytes())["LaunchDaemons"]
+    if any("dev.netfix.keyprobe" in key or isinstance(v, dict) and v.get("Label") == "dev.netfix.keyprobe"
+           for key, v in jobs.items()):
+        raise ValueError("unexpected guest job")
+
+
+def reset_fifo(work):
+    fifo = work / "quick-actions.fifo"
+    try:
+        info = fifo.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISFIFO(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("invalid stale fifo")
+    fifo.unlink()
+
+
+def wait_home(label, home, kernel, proc, panel, reader):
+    start = time.monotonic()
+    stable = None
+    next_report = 0
+    while (now := time.monotonic()) - start < 330:
+        if proc.poll() is not None or reader.failed:
+            raise RuntimeError("guest or event reader stopped")
+        names = set(boot.kernel_processes(kernel).values())
+        frame, on, connected, _, _, error = panel.snapshot()
+        if error or "netfix_key_prob" in names:
+            raise RuntimeError("unexpected panel or guest state")
+        desktop = host.read_status(home) == b"1\n"
+        ready = bool(desktop and on and connected and frame and
+                     {"launchd", "backboardd", "SpringBoard", "idroid-installd"}.issubset(names))
+        elapsed = int(now - start)
+        if elapsed >= next_report:
+            print(f"NETFIX_ADI {label} boot_seconds={elapsed} home={int(desktop)} ready={int(ready)} "
+                  f"adid={int('adid' in names)} akd={int('akd' in names)}")
+            next_report += 45
+        if not ready:
+            stable = None
+        elif stable is None:
+            stable = now
+        elif now - stable >= 15:
+            print(f"NETFIX_ADI {label} home_ready={elapsed} securityd={int('securityd' in names)}")
+            return
+        time.sleep(0.5)
+    raise TimeoutError("home readiness")
+
+
+def evaluate(data, form, retained, skipped):
+    # A quiet service, an HTTP start or a visible form cannot pass this gate.
+    if not form or not retained or skipped or not data["storage_events"] or data["storage_capped"]:
+        return False
+    if not data["start_ok"] or not data["end_ok"]:
+        return False
+    return not any(data[k] for k in ("key_context", "key_decode", "reference", "end_failed",
+                                     "end_other", "anisette"))
+
+
+def run_guest(label, root, work, source, flags, identity):
+    if data_id(root) != identity:
+        raise RuntimeError("new data volume")
+    check_clean(root)
+    reset_fifo(work)
+    home = host.prepare(root, source)
+    check_clean(root)
+    if data_id(root) != identity or home.exists() or home.is_symlink():
+        raise ValueError("unexpected state before boot")
+    retained = host.service_installed(root)
+    print(f"NETFIX_ADI {label} same_data=1 key_probe=absent signin=NOT_RUN experimental_acm={int(bool(flags))}")
+    port = host.PORT if label == "first" else host.PORT + 1
+    with socket.socket() as check:
+        check.bind(("127.0.0.1", port))
+    with tempfile.TemporaryDirectory(dir=work) as private:
+        # --scratch isolates only shared memory. The disks and FIFO are relative
+        # to root's parent. Both boots use one root, never two concurrent boots.
+        kernel = Path(private) / "ikernel"
+        shutil.copyfile(source / "build/android/ikernel", kernel)
+        kernel.chmod(0o700)
+        if boot.sha256(kernel) != os.environ["ACM_KERNEL_SHA256"]:
+            raise ValueError("kernel digest")
+        panel = ui.settings_panel(boot, port)
+        args = [str(kernel), "--root", str(root), "--scratch", private, "--panel-port", str(port),
+                "--log", "missing,load,trap,auth-storage", "--only", "akd,adid,ctkd,mobileactivationd",
+                "--guest-env", "OS_ACTIVITY_DT_MODE=1", *flags, "/sbin/launchd"]
+        proc = subprocess.Popen(args, cwd=work, env=boot.child_environment(), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        reader = Reader(proc.stdout)
+        try:
+            reader.start()
+            panel.start()
+            wait_home(label, home, kernel, proc, panel, reader)
+            baseline = reader.events.snapshot()
+            metrics(label, "before", baseline)
+            form = ui.reach_form(boot, panel, kernel, work)
+            time.sleep(18)
+            if proc.poll() is not None or reader.failed or not reader.is_alive():
+                raise RuntimeError("incomplete monitoring")
+            final = checked_snapshot(reader.events.snapshot())
+            change = {k: final[k] - baseline[k] for k in FIELDS}
+            metrics(label, "ui", change)
+            metrics(label, "total", final)
+            passed = evaluate(final, form, retained, reader.skipped)
+            print(f"NETFIX_ADI {label} form={int(form)} provider={int(retained)} skips={reader.skipped} "
+                  f"registration_gate={int(passed)} signin=NOT_RUN")
+        finally:
+            panel.stop_event.set()
+            remaining = boot.stop_kernel(kernel, proc)
+            if not remaining:
+                proc.wait(timeout=5)
+                for thread in (reader, panel):
+                    if thread.ident is not None:
+                        thread.join(timeout=5)
+                proc.stdout.close()
+            clean = remaining == 0 and not reader.is_alive() and not panel.is_alive() and not reader.failed
+            print(f"NETFIX_ADI {label} remaining={remaining} clean={int(clean)}")
+            if not clean:
+                raise RuntimeError("cannot safely restart")
+        return passed
+
+
+def main():
+    ws = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+    work, source = ws / "work/runtime", ws / "source"
+    root = work / "root"
+    if any(p.resolve() != p for p in (work, source, root)):
+        raise ValueError("invalid workspace")
+    flags = host.acm_flags(os.environ["SETTINGS_ACM_MODE"])
+    identity = data_id(root)
+    # A registration failure must not suppress the second observation. An
+    # infrastructure exception or incomplete teardown must prevent a restart.
+    first = run_guest("first", root, work, source, flags, identity)
+    second = run_guest("restart", root, work, source, flags, identity)
+    print(f"NETFIX_ADI complete=1 first_gate={int(first)} restart_gate={int(second)} signin=NOT_RUN")
+    return 0 if first and second else 1
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, boot.interrupt)
+    try:
+        rc = main()
+    except (Exception, KeyboardInterrupt) as exc:
+        trace = exc.__traceback__
+        while trace.tb_next and trace.tb_next.tb_frame.f_code.co_filename == __file__:
+            trace = trace.tb_next
+        print(f"NETFIX_ADI INFRA_ERROR type={type(exc).__name__} line={trace.tb_lineno}")
+        rc = 2
+    raise SystemExit(rc)

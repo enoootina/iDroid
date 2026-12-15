@@ -95,6 +95,7 @@ def transition(expected, screen):
 def reach_form(boot, panel, kernel, work):
     end = time.monotonic() + 28
     while time.monotonic() < end:
+        sent_after = time.monotonic()
         state = boot.open_wifi_settings(work / "quick-actions.fifo")
         if state == "REQUEST_SENT":
             break
@@ -118,6 +119,8 @@ def reach_form(boot, panel, kernel, work):
             time.sleep(2)
             frame, on, connected, count, connections, error = panel.snapshot()
             if error or not on or not connected or not frame or last == count:
+                continue
+            if frame[4] < sent_after:
                 continue
             preferences = "Preferences" in boot.kernel_processes(kernel).values()
             if not preferences:

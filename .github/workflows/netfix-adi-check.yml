@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The usual guest system programs only. No account data or diagnostic guest probe.
+name: NetFix registration before and after restart
+
+on:
+  push:
+    branches: [netfix-adi-checks]
+    paths:
+      - .github/workflows/netfix-adi-check.yml
+      - scripts/netfix-adi-check.py
+      - scripts/netfix_adi_events.py
+      - scripts/netfix_settings_ui.py
+      - scripts/netfix-verify-runtime-pins.py
+      - tests/host/netfix_adi_events_test.py
+      - tests/host/netfix_adi_check_test.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: netfix-adi-checks-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PRODUCTION_SHA: 211d59584085e634e09748548245f37e9c927889
+  BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
+  GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
+  # Update this complete pin set only after its build and native IOKit checks
+  # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
+  # the opt-in flag even though this binary contains the experimental code.
+  RUNTIME_KIND: acm-empty-context-experiment
+  ACM_KERNEL_ARTIFACT_ID: '16837856570'
+  ACM_KERNEL_RUN_ID: '49450278847'
+  ACM_KERNEL_ZIP_SIZE: '8063126'
+  ACM_KERNEL_ZIP_SHA256: 7d237cdd259c462accf662bd4242cdc05168f60b67310aa4657a782dd5ca58d5
+  ACM_KERNEL_SHA256: fa79bdf9cbafb424f9f802445ebc76c193a9dff28cdd85a2185baf9214428c82
+  IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+
+jobs:
+  runtime:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-adi-checks'
+    strategy:
+      fail-fast: false
+      matrix:
+        acm_mode: [normal, empty-context]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    env:
+      SETTINGS_ACM_MODE: ${{ matrix.acm_mode }}
+      IDROID_TARGET: local
+      IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
+      RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source
+      RUNTIME_PUBLIC_DIR: ${{ github.workspace }}/runtime-public
+    steps:
+      - name: Runtime harness
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+
+      - name: Pinned ACM diagnostic source
+        uses: actions/checkout@v7
+        with:
+          repository: enoootina/iDroid
+          ref: ${{ env.PRODUCTION_SHA }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check registration counters, isolation and navigation
+        run: |
+          set -euo pipefail
+          python3 harness/tests/host/netfix_adi_events_test.py
+          python3 harness/tests/host/netfix_adi_check_test.py
+          python3 harness/tests/host/netfix_key_probe_test.py
+
+      - name: Verify and retrieve pinned binary artifacts
+        timeout-minutes: 5
+        env:
+          # This read-only token is scoped to this download step. It is not in
+          # the environment of fwprep, launchd, or the panel diagnostic.
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: enoootina/iDroid
+        run: |
+          python3 harness/scripts/netfix-verify-runtime-pins.py
+
+      - name: Local recognition of blank Settings screens
+        run: |
+          set -euo pipefail
+          if ! command -v tesseract; then
+            sudo apt-get -q update
+            sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          fi
+          tesseract --list-langs | grep -Fx eng
+
+      - name: Native fwprep toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: source/tools/fwprep/go.mod
+          cache: false
+
+      - name: ARM64 host and room for fresh firmware
+        run: |
+          test "$(uname -m)" = aarch64
+          mkdir -p "$IDROID_LOCAL_DIR"
+          df -h "$IDROID_LOCAL_DIR"
+          test "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40
+
+      - name: Build pinned fwprep on Linux ARM64
+        working-directory: source
+        run: scripts/build-fwprep.sh host
+
+      - name: Download fresh firmware from Apple
+        timeout-minutes: 12
+        run: |
+          curl -fL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+            --max-time 600 --retry-max-time 660 -C - \
+            -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
+
+      - name: Prepare disposable iOS root
+        timeout-minutes: 10
+        working-directory: source
+        run: |
+          set -o pipefail
+          build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \
+            -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/build/android/ikernel" \
+            < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -60
+          rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
+          test -f "$IDROID_LOCAL_DIR/root/sbin/launchd"
+          df -h "$IDROID_LOCAL_DIR"
+
+      - name: Check native registration at first boot and restart
+        timeout-minutes: 26
+        run: |
+          ulimit -c 0
+          python3 -u harness/scripts/netfix-adi-check.py
+
+      - name: Remove disposable firmware
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$IDROID_LOCAL_DIR" = "$GITHUB_WORKSPACE/work/runtime"
+          rm -rf -- "$IDROID_LOCAL_DIR"

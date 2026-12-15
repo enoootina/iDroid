@@ -50,7 +50,12 @@ if runtime_kind == 'acm-empty-context-experiment':
                       'kernel/auth_trace.h', 'tests/host/auth_trace_test.cpp'}
     probe_allowed |= {'kernel/bsd.cpp', 'kernel/open_lock.h', 'tests/host/open_lock_test.cpp',
                       'tools/fwprep/launchd.go', 'tools/fwprep/netfix_hsa_test.go'}
-if production_tree != 'a0a207f05456b142dc811b891b1b4da48e108d81':
+reviewed_tree = 'a0a207f05456b142dc811b891b1b4da48e108d81'
+if production == '211d59584085e634e09748548245f37e9c927889' and runtime_kind == 'acm-empty-context-experiment':
+    reviewed_tree = 'df1fd2450edb67e3218a16e6c29cae619a8844ec'
+    probe_allowed |= {'kernel/auth_parent.h', 'kernel/auth_storage.h', 'kernel/log.cpp', 'kernel/log.h',
+                      'kernel/trap.cpp', 'tests/host/auth_parent_test.cpp', 'tests/host/auth_storage_test.cpp'}
+if production_tree != reviewed_tree:
     raise SystemExit('Unexpected kernel and fwprep tree')
 if set(probe_changes) != probe_allowed:
     raise SystemExit('Diagnostic source differs from the reviewed paths for its mode')
