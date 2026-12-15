@@ -13,7 +13,7 @@ namespace idroid::auth_origin {
 enum class Channel { Write, Writev, Fallback, Other, Match, Notify, Open };
 enum class Event {
   Start, StartFail, EndFail, EndOk, EndOther, KeyContext, KeyDecode,
-  Reference, Anisette, ServiceAbsent, AcmAbsent, ReadMissing, Incomplete
+  Reference, Anisette, ServiceAbsent, AcmAbsent, ReadMissing, Incomplete, ReferencePrefix
 };
 
 inline bool enabled() {
@@ -29,7 +29,7 @@ inline void record(Channel channel, Event event) {
   constexpr const char* channels[] = {"write", "writev", "fallback", "other", "match", "notify", "open"};
   constexpr const char* events[] = {
     "start", "start_fail", "end_fail", "end_ok", "end_other", "key_context",
-    "key_decode", "reference", "anisette", "service_absent", "acm_absent", "read_missing", "incomplete"
+    "key_decode", "reference", "anisette", "service_absent", "acm_absent", "read_missing", "incomplete", "ref_prefix"
   };
   const int saved = errno;
   const auto ms = auth_trace::monotonic_ms();
@@ -68,11 +68,20 @@ inline void observe(std::string_view preview, Channel channel, bool truncated = 
     // A cut error number may be a different value, even if the visible
     // digits match. Only complete lines can establish a strict outcome.
     if (truncated && split == preview.npos) {
-      for (auto marker : {"ADIProvisioning", "SecKeyCreateRandomKey", "Failed to create reference key", "AKAnisetteError"}) {
-        if (line.find(marker) != line.npos) {
-          record(channel, Event::Incomplete);
-          break;
-        }
+      // A fully delimited descriptive phrase can be counted separately
+      // when only its suffix was lost. Never infer a numeric result or a
+      // successful operation from any truncated preview.
+      const bool boundary = line.find("ADIProvisioning") != line.npos ||
+                            line.find("SecKeyCreateRandomKey") != line.npos ||
+                            line.find("AKAnisetteError") != line.npos;
+      constexpr std::string_view reference = "Failed to create reference key";
+      const auto pos = line.find(reference);
+      if (boundary) {
+        record(channel, Event::Incomplete);
+      } else if (pos != line.npos) {
+        const auto end = pos + reference.size();
+        const bool phrase = (!pos || !word(line[pos - 1])) && end < line.size() && !word(line[end]);
+        record(channel, phrase ? Event::ReferencePrefix : Event::Incomplete);
       }
       break;
     }

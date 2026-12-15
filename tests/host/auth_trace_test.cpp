@@ -93,6 +93,14 @@ int main() {
     check(logs == prior+2 && last_line.ends_with("event=incomplete capped=0"), "origin-cut-end-not-counted");
     origin::observe("unrelated line", Channel::Other, true);
     check(logs == prior+2, "origin-ignore-unrelated-truncation");
+    origin::observe("Failed to create reference key: DO_NOT_EXPORT", Channel::Writev, true);
+    check(logs == prior+3 && last_line.ends_with("event=ref_prefix capped=0"), "origin-complete-phrase-cut-tail");
+    origin::observe("Failed to create reference key", Channel::Writev, true);
+    check(logs == prior+4 && last_line.ends_with("event=incomplete capped=0"), "origin-phrase-needs-delimiter");
+    origin::observe("Failed to create reference key: ADIProvisioningEnd -43004", Channel::Writev, true);
+    check(logs == prior+5 && last_line.ends_with("event=incomplete capped=0"), "origin-cut-boundary-wins");
+    origin::observe("Failed to create reference key: SecKeyCreateRandomKey -26276", Channel::Writev, true);
+    check(logs == prior+6 && last_line.ends_with("event=incomplete capped=0"), "origin-cut-number-wins");
     start("/usr/libexec/securityd", 43);
     prior = logs;
     origin::observe("SecKeyCreateRandomKey -26276", Channel::Writev);
