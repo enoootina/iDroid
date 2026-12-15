@@ -6,26 +6,41 @@ from threading import Lock
 
 _ROLES = ("akd", "adid", "ctkd", "mobileactivationd")
 _MESSAGES = ("start", "start_fail", "end_fail", "end_ok", "end_other",
-             "key_context", "key_decode", "reference", "anisette")
+             "key_context", "key_decode", "reference", "anisette", "incomplete")
 _SERVICES = ("service_absent", "acm_absent")
 _CHANNELS = {
     **{channel: _MESSAGES for channel in ("write", "writev", "fallback", "other")},
     "match": _SERVICES, "notify": _SERVICES, "open": ("read_missing",),
 }
+_PEER = re.compile(
+    rb"NETFIX AUTH_TRACE role=(akd|adid) pid=([1-9]\d{0,9}) host=[1-9]\d{0,9} "
+    rb"ms=\d{1,20} stage=peer code=\d{1,10} status=0 detail=([1-9]\d{0,9}) "
+    rb"target=(akd|adid) capped=([01])\n"
+)
 _RECORD = re.compile(
     rb"NETFIX AUTH_ORIGIN role=([a-z]{1,20}) pid=([1-9]\d{0,9}) tid=([1-9]\d{0,19}) "
     rb"ms=\d{1,20} channel=([a-z]{1,8}) event=([a-z_]{1,16}) capped=([01])\n"
 )
-_MARKERS = ("key", "service_absent", "read_missing", "acm_absent")
+_MARKERS = ("key", "service_absent", "read_missing", "acm_absent", "reference",
+            "service_match", "service_notify")
+_AUTHORS = ("start", "end_fail", "key", "service_absent", "reference")
+_FIRST_AUTHORS = ("key", "service_absent", "read_missing", "acm_absent", "reference")
 _FIELDS = (
     *(f"channel_{channel}" for channel in _CHANNELS),
     *_MESSAGES, *_SERVICES, "read_missing", "capped", "crossing", "ambiguous",
     "unpaired_end", "paired_failures", "paired_successes",
-    *(f"{event}_{role}" for event in ("start", "end_fail", "key", "service_absent")
+    *(f"{event}_{role}" for event in _AUTHORS
       for role in _ROLES),
     *(f"{scope}_{name}" for scope in ("inside", "outside") for name in _MARKERS),
-    *(f"failure_{name}_{role}" for name in ("key", "service_absent") for role in _ROLES),
+    *(f"failure_{name}_{role}" for name in _FIRST_AUTHORS for role in _ROLES),
     *(f"failure_{name}" for name in _MARKERS),
+    "peer_to_adid", "peer_to_akd", "peer_capped", "failure_peer_before_match",
+    "failure_peer_after_match", "failure_peer_both", "failure_peer_both_single_key",
+    "failure_start_end_same_tid", "failure_start_key_match_end_same_tid",
+    *(f"failure_{order}{suffix}" for order in ("key_before_match", "match_before_key")
+      for suffix in ("", "_same_tid")),
+    *(f"failure_reference_{when}_{other}" for when in ("before", "after")
+      for other in ("key", "match")),
     *(f"failure_{pair}_same_{unit}" for pair in ("key_end", "service_end", "key_service", "all")
       for unit in ("pid", "tid")),
     *(f"failure_{order}{suffix}" for order in ("key_before_service", "service_before_key")
@@ -49,6 +64,9 @@ class OriginEvents:
         self._depth = 0
         self._owner = None
         self._first = {}
+        self._forward = None
+        self._back = False
+        self._key_count = 0
 
     def snapshot(self):
         with self._lock:
@@ -60,6 +78,28 @@ class OriginEvents:
             self._depth = 0
             self._owner = None
             self._first.clear()
+
+    def peer(self, line: bytes):
+        # The kernel emits this record after enqueue. This is a process
+        # relationship, never a request ID or evidence of reply contents.
+        if (match := _PEER.fullmatch(line)) is None or match[1] == match[4]:
+            return
+        sender, pid, receiver_pid, receiver, capped = (part.decode("ascii") for part in match.groups())
+        with self._lock:
+            self._counts["peer_to_" + receiver] += 1
+            self._counts["peer_capped"] += capped == "1"
+            key = self._first.get("key")
+            if not self._owner or self._owner[0] != "akd" or not key or key[:2] != self._owner[:2]:
+                return
+            service = self._first.get("service_match")
+            if sender == "akd" and pid == self._owner[1] and service is None:
+                if self._forward is None:
+                    self._forward = receiver_pid
+                elif self._forward != receiver_pid:
+                    self._forward = ""  # Ambiguous receiver.
+            elif (sender == "adid" and receiver_pid == self._owner[1] and service
+                  and service[:2] == (sender, pid)):
+                self._back = True
 
     def feed(self, line: bytes):
         with self._lock:
@@ -74,15 +114,21 @@ class OriginEvents:
             counts[event] += 1
             counts[f"channel_{channel}"] += 1
             name = "key" if event in ("key_context", "key_decode") else event
-            if name in ("start", "end_fail", "key", "service_absent"):
+            if name in _AUTHORS:
                 counts[f"{name}_{role}"] += 1
             actor = (role, pid, tid)
             if event == "start":
                 self._depth += 1
+                self._forward = None
+                self._back = False
+                self._key_count = 0
                 self._first.clear()
                 # Without a request ID, quarantine overlaps until all ends arrive.
-                self._owner = actor[:2] if self._depth == 1 else None
+                self._owner = actor if self._depth == 1 else None
                 counts["ambiguous"] += self._depth > 1
+            elif event == "incomplete":
+                self._owner = None
+                self._first.clear()
             elif event == "start_fail":
                 if self._depth:
                     counts["ambiguous"] += 1
@@ -92,7 +138,7 @@ class OriginEvents:
                     counts["unpaired_end"] += 1
                     return
                 self._depth -= 1
-                if self._owner != actor[:2]:
+                if not self._owner or self._owner[:2] != actor[:2]:
                     counts["ambiguous"] += self._owner is not None
                     counts["unpaired_end"] += 1
                 elif event == "end_fail":
@@ -103,10 +149,14 @@ class OriginEvents:
                 self._first.clear()
                 self._owner = None
             elif name in _MARKERS:
+                if name == "key" and self._owner:
+                    self._key_count = min(2, self._key_count + 1)
                 scope = "inside" if self._depth else "outside"
-                counts[f"{scope}_{name}"] += 1
-                if self._owner:
-                    self._first.setdefault(name, actor)
+                markers = (name, "service_" + channel) if name == "service_absent" else (name,)
+                for marker in markers:
+                    counts[f"{scope}_{marker}"] += 1
+                    if self._owner:
+                        self._first.setdefault(marker, actor)
 
     def _failure(self, end):
         counts = self._counts
@@ -116,14 +166,32 @@ class OriginEvents:
         service = first.get("service_absent")
         for name, actor in first.items():
             counts["failure_" + name] += 1
-            if name in ("key", "service_absent"):
+            if name in _FIRST_AUTHORS:
                 counts[f"failure_{name}_{actor[0]}"] += 1
-            else:
+            if name in ("read_missing", "acm_absent"):
                 counts[f"failure_{name}_same_pid_as_end"] += actor[:2] == end[:2]
                 counts[f"failure_{name}_same_tid_as_end"] += actor == end
                 for other, label in (("key", "key"), ("service_absent", "service")):
                     if other in first and order.index(name) < order.index(other):
                         counts[f"failure_{name}_before_{label}"] += 1
+        counts["failure_start_end_same_tid"] += self._owner == end
+        direct = first.get("service_match")
+        if key and direct:
+            forward = direct[:2] == ("adid", self._forward)
+            counts["failure_peer_before_match"] += forward
+            counts["failure_peer_after_match"] += self._back
+            counts["failure_peer_both"] += forward and self._back
+            counts["failure_peer_both_single_key"] += forward and self._back and self._key_count == 1
+            direction = ("key_before_match" if order.index("key") < order.index("service_match")
+                         else "match_before_key")
+            counts["failure_" + direction] += 1
+            counts[f"failure_{direction}_same_tid"] += key == direct == end
+            counts["failure_start_key_match_end_same_tid"] += self._owner == key == direct == end
+        if "reference" in first:
+            for marker, label in (("key", "key"), ("service_match", "match")):
+                if marker in first:
+                    when = "before" if order.index("reference") < order.index(marker) else "after"
+                    counts[f"failure_reference_{when}_{label}"] += 1
         for unit, size in (("pid", 2), ("tid", 3)):
             if key:
                 counts[f"failure_key_end_same_{unit}"] += key[:size] == end[:size]

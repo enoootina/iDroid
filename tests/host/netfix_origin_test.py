@@ -30,6 +30,28 @@ class OriginTest(unittest.TestCase):
         for name, value in expected.items():
             self.assertEqual(counts["origin_" + name], value, name)
 
+    def test_peer_brackets_for_matching_processes_only(self):
+        def peer(role, pid, other, receiver):
+            self.events.peer((f"NETFIX AUTH_TRACE role={role} pid={pid} host=3 ms=2 stage=peer code=5 "
+                              f"status=0 detail={receiver} target={other} capped=0\n").encode())
+        def akd(event):
+            return record(event, "writev", "akd", pid=42)
+        for sender, receiver, response in ((42, 28, 42), (99, 28, 42), (42, 99, 42), (42, 28, 66)):
+            self.feed(akd("start"), akd("key_context"))
+            peer("akd", sender, "adid", receiver)
+            self.feed(record("service_absent", "match", "adid", pid=28))
+            peer("adid", 28, "akd", response)
+            self.feed(akd("end_fail"))
+        self.check(peer_to_adid=4, peer_to_akd=4, failure_peer_before_match=2,
+                   failure_peer_after_match=3, failure_peer_both=1, failure_peer_both_single_key=1)
+        self.feed(akd("start"), akd("key_context"))
+        peer("akd", 42, "adid", 28)
+        peer("akd", 42, "adid", 29)
+        self.feed(record("service_absent", "match", "adid", pid=28))
+        peer("adid", 28, "akd", 42)
+        self.feed(akd("end_fail"))
+        self.check(failure_peer_both=1, failure_peer_before_match=2)
+
     def test_strict_records(self):
         start = record("start")
         self.feed(start[:-1], start[:-1] + b"\r\n", start + start, b"guest " + start,
@@ -63,6 +85,43 @@ class OriginTest(unittest.TestCase):
                    failure_key_before_service_same_pid=0, failure_key_end_same_tid=1,
                    failure_key_service_same_tid=0, failure_service_end_same_tid=0,
                    failure_key_mobileactivationd=1, failure_service_absent_akd=1)
+
+    def test_direct_match_independent_of_notification(self):
+        self.feed("start", record("service_absent", "notify", tid=2), "key_context",
+                  record("service_absent", "match"), record("service_absent", "match", tid=3),
+                  "end_fail", record("start", tid=8), record("service_absent", "match"),
+                  "key_decode", "end_fail", "start", record("service_absent", "notify"),
+                  "key_decode", "end_fail")
+        self.check(inside_service_match=3, inside_service_notify=2, failure_service_match=2,
+                   failure_service_notify=2, failure_start_end_same_tid=2,
+                   failure_start_key_match_end_same_tid=1, failure_key_before_match_same_tid=1,
+                   failure_match_before_key_same_tid=1, failure_service_before_key=3,
+                   failure_service_before_key_same_tid=2, channel_notify=2, channel_match=3)
+
+    def test_reference_order_and_authors(self):
+        self.feed("reference", "start", record("service_absent", "notify"), "key_context",
+                  record("reference", role="ctkd"), record("service_absent", "match"),
+                  "reference", record("read_missing", "open"), record("acm_absent", "match", "akd"),
+                  record("acm_absent", "notify"), "end_fail", "start",
+                  record("service_absent", "match"), "reference", "key_decode", "end_fail",
+                  "start", record("service_absent", "notify"), "reference", "end_fail")
+        self.check(reference_adid=4, reference_ctkd=1, inside_reference=4, outside_reference=1,
+                   failure_reference=3, failure_reference_ctkd=1, failure_reference_adid=2,
+                   failure_reference_before_key=1, failure_reference_after_key=1,
+                   failure_reference_before_match=1, failure_reference_after_match=1,
+                   failure_read_missing_adid=1, failure_acm_absent_akd=1, failure_acm_absent_adid=0)
+
+    def test_incomplete_invalidates_only_open_attempts(self):
+        for channel in ("match", "notify", "open"):
+            self.feed(record("incomplete", channel))
+        self.check(incomplete=0)
+        for channel in ("write", "writev", "other", "fallback"):
+            self.feed("start", "key_context", record("incomplete", channel), "end_fail",
+                      "start", record("incomplete", channel), "end_ok")
+        self.check(incomplete=8, paired_successes=0, paired_failures=0, failure_key=0,
+                   unpaired_end=8, ambiguous=0)
+        self.feed("incomplete", "start", "end_ok")
+        self.check(incomplete=9, paired_successes=1)
 
     def test_ambiguity_and_recovery(self):
         self.feed("start", "start", "end_ok", "end_fail", "start", record("end_ok", pid=29),

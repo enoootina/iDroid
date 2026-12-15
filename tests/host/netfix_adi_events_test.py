@@ -54,7 +54,7 @@ class EventsTest(unittest.TestCase):
     def test_nearest_start_and_one_use_http(self):
         self.check(trace("stat"), HTTP, START, trace("write"), START, trace("stat", 2),
                    FAIL, FAIL, HTTP, HTTP.replace(b"200", b"500"), START, trace("write"),
-                   FAIL, start_http_200=2, start_http_other=1, start_ok=3,
+                   FAIL, start_http_200=2, start_http_other=1, start_status_500=1, start_ok=3,
                    source_start_other=3, source_end_other=3,
                    start_without_http_200=2, end_failed=3, paired_failures=2,
                    storage_events=4, stat=2, write=2, storage_missing=1, storage_errors=1,

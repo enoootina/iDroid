@@ -4,6 +4,11 @@ import re
 from threading import Lock
 
 
+_LIFECYCLE = re.compile(
+    rb"NETFIX AUTH_TRACE role=(akd|appleaccountd|appleidsetupd|adid|ctkd|mobileactivationd) "
+    rb"pid=[1-9]\d{0,9} host=[1-9]\d{0,9} ms=\d{1,20} stage=(start|exit) code=\d+ "
+    rb"status=\d+ detail=-?\d+ target=[a-z-]+ capped=[01]$"
+)
 _TRACE = re.compile(
     rb"NETFIX AUTH_TRACE role=adid pid=\d+ host=\d+ ms=\d+ "
     rb"stage=(storage|socket-error|exit) code=\d+ status=(\d+) detail=-?\d+ "
@@ -22,6 +27,8 @@ _LOOKUP = re.compile(
     rb"error_known=([01]) error=(-?\d+) descriptors=(\d+)$"
 )
 _HTTP = re.compile(rb"\bstart provisioning response code:\s*(\d{3})\b", re.I)
+_HTTP_OTHER = {str(n).encode(): f"start_status_{n}" for n in
+               (201, 202, 204, 301, 302, 307, 308, 400, 401, 403, 404, 408, 409, 422, 429, 500, 502, 503, 504)}
 _URL_FAILURE = re.compile(rb"\bNSURLErrorDomain\s+Code=-([1-9]\d*)\b")
 _URL_CODES = {
     str(code).encode(): f"url_error_{code}"
@@ -105,10 +112,14 @@ _OUTCOMES = (
 _FIELDS = frozenset((
     *("settings_" + alias + "_" + suffix for alias in SETTINGS_SERVICES
       for suffix in ("configured", "pruned", "unknown", "descriptor", "known", "errors")),
+    *("lifecycle_" + role + "_" + stage
+      for role in ("akd", "appleaccountd", "appleidsetupd", "adid", "ctkd", "mobileactivationd")
+      for stage in ("start", "exit")),
     *("source_" + marker + "_" + family for marker in ("start", "end", "key")
       for family in ("writev", "write", "wrapper", "process", "other")),
     "paired_successes", "anisette", "key_context", "key_decode",
     *(prefix + name for prefix in ("failure_", "success_") for name in _OUTCOMES),
+    *_HTTP_OTHER.values(), "start_status_other",
     "start_http_200", "start_http_other", "start_ok", "start_without_http_200",
     "end_ok", "end_failed", "end_other", "paired_failures",
     "lookup_replies", "lookup_descriptor", "lookup_known", "lookup_errors",
@@ -145,6 +156,8 @@ class Events:
     def _consume(self, line):
         counts = self._counts
         if b"NETFIX AUTH_TRACE" in line:
+            if match := _LIFECYCLE.fullmatch(line):
+                counts["lifecycle_" + match[1].decode("ascii") + "_" + match[2].decode("ascii")] += 1
             if match := _TRACE.search(line):
                 stage, status, target, capped = match.groups()
                 if stage == b"storage":
@@ -204,6 +217,8 @@ class Events:
             counts[_URL_CODES.get(failure[1], "url_error_other")] += 1
         if response := _HTTP.search(line):
             self._http_ok = response[1] == b"200"
+            if not self._http_ok:
+                counts[_HTTP_OTHER.get(response[1], "start_status_other")] += 1
             counts["start_http_200" if self._http_ok else "start_http_other"] += 1
         if b"ADIProvisioningStart" in line and _START_OK.search(line):
             counts["start_ok"] += 1

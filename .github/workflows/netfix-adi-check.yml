@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix Settings and idle registration comparison
+name: NetFix Settings account service activation comparison
 
 on:
   push:
@@ -29,29 +29,29 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: '424636cfab81fc8a2b3f8509d4f95c2b96a77216'
-  ACM_KERNEL_ARTIFACT_ID: '16859651648'
-  ACM_KERNEL_RUN_ID: '49498718994'
-  ACM_KERNEL_ZIP_SHA256: '96bb3db109142b9a5f4f9dd9f343269f9f4c6baa2f2ce64ca80a6bf2f1b2c69e'
+  PRODUCTION_SHA: 'd374be53d5aaafa08c94a4522993ebcb9b2ef310'
+  ACM_KERNEL_ARTIFACT_ID: '16858433532'
+  ACM_KERNEL_RUN_ID: '49500012163'
+  ACM_KERNEL_ZIP_SHA256: '38aa60b6f3b58aa2b00b912bc0794d65f5a9eb14d537479e451c973384f5b9e1'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ZIP_SIZE: '8079440'
-  ACM_KERNEL_SHA256: '0737c78ab047bb5dca440d7c513c99c18b9261767388a13477607e8af5a64653'
+  ACM_KERNEL_ZIP_SIZE: '8080581'
+  ACM_KERNEL_SHA256: '84fe5378a2614ac382641d21d253a4a232b4863ea31aebd394e002253b34e06f'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   runtime:
-    name: First boot (${{ matrix.first_screen }})
+    name: Settings (${{ matrix.activation }})
     if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-adi-checks'
     strategy:
       fail-fast: false
       matrix:
-        # Separate fresh volumes and the same observation period after boot.
-        first_screen: [settings, home]
+        # Same kernel, firmware and screen. Vary only the three jobs’ start policy.
+        activation: [original, demand]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
@@ -59,7 +59,8 @@ jobs:
       SETTINGS_SCOPE: first
       SETTINGS_STOP_MODE: immediate
       SETTINGS_PROFILE: restored
-      SETTINGS_FIRST_SCREEN: ${{ matrix.first_screen }}
+      SETTINGS_FIRST_SCREEN: settings
+      SETTINGS_ACTIVATION: ${{ matrix.activation }}
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
       RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source

@@ -26,7 +26,13 @@ host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 boot = host.boot
 FIELDS = tuple(sorted(Events().snapshot() | OriginEvents().snapshot()))
-SCREEN_SECONDS = 90
+SCREEN_SECONDS = 135
+ACCOUNT_JOBS = {
+    "akd": "com.apple.ak.auth.xpc",
+    "appleaccountd": "com.apple.aa.daemon.xpc",
+    "appleidsetupd": "com.apple.appleidsetup.xpc",
+}
+ACTIVATION = ("RunAtLoad", "KeepAlive", "LaunchEvents")
 REQUIRED = {"start_http_200", "start_ok", "end_failed", "end_ok", "anisette", "key_context",
             "key_decode", "reference", "storage_events", "storage_capped", "paired_failures",
             "paired_successes"}
@@ -45,6 +51,8 @@ class Observations:
             if line.startswith(b"NETFIX AUTH_ORIGIN "):
                 self._origin.feed(line)
             else:
+                if line.startswith(b"NETFIX AUTH_TRACE "):
+                    self._origin.peer(line)
                 self._legacy.feed(line)
 
     def snapshot(self, boundary=False):
@@ -134,6 +142,53 @@ def prepare_restart(root, source, identity, disk):
     if data_id(root) != identity or disk_id(root) != disk:
         raise RuntimeError("volume replaced by data preparation")
     print("NETFIX_ADI restart data_prepared=1 same_disk=1")
+
+
+def account_profile(root, source, policy):
+    """Check all semantic differences from the default, before booting."""
+    if policy not in ("original", "demand"):
+        raise ValueError("unrecognized account policy")
+    cache = root / "System/Library/xpc/launchd.plist"
+    original = cache.with_suffix(".plist.orig")
+    overrides = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+    if any(p.resolve() != p for p in (cache, original, overrides)):
+        raise ValueError("invalid job files")
+    pristine = original.read_bytes()
+    prior = plistlib.loads(pristine)["LaunchDaemons"]
+    disabled = plistlib.loads(overrides.read_bytes())
+    expected = plistlib.loads(cache.read_bytes())
+    jobs = expected["LaunchDaemons"]
+    changed = 0
+    for role, endpoint in ACCOUNT_JOBS.items():
+        name = "com.apple." + role
+        owners = [k for k, v in prior.items() if isinstance(v, dict) and v.get("Label") == name]
+        declared = [k for k, v in prior.items() if isinstance(v, dict)
+                    and isinstance(v.get("MachServices"), dict) and endpoint in v["MachServices"]]
+        if (len(owners) != 1 or owners != declared or jobs.get(owners[0]) != prior[owners[0]]
+                or name in disabled):
+            raise ValueError("unexpected account activation baseline")
+        key = owners[0]
+        service = prior[key]["MachServices"][endpoint]
+        if service is not True and not isinstance(service, dict):
+            raise ValueError("inactive account service")
+        fields = [int(field in prior[key]) for field in ACTIVATION]
+        changed += int(any(fields))
+        print(f"NETFIX_ADI activation role={role} load={fields[0]} keep={fields[1]} events={fields[2]}")
+        if policy == "demand":
+            for field in ACTIVATION:
+                jobs[key].pop(field, None)
+    if not changed:
+        raise ValueError("identical account activation policies")
+    # Both samples repeat fwprep job. No hand editing of guest files.
+    args = [str(source / "build/host/fwprep"), "job", "-root", str(root)]
+    if policy == "demand":
+        args.append("-account-on-demand")
+    subprocess.run(args, env=boot.child_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=True, timeout=180)
+    if (original.read_bytes() != pristine or plistlib.loads(cache.read_bytes()) != expected
+            or plistlib.loads(overrides.read_bytes()) != disabled):
+        raise ValueError("unexpected activation differences")
+    print(f"NETFIX_ADI activation demand={int(policy == 'demand')} configurable={changed} verified=1")
 
 
 def check_clean(root):
@@ -332,7 +387,7 @@ def verified_phase(data):
             == data["paired_successes"] == data["start_ok"] == data["end_ok"]):
         return False
     return not any(data["origin_" + key] for key in (
-        "crossing", "ambiguous", "unpaired_end", "capped", "start_fail", "end_fail", "end_other",
+        "crossing", "ambiguous", "unpaired_end", "capped", "incomplete", "start_fail", "end_fail", "end_other",
         "key_context", "key_decode", "reference", "anisette"))
 
 
@@ -359,6 +414,8 @@ def run_guest(label, root, work, source, flags, identity):
     check_clean(root)
     reset_fifo(work)
     home = host.prepare(root, source)
+    if "SETTINGS_ACTIVATION" in os.environ:
+        account_profile(root, source, os.environ["SETTINGS_ACTIVATION"])
     check_clean(root)
     if data_id(root) != identity or home.exists() or home.is_symlink():
         raise ValueError("unexpected state before boot")

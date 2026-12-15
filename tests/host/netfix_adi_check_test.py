@@ -21,6 +21,63 @@ spec.loader.exec_module(adi)
 
 
 class BootIsolation(unittest.TestCase):
+    def test_activation_verified_against_preserved_source(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            original = root / "System/Library/xpc/launchd.plist.orig"
+            cache = original.with_suffix("")
+            overrides = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+            original.parent.mkdir(parents=True)
+            overrides.parent.mkdir(parents=True)
+            overrides.write_bytes(plistlib.dumps({"example.unrelated": True}))
+            jobs = {role: {"Label": "com.apple." + role, "MachServices": {endpoint: True},
+                           "KeepAlive": True, "LaunchEvents": {"test": {}}, "RunAtLoad": True}
+                    for role, endpoint in adi.ACCOUNT_JOBS.items()}
+            base = plistlib.dumps({"LaunchDaemons": jobs, "other": 1})
+            original.write_bytes(base)
+            cache.write_bytes(base)
+            def simulate(args, **kw):
+                if "-account-on-demand" in args:
+                    doc = plistlib.loads(base)
+                    for job in doc["LaunchDaemons"].values():
+                        for attr in adi.ACTIVATION:
+                            del job[attr]
+                    cache.write_bytes(plistlib.dumps(doc))
+            with patch.object(adi.subprocess, "run", side_effect=simulate) as run:
+                adi.account_profile(root, root, "original")
+                self.assertNotIn("-account-on-demand", run.call_args.args[0])
+                adi.account_profile(root, root, "demand")
+                self.assertIn("-account-on-demand", run.call_args.args[0])
+                self.assertEqual(original.read_bytes(), base)
+                with self.assertRaises(ValueError):
+                    adi.account_profile(root, root, "demand")
+                with self.assertRaises(ValueError):
+                    adi.account_profile(root, root, "unexpected")
+                self.assertEqual(run.call_count, 2)
+            cache.write_bytes(base)
+            def change_other(*args, **kw):
+                cache.write_bytes(plistlib.dumps({"LaunchDaemons": jobs, "other": 0}))
+            with patch.object(adi.subprocess, "run", side_effect=change_other), self.assertRaises(ValueError):
+                adi.account_profile(root, root, "original")
+            cache.write_bytes(base)
+            overrides.write_bytes(plistlib.dumps({"com.apple.akd": True}))
+            with patch.object(adi.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    adi.account_profile(root, root, "demand")
+                run.assert_not_called()
+
+    def test_role_activation_traces_use_fixed_names(self):
+        events = adi.Observations()
+        line = b"NETFIX AUTH_TRACE role=akd pid=27 host=202 ms=8 stage=start code=0 status=0 detail=0 target=none capped=0\n"
+        events.feed(line)
+        events.feed(line.replace(b"start", b"exit"))
+        events.feed(line.replace(b"akd", b"appleaccountd"))
+        events.feed(b"untrusted " + line)
+        events.feed(line.replace(b"akd", b"not-a-role"))
+        result = {k: v for k, v in events.snapshot().items() if v}
+        self.assertEqual(result, {"lifecycle_akd_start": 1, "lifecycle_akd_exit": 1,
+                                  "lifecycle_appleaccountd_start": 1})
+
     def test_guest_probe_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -288,14 +345,14 @@ class BootIsolation(unittest.TestCase):
         stop()
         self.assertTrue(adi.verified_phase(delta(before)))
         self.assertFalse(adi.verified_phase(events.snapshot()))
-        for key in ("origin_capped", "origin_ambiguous", "origin_key_context", "origin_start_fail"):
+        for key in ("origin_capped", "origin_ambiguous", "origin_incomplete", "origin_key_context", "origin_start_fail"):
             self.assertFalse(adi.verified_phase(dict(delta(before), **{key: 1})))
         events.feed(b"ADIProvisioningEnd succeeded\n")
         self.assertFalse(adi.verified_phase(delta(before)))
 
     def test_observation_period_includes_navigation(self):
         with (patch.object(adi.ui, "reach_form", return_value=True),
-              patch.object(adi.time, "monotonic", side_effect=[100, 145, 300, 399]),
+              patch.object(adi.time, "monotonic", side_effect=[100, 145, 300, 450]),
               patch.object(adi.time, "sleep") as sleep):
             self.assertTrue(adi.observe_screen("first", "settings", None, None, None))
             sleep.assert_called_with(adi.SCREEN_SECONDS - 45)
