@@ -19,7 +19,11 @@ apksigner sign --ks out/debug.p12 --ks-pass env:pw out/check.apk
 rm out/debug.p12
 unset pw
 image='system-images;android-35;google_apis;x86_64'
-echo no | avdmanager create avd --name lab --package "$image"
+export ANDROID_USER_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+avdmanager create avd --name lab --package "$image" --device pixel_6 --force </dev/null
+if [ ! -f "$ANDROID_AVD_HOME/lab.ini" ]; then find "$HOME" -name lab.ini -print; exit 1; fi
+emulator -list-avds
 emulator -avd lab -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -camera-back none >out/emulator.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
