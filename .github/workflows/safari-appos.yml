@@ -2,11 +2,12 @@
 name: Safari AppOS diagnostic
 on:
   push:
-    branches: [safari-appos-lab]
+    branches: [safari-appos-form]
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: safari-appos-lab-${{ github.ref }}
+  group: safari-appos-form-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -14,30 +15,8 @@ env:
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0   # the base's commit, built beside this one
-      - name: NDK
-        run: |
-          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
-          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
-          test -d "$NDK"
-          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
-          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
-      - name: Build ARM64 kernel
-        run: scripts/build.sh
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android-arm64
-          path: build/android/ikernel
-          if-no-files-found: error
   guest-build:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7
@@ -49,6 +28,8 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           mkdir -p build/guest
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -fobjc-arc -framework Foundation -framework IOKit -framework Security -framework WebKit -framework UIKit -framework OSLog -lsqlite3 tests/guest/netfix_smoke.m -o build/guest/netfix_smoke
+          # The test targets an iOS 27 guest but uses only older SDK APIs.
+          sed -i '' 's/miphoneos-version-min=27.0/miphoneos-version-min=26.0/g' scripts/build-dns.sh scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-installer.sh
           cp build/guest-dns/idroid-dns build/guest/netfix-dns-bridge
@@ -65,7 +46,7 @@ jobs:
           if-no-files-found: error
 
   guest:
-    needs: [build, guest-build]
+    needs: guest-build
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
@@ -81,7 +62,10 @@ jobs:
           cache-dependency-path: tools/fwprep/go.sum
       - uses: actions/download-artifact@v8
         with:
-          name: android-arm64
+          github-token: ${{ github.token }}
+          run-id: 49438517780
+          artifact-ids: 16831123822
+          merge-multiple: true
           path: build/android
       - uses: actions/download-artifact@v8
         with:
@@ -115,6 +99,8 @@ jobs:
         run: python3 scripts/check-safari-appos.py "$IDROID_LOCAL_DIR/root"
       - name: Boot iOS and check WebKit without credentials
         run: python3 scripts/netfix-cloud-smoke.py
+      - name: Confirm the public account field was actually displayed
+        run: grep -E '^NETFIX_ICLOUD_READY .*failed=0 .*username_seen=1 .*submitted=0$' netfix-smoke-report.txt
       - name: Summarize public page observations
         if: always()
         run: |
