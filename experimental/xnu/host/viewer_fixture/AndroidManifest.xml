@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.enoootina.netfix.viewerfixture">
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="33" />
+    <application android:name="com.asoft.ios.XnuRuntime" android:label="Viewer fixture"
+        android:allowBackup="false" android:extractNativeLibs="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name="com.asoft.ios.XnuViewer" android:exported="true" />
+    </application>
+</manifest>

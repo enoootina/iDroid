@@ -19,8 +19,27 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: NetFix-XNU
-          run-id: 49623748177
+          run-id: 49627020825
           github-token: ${{ github.token }}
+      - uses: actions/checkout@v7
+        with:
+          ref: 714663c3f05575a2c8537e9edf8aa7836724627c
+          path: build/panel
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: alpersamur3/asoft-ios-android
+          ref: c6d9f02de10e47fccddaf26c2d2969dfe38102f5
+          path: build/adapter
+          persist-credentials: false
+      - name: Compile isolated emulator viewer against a synthetic display and input peer
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          bash experimental/xnu/host/viewer_fixture/build.sh
+          if ! /usr/bin/python3 -c 'import PIL'; then
+            sudo apt-get -qq update
+            sudo apt-get -yq --no-install-recommends install python3-pil > /dev/null
+          fi
       - name: Boot disposable emulator and test Android screens
         run: |
           set -euo pipefail
@@ -59,6 +78,11 @@ jobs:
             adb -s emulator-5554 logcat -d -b crash | tail -36
             exit 1
           }
+          /usr/bin/python3 experimental/xnu/host/viewer_test.py || {
+            adb -s emulator-5554 logcat -d -b crash | tail -36
+            adb -s emulator-5554 logcat -d -s hosted NetFixFixture | tail -40
+            exit 1
+          }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -81,7 +105,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: NetFix-XNU
-          run-id: 49623748177
+          run-id: 49627020825
           github-token: ${{ github.token }}
       - uses: actions/setup-go@v7
         with:
@@ -89,7 +113,7 @@ jobs:
           cache: false
       - name: Verify the actual APK and build firmware preparation
         run: |
-          echo '84305ad2ebcc29626fd513454314249fd5eeda49e8ed28fb50502885183ca11f  NetFix-XNU.apk' | sha256sum --check
+          echo 'b76db15a5446d30f887ae25a20e0f79e39916b73a1cefffe1bffa37d7d150d1a  NetFix-XNU.apk' | sha256sum --check
           if ! command -v tesseract; then
             sudo apt-get -qq update
             sudo apt-get -qy --no-install-recommends install tesseract-ocr tesseract-ocr-eng >/dev/null
