@@ -43,7 +43,10 @@ public final class ArmCheck {
         x.prepareSession();
         System.out.println("XNU_IMAGE verified=1");
         File dst = new File(x.root, "boot.txt");
-        ProcessBuilder b = new ProcessBuilder(x.command(4096)).directory(x.root).redirectErrorStream(true).redirectOutput(dst);
+        List<String> cmd = x.command(4096);
+        // Same HostedDisplay 100% fast settings as the Android inner-display profile.
+        cmd.addAll(List.of("--set","width=1968","--set","height=2184","--set","render=fast"));
+        ProcessBuilder b = new ProcessBuilder(cmd).directory(x.root).redirectErrorStream(true).redirectOutput(dst);
         b.environment().clear();
         Process p = b.start();
         try {
@@ -56,13 +59,14 @@ public final class ArmCheck {
                 }
                 if (first >= 0 && i-first >= 45 && new File(x.session, "display.sock").exists()) {
                     System.out.println("XNU_BOOT alive_after_frame=45 display_socket=1");
-                    Process display = new ProcessBuilder("build/probe-frame",new File(x.session,"display.sock").getPath())
+                    Process display = new ProcessBuilder("/usr/bin/python3","-u","experimental/xnu/host/interaction.py",
+                            x.session.getPath())
                             .inheritIO().start();
-                    if (!display.waitFor(55,TimeUnit.SECONDS)) {
+                    if (!display.waitFor(245,TimeUnit.SECONDS)) {
                         display.destroyForcibly();
                         throw new IOException("No display response");
                     }
-                    if (display.exitValue()!=0 || !p.isAlive()) throw new IOException("No visible display data");
+                    if (display.exitValue()!=0 || !p.isAlive()) throw new IOException("Guest interaction failed");
                     return;
                 }
                 if (i%15 == 0) System.out.println("XNU_BOOT elapsed=" + i);

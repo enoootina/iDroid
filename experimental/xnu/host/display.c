@@ -10,10 +10,10 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     volatile int stop = 0;
     int fd = xhd_connect(argv[1], 12000, &stop);
-    if (fd < 0) { printf("XNU_FRAME connect=%d\n", fd); return 3; }
+    if (fd < 0) { fprintf(stderr,"XNU_FRAME connect=%d\n", fd); return 3; }
     struct xhd_frame f = {0};
     int hello = xhd_recv_hello(fd, &f, 6000);
-    if (hello < 0) { printf("XNU_FRAME hello=%d\n",hello); return 4; }
+    if (hello < 0) { fprintf(stderr,"XNU_FRAME hello=%d\n",hello); return 4; }
     int varied=0, events=0;
     time_t start=time(NULL);
     do {
@@ -34,8 +34,28 @@ int main(int argc, char **argv) {
         if (high>low+30) varied++;
         if (varied>=3) break;
     } while (time(NULL)-start<30);
-    printf("XNU_FRAME width=%u height=%u updates=%d nonuniform=%d\n",f.width,f.height,events,varied);
+    fprintf(stderr,"XNU_FRAME width=%u height=%u updates=%d nonuniform=%d\n",f.width,f.height,events,varied);
+    if (varied < 3 || f.width != 1312 || f.height != 1456) return 5;
+    // Keep draining even while the OCR client is busy. A request returns one
+    // grayscale frame over a private pipe, never to a file or the CI log.
+    for (;;) {
+        struct pollfd p[] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+        if (poll(p,2,10000) < 0) return 6;
+        struct xhd_rect damage = {0};
+        if (p[0].revents && xhd_drain(fd,&f,&damage)<0) return 7;
+        if (!p[1].revents) continue;
+        char next;
+        if (read(STDIN_FILENO,&next,1) != 1 || next!='F') break;
+        unsigned char row[1312];
+        for (unsigned y=0;y<f.height;y++) {
+            const unsigned char *v = f.pixels + y*f.stride;
+            for (unsigned x=0;x<f.width;x++,v+=4)
+                row[x] = (v[0]*29 + v[1]*150 + v[2]*77) >> 8;
+            if (fwrite(row,1,sizeof row,stdout)!=sizeof row) return 8;
+        }
+        fflush(stdout);
+    }
     xhd_frame_close(&f);
     close(fd);
-    return varied>=3?0:5;
+    return 0;
 }

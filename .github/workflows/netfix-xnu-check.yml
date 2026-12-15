@@ -34,7 +34,7 @@ jobs:
       - name: Install system emulator for the two image preparation tasks
         run: |
           sudo apt-get -qq update
-          sudo apt-get -qy --no-install-recommends install qemu-system-arm libandroid-json-java >/dev/null
+          sudo apt-get -qy --no-install-recommends install qemu-system-arm libandroid-json-java python3-pil tesseract-ocr tesseract-ocr-eng >/dev/null
           command -v qemu-system-aarch64
           qemu-system-aarch64 -cpu help | grep -E "cortex-a7[26]"
       - name: Build the setup adapter and the public compression library
@@ -61,8 +61,8 @@ jobs:
       - name: Build XNU kernel collection and check its manifest
         timeout-minutes: 14
         run: bash experimental/xnu/host/run.sh manifest
-      - name: Require ready, persistent engine and actual nonuniform frame
-        timeout-minutes: 8
+      - name: Require Fold frame, Settings and a return Home on a fresh guest
+        timeout-minutes: 11
         run: bash experimental/xnu/host/run.sh boot
       - name: Discard guest and diagnostic files
         if: always()
