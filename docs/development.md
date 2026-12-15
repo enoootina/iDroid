@@ -94,6 +94,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--only PROG,…` | Trace only the named programs |
 | `fwprep job -root DIR -account-on-demand` | On a disposable prepared phone root, compare the ordinary on-demand policy for akd, appleaccountd and appleidsetupd. Validate original job ownership before writing. Run `fwprep job -root DIR` to restore the normal profile from the preserved originals. This is a job activation comparison only. |
 | `--log auth-origin` | Opt-in writer correlation for the isolated pre-account test. For four allowlisted daemons it emits bounded events for fixed messages already sampled by `trap`, empty IOKit queries and missing reads seen by `auth-storage`. The process and host thread identify the caller only. A guest may relay another service's error. No payload, class names or file paths are added. Other log options remain independent. |
+| `--log link-status` | Counts guest en0 link-quality reads and requests for interface state. Logs only fixed groups and outcomes across all processes, independently of `--only`, limited to 256 records per process per minute. A good metric reflects an IPv4 source, without confirming connectivity to Apple. |
 | `--log auth-storage` | Opt-in diagnostics for `adid` only. Records bounded categories of file and descriptor operations, Darwin errno, and a parent-directory observation when an open returns ENOENT. The event has no path, descriptor, byte count or payload. An observed parent may change between calls. Other logging options are independent. |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--audit-acm` | Experimental diagnostic endpoint for `AppleCredentialManager`, disabled by default. Adds a service only to the in-memory registry; opens a diagnostic connection and rejects every external method with `kIOReturnUnsupported`. Logs at most 128 metadata records per boot, without input bytes, scalar values, addresses or handles. This is an ABI investigation, not a login or credential implementation; it is independent of `--log` and leaves firmware files unchanged. |
@@ -203,3 +204,12 @@ host scripts. To add a new patch to the shared cache:
   boot, see `scripts/test-audio.sh`.
 - **Unsigned guest binaries:** `dyld` refuses unsigned code in the root; an ad hoc signature
   (`codesign -s -`) is enough.
+
+### Comparing startup rules in Settings
+
+For a disposable iPhone root only, use `fwprep job -root DIR -settings-startup push` to
+keep the existing push job's original startup fields or use `-settings-startup providers`
+for the existing adid and ctkd jobs. Their default mode is on demand. No executable,
+Mach service, entitlement or authentication decision is replaced. A normal `fwprep job`
+rebuilds the default cache from the preserved original. This experiment is independent
+of the optional ACM probe. It does not submit a user account.

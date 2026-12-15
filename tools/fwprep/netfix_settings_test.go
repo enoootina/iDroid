@@ -298,3 +298,92 @@ func TestNetFixSettingsMigration(t *testing.T) {
 		})
 	}
 }
+
+func TestNetFixSettingsStartup(t *testing.T) {
+	jobs := settingsAccountJobs()
+	for _, name := range []string{"apsd", "ctkd", "adid"} {
+		label := "com.apple." + name
+		jobs[name] = map[string]any{
+			"Label":            label,
+			"MachServices":     map[string]any{label + ".service": true},
+			"RunAtLoad":        true,
+			"KeepAlive":        map[string]any{"NetworkState": true},
+			"LaunchEvents":     map[string]any{"example.event": map[string]any{}},
+			"ProgramArguments": []any{"/example/" + name},
+		}
+	}
+	root, cache, stamp, overrides := settingsAccountRoot(t, "iPhone OS", jobs)
+	original := settingsAccountBytes(t, cache+".orig")
+	var baseline, disabled []byte
+	for n, profile := range []string{"", "push", "providers", "providers", "push", ""} {
+		if err := jobCmd([]string{"-root", root, "-settings-startup", profile}); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			baseline = settingsAccountBytes(t, cache)
+			disabled = settingsAccountBytes(t, overrides)
+		}
+		var expected, actual, flags, flagsNow map[string]any
+		for _, pair := range []struct {
+			raw []byte
+			dst *map[string]any
+		}{{baseline, &expected}, {settingsAccountBytes(t, cache), &actual}, {disabled, &flags}, {settingsAccountBytes(t, overrides), &flagsNow}} {
+			if _, err := plist.Unmarshal(pair.raw, pair.dst); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, name := range []string{"apsd", "ctkd", "adid"} {
+			if profile == "push" && name == "apsd" || profile == "providers" && name != "apsd" {
+				expected["LaunchDaemons"].(map[string]any)[name] = jobs[name]
+			}
+		}
+		if !reflect.DeepEqual(expected, actual) || !reflect.DeepEqual(flags, flagsNow) ||
+			!bytes.Equal(original, settingsAccountBytes(t, cache+".orig")) ||
+			(profile == "") != (string(settingsAccountBytes(t, stamp)) == launchdPruneVersion) {
+			t.Fatalf("unexpected startup changes at step %d", n)
+		}
+	}
+}
+
+func TestNetFixSettingsStartupReject(t *testing.T) {
+	for _, test := range []string{"absent", "duplicate", "inactive", "disabled", "shared", "unknown", "combo", "Watch OS", "macOS"} {
+		t.Run(test, func(t *testing.T) {
+			label := "com.apple.apsd"
+			job := map[string]any{"Label": label, "MachServices": map[string]any{"example.push": true}}
+			jobs := map[string]any{"push": job}
+			args := []string{"-settings-startup", "push"}
+			product := "iPhone OS"
+			switch test {
+			case "absent":
+				delete(jobs, "push")
+			case "duplicate":
+				jobs["also"] = job
+			case "inactive":
+				job["MachServices"] = map[string]any{"example.push": false}
+			case "disabled":
+				job["Disabled"] = true
+			case "shared":
+				jobs["also"] = map[string]any{"Label": "other", "MachServices": job["MachServices"]}
+			case "unknown":
+				args[1] = "unknown"
+			case "combo":
+				args = append(args, "-account-on-demand")
+			case "Watch OS", "macOS":
+				product = test
+			}
+			root, cache, stamp, overrides := settingsAccountRoot(t, product, jobs)
+			before := map[string][]byte{}
+			for _, path := range []string{cache, cache + ".orig", stamp, overrides} {
+				before[path] = settingsAccountBytes(t, path)
+			}
+			if err := jobCmd(append(args, "-root", root)); err == nil {
+				t.Fatal("invalid configuration accepted")
+			}
+			for path, b := range before {
+				if !bytes.Equal(b, settingsAccountBytes(t, path)) {
+					t.Fatal("invalid profile modified a file")
+				}
+			}
+		})
+	}
+}

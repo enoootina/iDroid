@@ -18,6 +18,7 @@ enum class Log : uint32_t {
   kCaller = 1u << 6,   // with trap: the guest return address of each call
   kFrames = 1u << 7,   // the display: swaps a second and how long each waited for its picture;
                        // a moving finger's samples a second and how they were spaced
+  kLinkStatus = 1u << 10,  // opt-in en0 ioctl result categories, no addresses
   kAuthOrigin = 1u << 9,  // opt-in fixed writer and empty service match categories
   kAuthStorage = 1u << 8,  // opt-in adid I/O outcome categories, no paths or data
 };

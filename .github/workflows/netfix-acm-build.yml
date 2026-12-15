@@ -3,11 +3,11 @@
 # Diagnostic kernel only. This workflow neither builds an APK nor reports a
 # successful sign-in. Both ACM modes remain off unless explicitly enabled by
 # the isolated native-runtime harness. Empty-context responses are experimental.
-name: NetFix Settings kernel and service tests
+name: NetFix Settings link and service startup build
 
 on:
   push:
-    branches: [netfix-settings-compat]
+    branches: [netfix-settings-link]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   fwprep:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-compat'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-link'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -40,7 +40,7 @@ jobs:
           go test -count=1 -run '^Test(HSAProvider|NetFixSettings)' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
           go test -count=1 ./...
   build:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-compat'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-link'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

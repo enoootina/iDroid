@@ -537,7 +537,7 @@ func accountEndpoints(doc map[string]any) (map[string]string, error) {
 // Validate the preserved source before touching disabled overrides, even
 // when a stamp would allow the cache to be reused. Only prepared roots
 // participate in this comparison.
-func checkAccountOriginal(root string) error {
+func checkAccountOriginal(root, startup string) error {
 	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	if _, err := os.Stat(cache); err != nil {
 		return err
@@ -550,7 +550,11 @@ func checkAccountOriginal(root string) error {
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
 		return err
 	}
-	_, err = accountEndpoints(doc)
+	if startup != "" {
+		_, err = startupJobs(doc, startup)
+	} else {
+		_, err = accountEndpoints(doc)
+	}
 	return err
 }
 
@@ -560,14 +564,60 @@ func checkAccountOriginal(root string) error {
 // on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
 // keeping their MachServices intact so they still launch on demand.
 func pruneLaunchdCache(root string) error {
-	return pruneLaunchdCacheProfile(root, false)
+	return pruneLaunchdCacheProfile(root, false, "")
 }
 
-// The diagnostic switch changes only how the three existing account jobs
-// start. Each transition rebuilds from the original job cache, including
-// a return to the default. Do not change global job lists between calls.
-func pruneLaunchdCacheProfile(root string, accountOnDemand bool) error {
+// These jobs are already present in the phone cache. Compare the original
+// activation policy with the default on-demand policy, without creating an
+// endpoint, modifying access checks or copying a job from a different root.
+func startupJobs(doc map[string]any, profile string) (map[string]bool, error) {
+	var labels []string
+	switch profile {
+	case "push":
+		labels = []string{"com.apple.apsd"}
+	case "providers":
+		labels = []string{"com.apple.adid", "com.apple.ctkd"}
+	default:
+		return nil, fmt.Errorf("unknown Settings startup profile")
+	}
+	jobs, _ := doc["LaunchDaemons"].(map[string]any)
+	selected := make(map[string]bool)
+	for _, label := range labels {
+		var owner map[string]any
+		count := 0
+		for _, raw := range jobs {
+			job, _ := raw.(map[string]any)
+			if job["Label"] == label {
+				count++
+				owner = job
+			}
+		}
+		services, _ := owner["MachServices"].(map[string]any)
+		if count != 1 || len(services) == 0 || owner["Disabled"] == true {
+			return nil, fmt.Errorf("absent, disabled or ambiguous startup job %s", label)
+		}
+		active := false
+		for name, value := range services {
+			_, options := value.(map[string]any)
+			if name != "" && (value == true || options) && netFixOwns(doc, label, name) {
+				active = true
+				break
+			}
+		}
+		if !active {
+			return nil, fmt.Errorf("no active service for %s", label)
+		}
+		selected[label] = true
+	}
+	return selected, nil
+}
+
+// Rebuild from the unmodified cache on every profile transition.
+func pruneLaunchdCacheProfile(root string, accountOnDemand bool, startup string) error {
 	version := launchdPruneVersion
+	if startup != "" {
+		version += "settings-startup-v1-" + startup + "\n"
+	}
 	if accountOnDemand {
 		version += "accounts-on-demand-v1\n"
 	}
@@ -610,7 +660,15 @@ func pruneLaunchdCacheProfile(root string, accountOnDemand bool) error {
 	}
 
 	watch := isWatch(root)
-	if err := pruneLaunchdDocFor(doc, watch); err != nil {
+	var preserved map[string]bool
+	if startup != "" {
+		var err error
+		preserved, err = startupJobs(doc, startup)
+		if err != nil {
+			return err
+		}
+	}
+	if err := pruneLaunchdWithStartup(doc, watch, preserved); err != nil {
 		return err
 	}
 	if accountOnDemand {
@@ -711,6 +769,10 @@ func deferLaunchdJob(job map[string]any) {
 }
 
 func pruneLaunchdDocFor(doc map[string]any, watch bool) error {
+	return pruneLaunchdWithStartup(doc, watch, nil)
+}
+
+func pruneLaunchdWithStartup(doc map[string]any, watch bool, preserved map[string]bool) error {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
 		for _, l := range disabledLabels(watch) {
@@ -740,7 +802,9 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) error {
 				continue
 			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
-			deferLaunchdJob(job)
+			if !preserved[label] {
+				deferLaunchdJob(job)
+			}
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {
@@ -841,16 +905,20 @@ func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	accountOnDemand := fl.Bool("account-on-demand", false, "compare phone account job activation on a disposable root")
+	startup := fl.String("settings-startup", "", "retain original push or providers activation on a disposable phone root")
 	recoverPoster := fl.Bool("recover-poster", false, "back up invalid poster state after a confirmed crash loop")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
-	if *accountOnDemand && (isMac(*root) || isWatch(*root) || *recoverPoster) {
+	if *startup != "" && *accountOnDemand {
+		return fmt.Errorf("conflicting Settings startup profiles")
+	}
+	if (*accountOnDemand || *startup != "") && (isMac(*root) || isWatch(*root) || *recoverPoster) {
 		return fmt.Errorf("account activation comparison requires an isolated phone root")
 	}
-	if *accountOnDemand {
-		if err := checkAccountOriginal(*root); err != nil {
+	if *accountOnDemand || *startup != "" {
+		if err := checkAccountOriginal(*root, *startup); err != nil {
 			return err
 		}
 	}
@@ -866,7 +934,7 @@ func jobCmd(args []string) error {
 	if err := disableRootDaemons(*root, filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")); err != nil {
 		return err
 	}
-	if err := pruneLaunchdCacheProfile(*root, *accountOnDemand); err != nil {
+	if err := pruneLaunchdCacheProfile(*root, *accountOnDemand, *startup); err != nil {
 		return err
 	}
 	if err := refreshWatchCachePatches(*root); err != nil {

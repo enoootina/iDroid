@@ -16,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "auth_trace.h"
 #include "darwin.h"
 #include "path.h"
 #include "proc.h"
@@ -24,6 +25,24 @@
 namespace idroid::trap {
 namespace {
 namespace d = idroid::darwin;
+
+// Observe what guest clients actually ask for. No process names, addresses,
+// guest values or identifiers are emitted. Keep this independent of --only,
+// so observing configd does not also enable its trap or payload logs.
+void link_observation(const char* query, const char* result) {
+  if (!log_on(Log::kLinkStatus)) return;
+  const int saved = errno;
+  static auth_trace::WindowBudget budget;
+  const auto n = budget.take(auth_trace::monotonic_ms(), auth_trace::kLimit);
+  if (n) {
+    const char* current = auth_trace::active();
+    const char* role = current && !strcmp(current, "apsd") ? "push" :
+                       current && !strcmp(current, "akd") ? "account" : "other";
+    logf("NETFIX_LINK query=%s result=%s role=%s capped=%u", query, result, role,
+         n == auth_trace::kLimit ? 1u : 0u);
+  }
+  errno = saved;
+}
 
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
@@ -493,7 +512,15 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     case 0xc020695bu:  // SIOCGIFCAP
     case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
-    case 0xc020698au: return answer(lo || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
+    case 0xc020698au: {  // SIOCGIFLINKQUALITYMETRIC
+      const bool online = lo || net_if_info().addr;
+      answer(online ? 100 : -2);
+      if (!lo) link_observation("quality", out->err ? "fault" : online ? "good" : "off");
+      return true;
+    }
+    case 0xc02069aau:  // SIOCGIFINTERFACESTATE (XNU bsd/sys/sockio_private.h)
+      if (!lo) link_observation("state", "unhandled");
+      return false;
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
     case 0xc02069a0u: return answer(uint32_t{0});  // SIOCGIFEXPENSIVE
     case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (ANY)
