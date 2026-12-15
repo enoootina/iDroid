@@ -78,7 +78,7 @@ public final class DualActivity extends Activity {
             if (!XnuRuntime.busy()) startActivity(new Intent(this,MainActivity.class));
         });
         text("XNU   ·   iOS 27.0.1",23,MINT,25).setTypeface(Typeface.DEFAULT_BOLD);
-        text("Запуск iOS без root. Вход в Apple ID не подтверждён.",15,PAPER,6);
+        text("В iOS откройте Settings → Wi-Fi и выберите ASoftware. Кнопка «Сеть» показывает состояние подключения. Вход в Apple Account не подтверждён.",15,PAPER,6);
         xnu=button("Подготовить XNU",MINT,v->startXnu());
         check=button("Проверить без загрузки",0xffc7d7e9,v->{
             openWhenReady=false;
@@ -117,7 +117,7 @@ public final class DualActivity extends Activity {
         String available = String.format(java.util.Locale.getDefault(),"%.1f",getFilesDir().getUsableSpace()/1e9);
         String setup=installed?"":"Загрузка с серверов Apple займёт около 11,4 ГБ, также понадобятся файлы с GitHub. " +
                 "Для первой установки ориентируйтесь на 25 ГБ свободного места. Сейчас доступно " +
-                available + " ГБ. Данные iKernel сохранятся.";
+                available + " ГБ. У этой версии отдельное хранилище. Данные NetFix XNU 0.3 сохранятся.";
         java.util.List<String> notes=new java.util.ArrayList<>();
         if (!setup.isEmpty()) notes.add(setup);
         if (!graphics.isEmpty()) notes.add(graphics);

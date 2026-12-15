@@ -18,6 +18,8 @@ public final class XnuRuntime extends Service {
     private static final AtomicBoolean ACTIVE = new AtomicBoolean();
     private static volatile boolean screen, conflict, sleeping, twoD;
     private static volatile String status = "";
+    private static volatile String network = "";
+    static String networkState() { return network; }
     private static volatile int progress = -1;
     private static volatile String lastPhase = "";
     private final AtomicBoolean cancel = new AtomicBoolean();
@@ -198,7 +200,10 @@ public final class XnuRuntime extends Service {
                     new String[]{"HOME="+x.root, "TMPDIR="+getCacheDir(), "PATH=/system/bin"},
                     engineLog.getPath(),getFilesDir().getPath(),false);
             if (pid<=0) throw new IOException("Не удалось запустить процесс XNU");
+            XnuNetwork events = new XnuNetwork();
+            network = "Жду данные сетевого адаптера.";
             long t0 = SystemClock.elapsedRealtime();
+            long nextNetwork = t0;
             File ready = new File(x.session,"ready");
             File power = new File(x.session,"display-power");
             while (!cancel.get()) {
@@ -208,6 +213,10 @@ public final class XnuRuntime extends Service {
                     throw new IOException("XNU завершился. Код " + exit);
                 }
                 sleeping = XnuDisplayState.sleeping(power);
+                if (SystemClock.elapsedRealtime() >= nextNetwork) {
+                    network = events.poll(engineLog);
+                    nextNetwork = SystemClock.elapsedRealtime()+2000;
+                }
                 if (!screen && ready.isFile() && new File(x.session,"display.sock").exists()
                         && new File(x.session,"input.sock").exists()) {
                     twoD = XnuDisplayState.twoDimensional(engineLog);
@@ -228,6 +237,7 @@ public final class XnuRuntime extends Service {
             }
         } finally {
             screen = false;
+            network = "";
             if (pid > 0 && Render.alive(pid)) {
                 Render.terminate(pid);
                 for (int i=0; i<200 && Render.alive(pid); i++) SystemClock.sleep(100);

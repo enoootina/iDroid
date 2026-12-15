@@ -14,6 +14,17 @@ public final class XnuViewer extends Activity {
     private HostedScreenView screen;
     private FrameLayout stage;
     private TextView wake;
+    private android.app.AlertDialog networkDialog;
+    private String networkText;
+
+    private void showNetwork() {
+        if (networkDialog != null) return;
+        networkText = XnuRuntime.networkState();
+        networkDialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("Сеть iOS").setMessage(networkText).setPositiveButton("Закрыть", null).create();
+        networkDialog.setOnDismissListener(dialog -> networkDialog = null);
+        networkDialog.show();
+    }
     private final Handler ui = new Handler(Looper.getMainLooper());
     private int pressed;
     private int frameW, frameH;
@@ -40,6 +51,10 @@ public final class XnuViewer extends Activity {
     private final Runnable poll = new Runnable() {
         @Override public void run() {
             if (!XnuRuntime.hasScreen()) { finish(); return; }
+            if (networkDialog != null && !networkText.equals(XnuRuntime.networkState())) {
+                networkText = XnuRuntime.networkState();
+                networkDialog.setMessage(networkText);
+            }
             boolean sleeping = XnuRuntime.sleeping();
             if ((wake.getVisibility()==View.VISIBLE) != sleeping) {
                 wake.setVisibility(sleeping ? View.VISIBLE : View.GONE);
@@ -88,12 +103,16 @@ public final class XnuViewer extends Activity {
         stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> fit());
         box.addView(stage,new LinearLayout.LayoutParams(-1,0,1f));
         LinearLayout toolbar = new LinearLayout(this);
-        for (String item:new String[]{"Режимы","Домой","Экран"}) {
+        for (String item:new String[]{"Режимы","Домой","Сеть","Экран"}) {
             Button button = new Button(this);
             button.setAllCaps(false);
             button.setText(item);
+            button.setPadding(3,button.getPaddingTop(),3,button.getPaddingBottom());
+            button.setMaxLines(1);
+            button.setAutoSizeTextTypeUniformWithConfiguration(11,14,1,android.util.TypedValue.COMPLEX_UNIT_SP);
             button.setOnClickListener(v -> {
                 if (item.equals("Режимы")) finish();
+                else if (item.equals("Сеть")) showNetwork();
                 else if (item.equals("Экран")) press(HostedInputLink.KEY_POWER);
                 else if (XnuRuntime.sleeping()) press(HostedInputLink.KEY_HOMEPAGE);
                 else screen.swipeHome();
@@ -117,6 +136,7 @@ public final class XnuViewer extends Activity {
     @Override protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
         releaseKey.run();
+        if (networkDialog != null) networkDialog.dismiss();
         if (screen != null) screen.release();
         super.onDestroy();
     }
