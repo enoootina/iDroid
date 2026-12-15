@@ -390,3 +390,124 @@ state file on a fresh data volume. The observed read attempts do not request
 creation. They do not prove that a write failed. The evidence does not justify
 changing identifiers, fabricating service matches or reporting authentication
 success.
+
+## Isolated P-256 comparison, 2026-12-15
+
+The native Settings trace recorded a reference-key creation failure. To distinguish
+a general signing failure from a token-specific failure, this branch compares
+temporary P-256 keys in a single guest process. Each case uses the public
+Security API and requests nonpersistent public and private keys. The first
+protected case asks for the Secure Enclave token with an access control
+object for private key usage while unlocked on this device. The guest
+command runs as mobile without any Apple Account credentials or privileged
+entitlements.
+
+Success for each path requires the expected token attribute, a public key,
+a signature over a fixed test message, verification of that signature, and
+rejection of a changed message with the expected OSStatus verification error.
+Absence of the requested token, a crash or a missing result cannot pass.
+The host accepts only the expected sequence of fixed fields. Guest logs, key
+bytes, signatures and firmware are excluded from the uploaded artifact.
+
+The [Linux LLVM build](https://github.com/enoootina/iDroid/commit/e1d8c6fe37f8f7519a5e0e4dc2cde7ea905ddf29)
+is a separate C implementation of the comparison. Linux builds the small
+arm64 iOS executable using only public interface declarations. The libraries
+that perform the operations are the guest CoreFoundation and Security
+frameworks on the same fresh iOS 27.2.1 root. The full Xcode guest/ABI
+suite and the Android APK build remain separate checks.
+
+### Execution and a host-side correction
+
+GitHub queued [the macOS build](https://github.com/enoootina/iDroid/actions/runs/49436691210)
+on `macos-26` from 01:16:05 to 01:31:06 UTC. The job was cancelled with zero
+steps and no assigned runner. Three attempts of the separate
+[full Test 155](https://github.com/enoootina/iDroid/actions/runs/49343943727)
+on `xcode-27` each had the same 901-second interval and no executed guest-build
+steps. The metadata does not establish a reason for the allocation failure.
+
+[The first LLVM run](https://github.com/enoootina/iDroid/actions/runs/49437704014)
+built the command and prepared iOS. The host poller stopped during the first
+second of guest boot with a missing file. The pre-created status file under
+`/private/var/tmp` was no longer present when polled. This did not measure
+either key operation. [The next revision](https://github.com/enoootina/iDroid/commit/506646d5e3bae6bcd9ef6e7c524d26f3f36cfd15)
+uses the directory of iDroid's own startup marker, allows absent markers
+during the bounded wait and continues to reject symlinks, oversized reads
+and malformed results. Host tests cover this case.
+
+### First completed key comparison
+
+[Run 49438649432](https://github.com/enoootina/iDroid/actions/runs/49438649432)
+verified both pinned input artifacts, booted the guest, saw securityd and
+the command running, and observed the Home Screen marker. The host started
+the comparison 105 seconds after launching the guest.
+
+| Case | Result |
+| --- | --- |
+| Software, default access | All checks passed, no token |
+| Secure Enclave, explicit access control | Creation failed, OSStatus `-26275`. There was no key to inspect |
+
+In the shared comparison window, the kernel recorded two unsupported
+AppleKeyStore type 0 selector 43 calls with 132 inline input bytes. There
+had already been six before the window, so the aggregate cannot identify
+the caller. The error code agrees with the Settings trace. Both the choice
+of token and the access control parameter differed in this first pair.
+
+The comparison exited with status 1 because both cases must pass for success.
+The runner confirmed zero remaining guest processes and removed the disposable
+root. The sign-in field was `NOT_RUN`.
+
+### Isolating the access control parameter
+
+[The four-case revision](https://github.com/enoootina/iDroid/commit/19bf951c574c41016e46fad8e1562aa62ed10320)
+tests each provider twice, once with its default access parameters and once
+with the same explicit access control object. For a transient software key,
+accepting that parameter cannot demonstrate enforcement of a storage policy.
+The experiment uses no pre-existing key material.
+
+The host releases one case at a time through a separate marker and waits
+for its result. It counts unsupported AppleKeyStore type 0 selector 43
+messages during a one-second idle period before each case and then during
+the test interval. The latter includes a short settling period. Other guest
+processes are running, so neither the interval nor the 132-byte input shape
+uniquely identifies the caller.
+
+[Run 49439905303](https://github.com/enoootina/iDroid/actions/runs/49439905303/job/152186505936)
+reached the readiness gate at 121 seconds with securityd and the guest
+command running. All four cases reported results in the same process.
+
+| Requested key | Explicit access control | Key result | Unsupported calls during preceding idle | During case | Of those, 132-byte input |
+| --- | --- | --- | ---: | ---: | ---: |
+| Software | No | Passed, no token | 0 | 2 | 2 |
+| Software | Yes | Passed, no token | 1 | 0 | 0 |
+| Secure Enclave | No | Creation failed, OSStatus `-26275` | 0 | 1 | 0 |
+| Secure Enclave | Yes | Creation failed, OSStatus `-26275` | 0 | 1 | 1 |
+
+Both software cases created keys, signed the test input, verified it, and
+rejected the modified message. Both token requests failed in
+`SecKeyCreateRandomKey`, before token inspection or signing. Adding the
+explicit access control parameter did not change either provider's outcome.
+Calls also occurred in an idle interval and during a successful software
+case. The counter alone cannot tie a particular dispatch to this process.
+
+Apple's [Secure Enclave key documentation](https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave)
+distinguishes the requested place of generation from the access control
+object. A working software key does not fulfill a request to create a key
+inside the Secure Enclave. In the [tested kernel](https://github.com/enoootina/iDroid/blob/6ebe6595c3a2c801c209354d18bcce6c160833f2/kernel/iokit.cpp#L2958-L2964),
+AppleKeyStore connection type 0 selector 43 remains explicitly unsupported
+in the experimental mode. No verified implementation of that operation for
+the native DeviceIdentity path was available in this test environment.
+
+The workflow failed its all-cases check with exit 1 after reporting all four
+results. The host confirmed zero remaining guest processes. Firmware removal
+passed. There was no account submission (`SIGNIN NOT_RUN`), and the test
+cannot determine whether ADI provisioning would succeed if the key operation
+worked. No APK or change to the phone branch was produced.
+
+### Reproducing the check
+
+The input kernel comes from [run 49429393545](https://github.com/enoootina/iDroid/actions/runs/49429393545).
+The pinned kernel artifact was listed to expire on 2026-12-16 at 00:29 UTC.
+A later rerun requires a fresh build of the same reviewed source, successful
+ARM64 IOKit checks, and an updated artifact ID, run ID, size and digest pin
+set in the diagnostic workflow. The new comparison uses Linux LLVM and
+does not certify Xcode compatibility or replace the full guest suite.
