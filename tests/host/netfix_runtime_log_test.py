@@ -18,7 +18,68 @@ METHOD = (b"ACM_AUDIT method host_pid=123 type=0 async=0 selector=0 scalar_in=0 
 OPEN = b"ACM_AUDIT open host_pid=123 type=0 mode=unsupported"
 
 
+AKS = (b"AUTH_IOKIT method host_pid=123 dispatch=AppleKeyStore type=0 async=0 selector=43 "
+       b"scalar_in=1 inline_in=132 ool_in=0 scalar_out=0 inline_out=0 ool_out=32768 "
+       b"handler=unsupported status=0xe00002c7")
+TRAP = b"AUTH_IOKIT trap host_pid=123 dispatch=unknown index=3 handler=unresolved status=0xe00002c2"
+
+
 class PrivateLogTest(unittest.TestCase):
+    def test_auth_io_fixed_grammar_and_pid_deduplication(self):
+        log = PROBE.BoundedLog(None, pathlib.Path("unused"))
+        records = [AKS, TRAP, TRAP.replace(b"unresolved status=0xe00002c2", b"unsupported status=0xe00002c7"),
+                   b"AUTH_IOKIT method host_pid=123 shape=malformed status=0xe00002c2",
+                   AKS.replace(b"unsupported status=0xe00002c7", b"accepting-zero-fallback status=0"),
+                   AKS.replace(b"AppleKeyStore", b"AppleSEPManager").replace(b"async=0", b"async=1").replace(
+                       b"unsupported status=0xe00002c7", b"other-handler status=0"),
+                   AKS.replace(b"unsupported status=0xe00002c7", b"implemented status=0xe00002db")]
+        for line in records:
+            log.retain_audit(line[:24])
+            log.retain_audit(line[24:] + b"\n")
+            log.retain_audit(line.replace(b"pid=123", b"pid=987") + b"\n")
+        self.assertEqual(list(log.io_records.values()), [r + b"\n" for r in records])
+
+    def test_auth_io_rejects_noncanonical_fields(self):
+        log = PROBE.BoundedLog(None, pathlib.Path("unused"))
+        for line in (AKS + b" handle=123", AKS + b" raw=PRIVATE_SENTINEL", b"prefix " + AKS,
+                     AKS.replace(b"AppleKeyStore", b"PRIVATE_SENTINEL"), AKS.replace(b"type=0 ", b""),
+                     AKS.replace(b"async=0", b"async=2"), AKS.replace(b"unsupported", b"PRIVATE_SENTINEL"),
+                     AKS.replace(b"0xe00002c7", b"0x12345678"), AKS.replace(b"ool_in=0", b"ool_in=0x100"),
+                     AKS.replace(b"132", b"1" * 21), TRAP.replace(b"unknown", b"AppleKeyStore"),
+                     TRAP.replace(b"0xe00002c2", b"0xe00002c7"), TRAP + b" address=0xdead",
+                     b"AUTH_IOKIT method host_pid=1 shape=malformed selector=43 status=0"):
+            log.retain_audit(line + b"\n")
+        log.retain_audit(b"X" * 513)
+        log.retain_audit(AKS + b"\n")
+        self.assertFalse(log.io_records)
+        self.assertFalse(log.audit_records)
+
+    def test_auth_io_survives_independent_quota_and_tail_eviction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for limit in (32, 4096, PROBE.LOG_LIMIT):
+                with self.subTest(limit=limit):
+                    log = PROBE.BoundedLog(None, pathlib.Path(directory) / "boot.log", limit=limit)
+                    log.retain_audit((OPEN + b"\n") * 180)
+                    for i in range(100, 300):
+                        if i == 200:
+                            log.retain_audit(AKS + b"\n")
+                        log.retain_audit(AKS.replace(b"selector=43", b"selector=%d" % i) + b"\n")
+                    log.parts = collections.deque([b"N" * limit])
+                    log.kept = limit
+                    log.flush_private()
+                    data = log.path.read_bytes()
+                    self.assertEqual(len(data), limit)
+                    self.assertLessEqual(len(data.rstrip(b"N")), min(65536, limit // 4))
+                    if limit == 32:
+                        self.assertEqual(data, b"N" * limit)
+                        continue
+                    self.assertIn(AKS + b"\n", data)
+                    self.assertIn(OPEN + b"\n", data)
+                    self.assertEqual(log.io_bytes, sum(map(len, log.io_records.values())))
+                    if limit == PROBE.LOG_LIMIT:
+                        self.assertEqual(len(log.audit_records), 128)
+                        self.assertEqual(len(log.io_records), 32)
+
     def test_experiment_retains_only_fixed_results_without_handles(self):
         method = METHOD.replace(b"ACM_AUDIT", b"ACM_CONTEXT_EXPERIMENT").replace(
             b"candidate_command=0x34 status=unsupported",

@@ -215,8 +215,67 @@ implements only that observed GetExternalForm shape, requiring an existing live
 context owned by the caller and returning empty MIG outputs. Import, credential,
 policy, key and attestation operations remain unsupported. Its
 [ARM64 build and tests](https://github.com/enoootina/iDroid/actions/runs/49425261067)
-passed; native validation of that follow-up is still pending.
+passed. The next native checkpoint below distinguishes accepted export from
+readiness and actual sign-in.
 
 The separate full guest/ABI rerun of production Test155 again ended before
 guest-build acquired an Xcode runner. It does not validate these experimental
 changes or prove that the corrected production guest tests pass.
+
+## Accepted export and a later CTK crash loop — 2026-12-15
+
+[Runtime 49425626695, attempt 1](https://github.com/enoootina/iDroid/actions/runs/49425626695)
+used source `2b432944ec213c22689f366985066fd161b360a0` (tree
+`11021ccd49678185c60d674664e7eed9704f5cb0`) and harness
+`8556caf1f3272fb3dfee9f899605e20a5979b179`. Native metadata positively records
+Create `0x24`, GetExternalForm `0x13`, and owner Delete `0x02` returning success.
+Import `0x25`/`0x12` was not observed, so this run does not justify adding it.
+
+This run did not reach Settings. The panel remained on the Apple boot logo;
+the 300-second readiness gate failed. The recovery command captured the panel
+and stopped the session. Public verdicts were `BOOT PROCESS_STARTED`,
+`PANEL CAPTURED`, `HOME_SIGNAL NOT_OBSERVED`, `SETTINGS_REQUEST NOT_RUN`,
+`SETTINGS_PROCESS NOT_OBSERVED`, and `PROBE INCOMPLETE`.
+
+The private round-0001 trace records five repeated `ctkd` exception groups
+with the static reason **`Unexpected aks_key_type 0`**. Nearby direct writev
+records name `ctkd`; the guest PID changes between the groups. Their exception
+lines are 51181, 57731, 62286, 65392, and 67719. The events occur between
+00:08:47 and 00:13:38 UTC, or 03:08:47–03:13:38 Europe/Moscow. This is evidence
+of a restarting CTK service, rather than only a missing readiness marker.
+
+Before each group, the old IOKit log records the same fixed request metadata:
+AppleKeyStore, connection type0, selector43, one input scalar, 132 input bytes,
+no output scalars or inline bytes, and OOL output capacity32768. The reviewed
+source has no implementation of this method and reaches its generic
+accepting/zero-output success path. The old trace does not provide an explicit
+method-result/role pair, so the exact causal relationship with the assertion
+remains a hypothesis to test with a targeted status trace. No raw request,
+response, address, handle, key, certificate or device identifier is recorded here.
+
+A legitimate next correction is to report an unsupported unimplemented method,
+not to invent a nonzero key type or a reference key. Apple XNU's public
+[IOReturn.h](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.1.9/iokit/IOKit/IOReturn.h)
+and [IOUserClient.cpp](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.1.9/iokit/Kernel/IOUserClient.cpp)
+define and use `kIOReturnUnsupported` for missing external methods. This does
+not establish the private meaning of selector43 or provide SEP/attestation
+implementation. Whether a correct error stops the CTK crash loop requires a
+new native run.
+
+The independently decrypted final report confirmed `cleanup: PASS`, captured
+frame, and `unfinished_sequence: null`. The Actions job ended `failure` because
+readiness and the background probe were incomplete; its private-state removal
+step succeeded. No account data was entered, and sign-in remains
+`EXTERNAL_CONTROL_NOT_VERIFIED`. The export experiment has not been shipped
+as a phone APK.
+
+The next diagnostic source
+[`6ebe6595c3a2c801c209354d18bcce6c160833f2`](https://github.com/enoootina/iDroid/commit/6ebe6595c3a2c801c209354d18bcce6c160833f2)
+(tree `b96fd1c4420930417f5ae499869d5def3b4f6fce`) rejects selector43 before
+any generic OOL access in the opt-in experiment. It also rejects malformed
+AppleKeyStore type0 method envelopes, and adds bounded, fixed IOKit metadata
+with the selected dispatch, client type, handler and final status. This source
+passed [ARM64 build and IOKit checks 49429393545](https://github.com/enoootina/iDroid/actions/runs/49429393545).
+The new runtime pin is intended to test whether that correct error prevents
+the CTK restart loop; native readiness, key generation and sign-in are still
+separate unverified outcomes at this checkpoint.

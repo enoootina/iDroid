@@ -24,17 +24,17 @@ permissions:
 env:
   # Legacy protocol field name: this is the exact diagnostic source, not a
   # released production build. The baseline APK tree is verified separately.
-  PRODUCTION_SHA: 2b432944ec213c22689f366985066fd161b360a0
+  PRODUCTION_SHA: 6ebe6595c3a2c801c209354d18bcce6c160833f2
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. The mode controls both the reviewed source paths and the kernel flag.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ARTIFACT_ID: '16826421485'
-  ACM_KERNEL_RUN_ID: '49425261067'
-  ACM_KERNEL_ZIP_SIZE: '8030690'
-  ACM_KERNEL_ZIP_SHA256: 5056578fdf28e3cacd2a55d27bfa0719f914465789399870607753891086ba33
-  ACM_KERNEL_SHA256: 6302c183e02f12e635293ad7854c5055badad54b513c3d8b8c3d09264017d9f4
+  ACM_KERNEL_ARTIFACT_ID: '16827643465'
+  ACM_KERNEL_RUN_ID: '49429393545'
+  ACM_KERNEL_ZIP_SIZE: '8050939'
+  ACM_KERNEL_ZIP_SHA256: 063374a9c68e8e4d90cbc0d418b95eabf64e9565bba809213ef7444b1c888dc2
+  ACM_KERNEL_SHA256: 17048ac0946ee197b1d75b049f5b634433f946bac9c2c509dbebb2719f471bf6
   # Commitment to a random controller key kept outside the repository. This is
   # neither the controller key nor any part of the user's account credentials.
   RUNTIME_CONTROLLER_SHA256: f76acb958d3ae391f810cc01412f443b99f8ab3291135d73724a1b677891332c
@@ -126,7 +126,8 @@ jobs:
           if runtime_kind == 'acm-empty-context-experiment':
               probe_allowed |= {'CMakeLists.txt', 'scripts/test-host.sh',
                                 'kernel/acm_context.cpp', 'kernel/acm_context.h', 'kernel/acm_context_bridge.h',
-                                'tests/host/acm_context_test.cpp', 'tests/host/acm_context_bridge_test.cpp'}
+                                'tests/host/acm_context_test.cpp', 'tests/host/acm_context_bridge_test.cpp',
+                                'kernel/auth_trace.h', 'tests/host/auth_trace_test.cpp'}
           if set(probe_changes) != probe_allowed:
               raise SystemExit('Diagnostic source differs from the reviewed paths for its mode')
           subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', guest_source, baseline], check=True)

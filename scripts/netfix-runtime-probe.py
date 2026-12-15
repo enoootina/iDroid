@@ -67,6 +67,21 @@ ACM_CONTEXT_METADATA = re.compile(
     rb" scalar_out=" + _NUM + rb" inline_out=" + _NUM + rb" ool_out=" + _NUM +
     rb" refs=" + _NUM + rb" candidate_command=(?:unknown|0x[0-9a-f]{2}) "
     rb"(?:status=empty-context-only result=0|status=rejected result=" + _ACM_FAILURE + rb"))")
+_IO_STATUS = rb"(?:0|0xe00002(?:c2|c7|db))"
+_IO_UINT = rb"[0-9]{1,10}"
+AUTH_IOKIT_METADATA = re.compile(
+    rb"AUTH_IOKIT (?:method host_pid=" + _IO_UINT +
+    rb" (?:shape=malformed|dispatch=(?:AppleKeyStore|AppleSEPManager) type=" + _IO_UINT +
+    rb" async=[01] selector=" + _IO_UINT +
+    rb" scalar_in=" + _IO_UINT + rb" inline_in=" + _IO_UINT + rb" ool_in=" + _NUM +
+    rb" scalar_out=" + _IO_UINT + rb" inline_out=" + _IO_UINT + rb" ool_out=" + _NUM +
+    rb" handler=(?:implemented|accepting-zero-fallback|unsupported|other-handler)) status=" + _IO_STATUS +
+    rb"|trap host_pid=" + _IO_UINT + rb" dispatch=unknown index=" + _NUM +
+    rb" handler=(?:unsupported status=0xe00002c7|unresolved status=0xe00002c2))")
+_IO_OBSERVED = (b"dispatch=AppleKeyStore type=0 async=0 selector=43 scalar_in=1 inline_in=132 "
+                b"ool_in=0 scalar_out=0 inline_out=0 ool_out=32768 ")
+IO_BEGIN = b"NETFIX_RETAINED_AUTH_IOKIT_METADATA_BEGIN\n"
+IO_END = b"NETFIX_RETAINED_AUTH_IOKIT_METADATA_END\n"
 ACM_BEGIN = b"NETFIX_RETAINED_ACM_METADATA_BEGIN\n"
 ACM_END = b"NETFIX_RETAINED_ACM_METADATA_END\n"
 
@@ -98,19 +113,41 @@ class BoundedLog(threading.Thread):
         self.audit_bytes = 0
         self.audit_pending = b""
         self.audit_drop = False
+        # Separate byte and record quotas keep a busy service from starving the other.
+        budget = min(65536, self.limit // 4)
+        io_budget = min(budget // 2, 32 * 513 + len(IO_BEGIN) + len(IO_END))
+        self.audit_limit = max(0, budget - io_budget - len(ACM_BEGIN) - len(ACM_END))
+        self.io_limit = max(0, io_budget - len(IO_BEGIN) - len(IO_END))
+        self.io_records = {}
+        self.io_bytes = 0
+
+    def _retain_io(self, line):
+        # Deduplicate across host PIDs. Keep the first observed AKS 43 shape
+        # even if 32 different methods filled the quota before it arrived.
+        key = line.split(b" ", 3)[3]
+        if key in self.io_records or len(line) + 1 > self.io_limit:
+            return
+        priority = key.startswith(_IO_OBSERVED) and not any(
+            k.startswith(_IO_OBSERVED) for k in self.io_records)
+        while len(self.io_records) >= 32 or self.io_bytes + len(line) + 1 > self.io_limit:
+            if not priority:
+                return
+            self.io_bytes -= len(self.io_records.popitem()[1])
+        self.io_records[key] = line + b"\n"
+        self.io_bytes += len(line) + 1
 
     def retain_audit(self, data):
-        if len(self.audit_records) >= 128:
-            return
         lines = (self.audit_pending + data).split(b"\n")
         for line in lines[:-1]:
             if self.audit_drop:
                 self.audit_drop = False
                 continue
-            if (len(line) <= 512 and (ACM_METADATA.fullmatch(line) or ACM_CONTEXT_METADATA.fullmatch(line)) and
-                    len(self.audit_records) < 128 and
-                    self.audit_bytes + len(line) + 1 <=
-                    min(65536, max(0, self.limit // 4 - len(ACM_BEGIN) - len(ACM_END)))):
+            if len(line) > 512:
+                continue
+            if AUTH_IOKIT_METADATA.fullmatch(line):
+                self._retain_io(line)
+            elif (len(self.audit_records) < 128 and self.audit_bytes + len(line) + 1 <= self.audit_limit and
+                  (ACM_METADATA.fullmatch(line) or ACM_CONTEXT_METADATA.fullmatch(line))):
                 self.audit_records.append(line + b"\n")
                 self.audit_bytes += len(line) + 1
         self.audit_pending = lines[-1]
@@ -123,6 +160,8 @@ class BoundedLog(threading.Thread):
         # seeing a partial write. The containing directory is owner-only.
         temporary = self.path.with_suffix(".tmp")
         prefix = (ACM_BEGIN + b"".join(self.audit_records) + ACM_END) if self.audit_records else b""
+        if self.io_records:
+            prefix += IO_BEGIN + b"".join(self.io_records.values()) + IO_END
         discard = max(0, self.kept + len(prefix) - self.limit)
         with temporary.open("wb") as stream:
             stream.write(prefix)
