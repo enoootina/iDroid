@@ -661,3 +661,181 @@ on 2026-12-22 at 02:02 UTC. The independent guest artifact `16782264889`
 is listed to expire on 2027-03-14 at 16:42 UTC. For any expired input,
 rebuild from reviewed source, verify the required jobs and update its
 identity and digest pins before rerunning.
+
+## Registration on first boot and restart, 2026-12-15
+
+### Scope and controls
+
+[Kernel revision 211d595](https://github.com/enoootina/iDroid/commit/211d59584085e634e09748548245f37e9c927889)
+adds an opt-in storage trace for `adid`. It counts ordinary file operations
+and fileport calls across threads in that role. The new trace reports
+operation categories and Darwin errors. It excludes read and write calls on
+standard descriptors and emits no paths, contents or descriptor numbers.
+On an open that returns ENOENT, it also checks whether the resolved parent
+was a directory. This is a separate observation after the failed call.
+A concurrent change is possible. The parent observation does not add a
+second failure to the open count.
+
+[The kernel build](https://github.com/enoootina/iDroid/actions/runs/49450278847)
+passed its build, firmware preparation and native ARM64 IOKit jobs.
+The pinned kernel SHA-256 is
+`fa79bdf9cbafb424f9f802445ebc76c193a9dff28cdd85a2185baf9214428c82`.
+The Actions kernel artifact `16837856570` was listed to expire on
+2026-12-22 at 02:52 UTC.
+
+[The new harness](https://github.com/enoootina/iDroid/commit/972bede63ec8494d42ad78e6dea290b8042007af)
+omits the synthetic key, lock and service probes. It checks for a leftover
+guest probe, job and signals. Each mode starts from a separate disposable
+installation. Within a mode the runner opens Settings at first boot, stops
+the guest processes and starts the same root again. The forced restart
+skips the normal iOS shutdown sequence. The Data directory must keep the same
+device and inode. Each boot has its own kernel copy, shared memory, panel
+connection, readiness signal, quick action FIFO and counters. The runner
+checks that the guest processes and reader threads have stopped before
+starting again. No user account information is entered.
+
+The first sample precedes the Settings command. The UI interval includes
+navigation and 18 additional seconds. The collector counts only fixed
+markers. It pairs an explicit successful ADI start with a subsequent
+`ADIProvisioningEnd -43004` in the same log stream. A new start cancels the
+earlier interval. The pairing is by order, with no request identifier, so
+concurrent activity can appear in the same interval. A successful HTTP
+start cannot establish an HTTP result for completion. An ADI error before
+opening Settings cannot establish a password failure.
+
+The earlier log from [run 49429815919](https://github.com/enoootina/iDroid/actions/runs/49429815919)
+serves as a parser check. Its fourth capture contained one HTTP 200 on
+start, one explicit successful start and one matching failed end. All seven
+catalogued `akd` lookups for `adid` returned a descriptor. In all seven,
+`error_known=0` means the status field could not be decoded. A printed zero
+there is not proof of an error-free reply from the service.
+
+### Results with only the job refresh on restart
+
+[Run 49450822520](https://github.com/enoootina/iDroid/actions/runs/49450822520)
+completed the first boot and navigation to the empty manual form in both
+modes. The normal job reached its readiness gate at 112 seconds and the
+experimental job at 110 seconds. Each job recorded three failed ADI ends
+before the Settings quick action and one more during navigation. There
+was no key probe job, external credential input or account submission.
+
+| Observation | [Normal, first boot](https://github.com/enoootina/iDroid/actions/runs/49450822520/job/152223536865) | [Experimental, first boot](https://github.com/enoootina/iDroid/actions/runs/49450822520/job/152223537293) | Experimental restart |
+| --- | ---: | ---: | ---: |
+| HTTP 200 on start / explicit start success | 4 / 4 | 4 / 4 | 2 / 2 |
+| Failed end with `-43004` / matched interval | 4 / 4 | 4 / 4 | 2 / 2 |
+| Anisette `-8004` lines | 8 | 8 | 4 |
+| Key creation `-26276` / `-26275` lines | 10 / 0 | 0 / 10 | 0 / 4 |
+| Read-only open missing during matched intervals | 4 | 4 | 2 |
+| Parent directory present during matched intervals | 4 | 4 | 2 |
+| Missing stat result during matched intervals | 4 | 4 | 2 |
+| FairPlayIOKit queries returning zero services during matched intervals | 8 | 8 | 4 |
+| Lookup replies carrying a descriptor, status unknown | 28 | 28 | 14 |
+| URL error lines, all before Settings | 3 | 3 | 0 |
+
+Across all three complete samples the `adid` trace showed no open with
+create or write intent, non-stdio write, directory creation, fileport
+operation or permission denial. None of the storage counters reached the
+per-window cap. The parent-directory observation was positive for every
+missing open. This contradicts a failed file creation or a missing parent
+as a necessary event in these windows. It does not show whether an earlier
+state file should already exist, or whether another process could store it.
+The count of zero-service queries alone cannot establish cause.
+
+The normal restart had active `akd` and `adid` but the Home Screen marker
+did not appear within 330 seconds. That job exited with status 2. Its
+restart produced no complete registration counters and is excluded from
+the table. The other restart reached the gate after 279 seconds. Its panel
+had only one frame and Preferences was not observed on timeout. Both ADI
+failures on that restart preceded the UI command. Its job exited with
+status 1. Both jobs completed process cleanup after each boot.
+
+### Follow-up on the restart
+
+[The follow-up harness](https://github.com/enoootina/iDroid/commit/2b729199158ac62447764bdb604c6e72a91066aa)
+uses the existing Data preparation step from the computer boot scripts
+before restarting. The existing disk must be nonempty and keep its device,
+inode and size. This step refreshes startup preferences in the disposable
+root. It does not promise that file contents are identical across boots.
+The second panel port no longer reuses the first audio port. The harness
+tracks frame counts, connection state and system process presence. It now
+reports partial counters if the Home Screen wait expires.
+
+After 120 seconds on one connection the phone panel can normally appear
+without a Home Screen notification. In the harness, live system services
+and more than one frame are also required for this fallback. Only a fresh
+frame after the Settings command and a recognized form count as navigation.
+The fallback cannot produce a positive registration verdict. The two
+harnesses differ in multiple ways. A change in the second boot cannot
+by itself establish which change mattered.
+
+### Results after preparing the same disk again
+
+[Run 49453250527](https://github.com/enoootina/iDroid/actions/runs/49453250527)
+used the same kernel and guest artifacts. The initial navigation reached
+the manual account form on both machines. Both restarts confirmed the same
+disk and Data directory. Both reached the 400-second readiness timeout.
+The panel was connected and on, but only one frame had been received at
+each 45-second sample up to 360 seconds. SpringBoard, backboardd, notifyd
+and idroid-installd each had a single observed process across those samples.
+Process polling can miss restarts between samples. These counters do not
+prove that the user interface was responsive.
+
+The two jobs exited with status 2 because the second readiness condition
+was not met. The following restart columns count events **up to timeout**.
+No Settings command was sent in either of those columns. Guest cleanup
+reported zero remaining processes after all four boots. All four jobs
+across both runs removed their temporary firmware successfully.
+
+| Observation | [Normal first](https://github.com/enoootina/iDroid/actions/runs/49453250527/job/152231730143) | Normal restart | [Experimental first](https://github.com/enoootina/iDroid/actions/runs/49453250527/job/152231730640) | Experimental restart |
+| --- | ---: | ---: | ---: | ---: |
+| HTTP 200 on start / other HTTP code | 3 / 1 | 3 / 0 | 3 / 1 | 2 / 0 |
+| Explicit successful ADI starts | 3 | 3 | 3 | 2 |
+| Matched failures with `-43004` | 3 | 2 | 3 | 2 |
+| Explicit successful ADI ends | 0 | 0 | 0 | 0 |
+| URL error lines across the whole sample | 3 | 0 | 3 | 0 |
+| URL error lines inside matched intervals | 0 | 0 | 0 | 0 |
+| Key creation `-26276` inside matched intervals | 3 | 2 | 0 | 0 |
+| Key creation `-26275` inside matched intervals | 0 | 0 | 3 | 2 |
+| Reference-key failure lines inside matched intervals | 6 | 4 | 6 | 4 |
+| Missing read-only opens inside matched intervals | 3 | 2 | 3 | 2 |
+| Existing parent directories inside matched intervals | 3 | 2 | 3 | 2 |
+| Zero-service FairPlayIOKit results inside matched intervals | 6 | 4 | 6 | 4 |
+
+There was one successful start on the normal restart without a matching
+end in the observation window. Its outcome is unknown. The two first
+boots each also recorded one start response other than HTTP 200 and
+three URL errors outside the matched intervals. The bounded classifier
+did not identify the individual codes. No general claim about the network
+or the HTTP result of the completion request follows from these counts.
+
+### What these runs establish
+
+* Seven usable samples from eight boots contained 21 explicit successful
+  starts, 20 matched failed ends and no confirmed successful end. These
+  are background service events. All four initial boots
+  reached the empty manual form. None of the four restart tests verified
+  a second form. One restart produced no registration sample.
+* The failure reproduced without the synthetic guest checks, before
+  entering Settings and with a reused data volume. A fresh installation,
+  test key generation and a submitted password are not necessary for
+  reproducing this failure.
+* Across the 20 matched intervals there were 20 missing read-only opens,
+  20 observations of an existing parent and 40 queries with no matching
+  FairPlayIOKit service. No attempt by the traced service to open a file
+  for creation or writing, non-stdio write, fileport call, storage denial
+  or trace-cap event was observed. Counts do not establish file identity
+  or the distribution across individual intervals.
+* Only the follow-up measured key and URL errors inside matched intervals.
+  Across its ten intervals there were ten key-generation errors, twenty
+  reference-key failure lines and no recognized URL error. This reinforces
+  the remaining key-operation issue but does not establish a causal link
+  to `-43004` or distinguish it from the missing IOKit dependency.
+* The repeat-boot screen stall is reproducible in these disposable Linux
+  runs. Refreshing Data did not fix it. The startup notification, CPU
+  display path and the result of stopping the guest forcibly remain
+  separate investigation targets. No conclusion about a physical Android
+  device follows from the one-frame observation.
+
+All runs recorded `SIGNIN NOT_RUN`. No protected key provider, device
+identity, verification response, or account state was substituted. There
+was no APK build or change to the phone branch.
