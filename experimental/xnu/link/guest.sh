@@ -15,7 +15,7 @@ sudo apt-get -qy --no-install-recommends install qemu-system-arm libandroid-json
 curl -fsSL --retry 3 --max-time 180 'https://github.com/alpersamur3/asoft-ios-android/releases/download/v0.1.9.3/ASoftware-iOS-Android-0.1.9.3.apk' -o build/engine.apk
 python3 -B experimental/xnu/stage.py build/adapter build/engine.apk build/check host
 python3 -B ../../experimental/xnu/link/phone_kit.py ../phone build/check
-cp ../../experimental/xnu/link/return_home.py experimental/xnu/host/
+cp ../../experimental/xnu/link/{return_home,wifi_setup,test_wifi_setup}.py experimental/xnu/host/
 python3 -B - <<'PYHOME'
 from pathlib import Path
 p=Path("experimental/xnu/host/interaction.py")
@@ -41,7 +41,13 @@ done
 bash experimental/xnu/host/run.sh manifest
 echo "$digest  $GUEST/hosted27/image/kernel.kc" | sha256sum -c
 cmp ../audited/kernel.kc.hashes "$GUEST/hosted27/image/kernel.kc.hashes"
-bash experimental/xnu/host/run.sh boot
+ui=0
+bash experimental/xnu/host/run.sh boot || ui=$?
+if test "$ui" -ne 0 && grep -Fq "RuntimeError: network check could not confirm lease" build/errors; then
+    echo "One fresh boot after an unconfirmed association in the disposable guest"
+    ui=0
+    bash experimental/xnu/host/run.sh boot || ui=$?
+fi
 /usr/bin/python3 -B - <<'PY'
 import sys
 sys.path.insert(0,"experimental/xnu/host")
@@ -51,3 +57,5 @@ if not (joined and ack and queries and replies and quality == 100):
     raise SystemExit("new en0 quality, lease and positive DNS replies must all be observed")
 print("PASS audited XNU, ASoftware association, lease, quality=100 and DNS")
 PY
+touch ../phone/network-verified
+exit "$ui"

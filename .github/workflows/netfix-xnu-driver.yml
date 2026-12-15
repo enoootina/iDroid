@@ -145,6 +145,7 @@ jobs:
         timeout-minutes: 48
         run: bash ../../experimental/xnu/link/guest.sh
       - name: Keep only the verified phone setup inputs and their notices
+        if: success() || (failure() && hashFiles('build/phone/network-verified') != '')
         uses: actions/upload-artifact@v7
         with:
           name: NetFix-phone-setup
