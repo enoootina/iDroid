@@ -35,9 +35,9 @@ jobs:
         working-directory: tools/fwprep
         run: |
           set -euo pipefail
-          test -z "$(gofmt -l netfix_hsa_test.go)"
+          test -z "$(gofmt -l netfix_hsa_test.go netfix_settings_test.go)"
           go vet ./...
-          go test -count=1 -run '^TestHSAProvider' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
+          go test -count=1 -run '^Test(HSAProvider|NetFixSettings)' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
           go test -count=1 ./...
   build:
     if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-compat'
