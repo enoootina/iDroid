@@ -1,15 +1,34 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: NetFix Android and ARM64 network checks
+name: NetFix original verification service and open locks
 on:
   push:
-    branches: [netfix-oneplus-link]
+    branches: [netfix-oneplus-link, netfix-settings-service-candidate]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  services:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache: false
+      - name: Validate the stock service owner and firmware migration
+        working-directory: tools/fwprep
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l netfix_hsa_test.go)"
+          go vet ./...
+          go test -count=1 -run '^TestHSAProvider' -v . | grep -E '^--- (PASS|FAIL)|^ok|^FAIL'
+          go test -count=1 ./...
   build:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-oneplus-link'
+    if: github.repository == 'enoootina/iDroid' && (github.ref == 'refs/heads/netfix-oneplus-link' || github.ref == 'refs/heads/netfix-settings-service-candidate')
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -48,11 +67,14 @@ jobs:
             tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
           "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
             tests/host/network_link_test.cpp kernel/bsd_if.cpp kernel/darwin.cpp -o build/host/network-link-test
+          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+            tests/host/open_lock_test.cpp -o build/host/open-lock-test
       - uses: actions/upload-artifact@v7
         with:
           name: network-tests
           path: |
             build/host/network-link-test
+            build/host/open-lock-test
             build/host/socktest
           if-no-files-found: error
           retention-days: 7
@@ -68,6 +90,7 @@ jobs:
       - run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
-          chmod 755 tests/socktest tests/network-link-test
+          chmod 755 tests/socktest tests/network-link-test tests/open-lock-test
+          timeout 25 tests/open-lock-test
           timeout 25 tests/network-link-test
           timeout 45 tests/socktest

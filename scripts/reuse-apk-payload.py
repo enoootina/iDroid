@@ -58,6 +58,9 @@ ALLOWED_CHANGES = {
     # No guest binary, firmware job or guest-facing protocol has changed.
     "app/src/dev/idroid/panel/LinkQuality.java",
     "kernel/network_link.h",
+    "kernel/open_lock.h",
+    "tests/host/open_lock_test.cpp",
+    "tools/fwprep/netfix_hsa_test.go",
     "tests/host/LinkQualityTest.java",
     "tests/host/network_link_test.cpp",
     "docs/architecture.md",
