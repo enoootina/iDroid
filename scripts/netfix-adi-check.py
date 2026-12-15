@@ -468,10 +468,6 @@ def run_guest(label, root, work, source, flags, identity):
     immediate = label == "first" and stop_mode == "immediate"
     if data_id(root) != identity:
         raise RuntimeError("new data volume")
-    if "SETTINGS_STARTUP" in os.environ:
-        if flags or os.environ.get("SETTINGS_ACTIVATION", "original") != "original":
-            raise ValueError("startup test must keep the original account jobs and default ACM")
-        startup_profile(root, source, os.environ["SETTINGS_STARTUP"])
     check_clean(root)
     reset_fifo(work)
     home = host.prepare(root, source)

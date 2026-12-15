@@ -72,7 +72,7 @@ if production in profiles and runtime_kind == 'acm-empty-context-experiment':
     probe_allowed |= {'kernel/auth_parent.h', 'kernel/auth_storage.h', 'kernel/log.cpp', 'kernel/log.h',
                       'kernel/trap.cpp', 'tests/host/auth_parent_test.cpp', 'tests/host/auth_storage_test.cpp'}
     if production == event_build:
-        probe_allowed |= {'docs/architecture.md', 'kernel/bsd_net.cpp', 'tests/host/socktest.cpp'}
+        probe_allowed |= {'docs/architecture.md', 'kernel/bsd_net.cpp', 'kernel/trap.h', 'tests/host/socktest.cpp'}
     if production in (link_build, event_build):
         kernel_branch = 'netfix-settings-link'
         probe_allowed.add('kernel/bsd_if.cpp')
