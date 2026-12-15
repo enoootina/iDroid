@@ -4,8 +4,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -20,6 +22,9 @@ const (
 	systemSize     = 8388608000
 	cryptexImage   = "141-09773-235.dmg.aea"
 	cryptexSize    = 2415919104
+	appImage       = "141-08824-252.dmg"
+	appSize        = 16777216
+	appSHA256      = "9c3cb1579bd2a740191d9c0d3345319ce4f6f960be0e872614fa4cfaee4de011"
 	deviceTree     = "DeviceTree.d27ap.im4p"
 	deviceTreeDir  = "Firmware/all_flash/" // in the IPSW; the download keeps the base name
 	deviceTreeSize = 51568
@@ -53,13 +58,51 @@ var firmwares = map[string]firmwareSet{
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the
-// images are read in place, so they must be stored, not compressed.
+// AEA images are read in place. The smaller AppOS member uses Deflate.
 func (f firmwareSet) members() []ipswMember {
 	m := []ipswMember{{deviceTreeDir + f.deviceTree, f.deviceTreeSize, false}}
 	if f.cryptexImage != "" {
 		m = append(m, ipswMember{f.cryptexImage, f.cryptexSize, true})
 	}
-	return append(m, ipswMember{f.systemImage, f.systemSize, true})
+	m = append(m, ipswMember{f.systemImage, f.systemSize, true})
+	if f == firmwares[phoneDevice] {
+		m = append(m, ipswMember{appImage, appSize, false})
+	}
+	return m
+}
+
+// The AppOS digest is pinned to the expanded iPhone14,7 24B156 image.
+// Read both sources before replacing any interrupted installation.
+func readAppOS(archive *localIPSW, path string) ([]byte, error) {
+	var b []byte
+	var err error
+	if archive != nil {
+		b, err = archive.smallMember(appImage)
+	} else {
+		f, e := os.Open(path)
+		if e != nil {
+			return nil, e
+		}
+		defer f.Close()
+		b, err = io.ReadAll(io.LimitReader(f, appSize+1))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(b) != appSize || fmt.Sprintf("%x", sha256.Sum256(b)) != appSHA256 {
+		return nil, fmt.Errorf("unexpected AppOS size or SHA-256")
+	}
+	return b, nil
+}
+
+func extractAppOS(root string, data []byte) error {
+	im, err := openImageSource(appImage, bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return err
+	}
+	defer im.Close()
+	// The firmware's System/Cryptexes/App symlink already points here.
+	return extract(im, "", filepath.Join(root, "private/preboot/Cryptexes/App"), nil, func(int64, int64) {})
 }
 
 // install makes a root ikernel boots out of the downloaded members, in `root`, which must
@@ -83,6 +126,7 @@ func install(args []string) error {
 	}
 	img := func(name string) string { return filepath.Join(*firmware, name) }
 	open := func(name string) (*image, error) { return openImage(img(name)) }
+	var archive *localIPSW
 	if *local {
 		if err := os.MkdirAll(*firmware, 0700); err != nil {
 			return err
@@ -96,7 +140,8 @@ func install(args []string) error {
 			}
 			defer source.Close()
 		}
-		archive, err := openLocalIPSW(source, fw)
+		var err error
+		archive, err = openLocalIPSW(source, fw)
 		if err != nil {
 			return err
 		}
@@ -115,6 +160,14 @@ func install(args []string) error {
 				return nil, err
 			}
 			return openImageSource(img(name), r, size)
+		}
+	}
+	var appData []byte
+	if *device == phoneDevice {
+		var err error
+		appData, err = readAppOS(archive, img(appImage))
+		if err != nil {
+			return fmt.Errorf("AppOS: %w", err)
 		}
 	}
 	if err := os.RemoveAll(*root); err != nil {
@@ -171,6 +224,11 @@ func install(args []string) error {
 		}
 	}
 
+	if appData != nil {
+		if err := extractAppOS(*root, appData); err != nil {
+			return fmt.Errorf("AppOS extraction: %w", err)
+		}
+	}
 	step("cache")
 	if err := prepareCache(cacheDir, HostOptions(),
 		func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
@@ -204,6 +262,9 @@ func install(args []string) error {
 		}
 	}
 	if !*keep && !*local {
+		if *device == phoneDevice {
+			os.Remove(img(appImage))
+		}
 		for _, name := range []string{fw.systemImage, fw.cryptexImage} {
 			if name == "" {
 				continue

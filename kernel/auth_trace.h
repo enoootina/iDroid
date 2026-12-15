@@ -36,6 +36,11 @@ inline const char* role_for_path(std::string_view p) {
     {"networkserviceproxy", "networkserviceproxy"}, {"amsengagementd", "amsengagementd"},
     {"syncdefaultsd", "syncdefaultsd"}, {"kvsd", "syncdefaultsd"},
     {"bluetoothd", "bluetoothd"},
+    {"MobileSafari", "safari"}, {"com.apple.WebKit.WebContent", "webkit-content"},
+    {"com.apple.WebKit.WebContent.EnhancedSecurity", "webkit-enhanced"},
+    {"com.apple.WebKit.WebContent.CaptivePortal", "webkit-captive"},
+    {"com.apple.WebKit.GPU", "webkit-gpu"}, {"browserkitd", "browserkit"},
+    {"AuthenticationServicesAgent", "auth-services"},
     {"com.apple.WebKit.Networking", "webkit-networking"},
     {"Networking", "webkit-networking"}, {"idroid-dns", "dns"}
   };
@@ -51,6 +56,9 @@ inline const char* dependency(const void* data, size_t size) {
   std::string_view v(static_cast<const char*>(data), size > 4096 ? 4096 : size);
   struct Family { std::string_view prefix; const char* label; };
   constexpr Family families[] = {
+    {"com.apple.AuthenticationServicesCore.AuthenticationServicesAgent", "auth-services"},
+    {"com.apple.AuthenticationServices.AuthenticationServicesAgent", "auth-services"},
+    {"com.apple.browserkitd", "browserkit"},
     {"com.apple.ak.", "authkit"}, {"com.apple.authkit", "authkit"},
     {"com.apple.aa.", "appleaccount"}, {"com.apple.appleaccount", "appleaccount"},
     {"com.apple.appleidsetup", "appleidsetup"},

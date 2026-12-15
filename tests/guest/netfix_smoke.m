@@ -350,6 +350,62 @@ static void webkit_spin(void) {
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
 }
 
+// Standalone passive observation. Never read field contents or trigger user actions.
+// A public landing page may require a real gesture before it creates an auth frame.
+@interface NetFixReadyProbe : NetFixWebProbe <WKScriptMessageHandler>
+@property(nonatomic) unsigned observed;
+@end
+@implementation NetFixReadyProbe
+- (void)userContentController:(WKUserContentController *)controller
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)controller;
+    if(![message.body isKindOfClass:NSNumber.class]) return;
+    unsigned bits=[message.body unsignedIntValue] & 15u;
+    if(bits & ~self.observed) {
+        self.observed |= bits;
+        printf("NETFIX_ICLOUD_DOM seen=%u elapsed_ms=%lld\n",self.observed,
+               (long long)((NSProcessInfo.processInfo.systemUptime-self.began)*1000));
+    }
+}
+@end
+
+static int icloud_readiness(void) {
+    NetFixReadyProbe *probe=[NetFixReadyProbe new];
+    probe.caseLabel=@"icloud-readiness";
+    probe.began=NSProcessInfo.processInfo.systemUptime;
+    WKWebViewConfiguration *config=[WKWebViewConfiguration new];
+    config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
+    WKUserContentController *controller=config.userContentController;
+    WKContentWorld *world=WKContentWorld.defaultClientWorld;
+    [controller addScriptMessageHandler:probe contentWorld:world name:@"readyBits"];
+    NSString *source=
+        @"(()=>{if(location.protocol!=='https:')return;"
+        "const auth=location.hostname==='idmsa.apple.com';"
+        "if(!auth && location.hostname!=='www.icloud.com')return;"
+        "let prev=0,n=0;const visible=e=>e.getClientRects().length>0 && "
+        "getComputedStyle(e).visibility==='visible' && !e.matches(':disabled');"
+        "const any=q=>Array.from(document.querySelectorAll(q)).some(visible);"
+        "function poll(){let bits=(self===top?1:0)|(auth?2:0);"
+        "if(any('input#account_name_text_field:not([readonly]),input[autocomplete=username]:not([readonly])'))bits|=4;"
+        "if(any('button.sign-in-button,button[data-testid=sign-in-button]'))bits|=8;"
+        "if(bits!==prev){window.webkit.messageHandlers.readyBits.postMessage(bits);prev=bits;}"
+        "if(++n<80 && !(bits&4))setTimeout(poll,500);}poll();})()";
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:source
+        injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:NO inContentWorld:world]];
+    WKWebView *view=[[WKWebView alloc] initWithFrame:CGRectMake(0,0,390,844) configuration:config];
+    view.navigationDelegate=probe;
+    WKNavigation *nav=[view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.icloud.com/"]]];
+    while(nav && !probe.failed && !(probe.observed&4u) &&
+          NSProcessInfo.processInfo.systemUptime-probe.began<45) webkit_spin();
+    [view stopLoading];
+    view.navigationDelegate=nil;
+    [controller removeScriptMessageHandlerForName:@"readyBits" contentWorld:world];
+    printf("NETFIX_ICLOUD_READY accepted=%d finished=%d failed=%d error=%ld main_seen=%d idmsa_seen=%d username_seen=%d button_seen=%d submitted=0\n",
+           nav!=nil,probe.finished,probe.failed,(long)probe.errorCode,
+           !!(probe.observed&1u),!!(probe.observed&2u),!!(probe.observed&4u),!!(probe.observed&8u));
+    return nav && !probe.failed && (probe.observed&4u) ? 0 : 2;
+}
+
 static int webkit_page(BOOL local, const char *label) {
     printf("NETFIX webkit case=%s stage=create\n",label);
     WKWebViewConfiguration *config=[WKWebViewConfiguration new];
@@ -893,6 +949,7 @@ int main(int argc,char **argv) {
     if(argc==2 && !strcmp(argv[1],"activation-server")) return activation_server();
     if(argc==2 && !strcmp(argv[1],"jsc-control")) return jsc_control();
     @autoreleasepool {
+        if(argc==2 && !strcmp(argv[1],"icloud-readiness")) return icloud_readiness();
         // configd and mDNSResponder start asynchronously during a cold boot.
         sleep(20);
         puts("NETFIX phase=activation");
@@ -995,6 +1052,7 @@ int main(int argc,char **argv) {
         puts("NETFIX phase=webkit-credential-free");
         int localForm=webkit_page(YES,"synthetic-form");
         int publicPage=webkit_page(NO,"icloud-public");
+        if(publicPage) (void)icloud_readiness();
         // Supplemental warm local navigation isolates cold-start failures from
         // loadHTMLString-specific ones. It does not replace the first attempt.
         if(!localForm && publicPage) {
