@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Check the candidate in a clean guest without an account.
-name: NetFix public error domains and noninteractive policy availability
+name: NetFix Settings with upstream mobile account jobs
 
 on:
   push:
-    branches: [netfix-settings-key-cause]
+    branches: [netfix-settings-on-demand-test]
     paths:
       - .github/workflows/netfix-key-probe.yml
       - scripts/netfix-key-probe.py
@@ -22,7 +22,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-settings-key-cause-${{ github.ref }}
+  group: netfix-settings-on-demand-test-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -40,12 +40,12 @@ env:
   ACM_KERNEL_SHA256: 'ec5c2d6983f4b6d2628daaca38f5eb728d638f8491712048c7b10c78978cd785'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
-  APP_SOURCE: '5f465414be6a8a82511e283253407ea76cd660ca'
-  APP_TREE: '5181b17a5b5912d0e98007d38534ea4695e5e546'
+  APP_SOURCE: 'b45803f4c5375bdc3069650052e1b0ade28c5f67'
+  APP_TREE: '01c824e6e286fd47781ffa08e0432628d41eb1a4'
 
 jobs:
   keyprobe:
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-key-cause'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-on-demand-test'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -111,12 +111,12 @@ jobs:
 
   runtime:
     needs: keyprobe
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-key-cause'
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-on-demand-test'
     strategy:
       fail-fast: false
       matrix:
         profile: [app]
-        timing: [early, late]
+        timing: [early]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 38
     env:

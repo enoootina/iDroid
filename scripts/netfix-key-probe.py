@@ -205,6 +205,42 @@ def blocking_error(counts):
                                     "auth_mode_failed", "acm_creation_failed", "context_export_failed"))
 
 
+ACCOUNT_LABELS = frozenset("com.apple." + label for label in (
+    "akd", "appleaccountd", "appleidsetupd", "apsd", "cdpd", "adid", "ctkd",
+    "identityservicesd", "followupd", "cloudd", "syncdefaultsd",
+    "findmy.findmylocated", "icloud.findmydeviced", "icloud.searchpartyd",
+))
+
+
+def account_job_counts(stock, prepared, disabled):
+    """Compare every job by original path and label. Reject extra owners."""
+    def select(jobs, label):
+        return [(p, v) for p, v in jobs.items() if isinstance(v, dict) and v.get("Label") == label]
+
+    defined = retained = matching = masked = 0
+    for label in ACCOUNT_LABELS:
+        before, after = select(stock, label), select(prepared, label)
+        defined += len(before) == 1
+        retained += len(after) == 1
+        masked += bool(disabled.get(label))
+        if len(before) == 1:
+            path, job = before[0]
+            expected = {k: v for k, v in job.items() if k not in ("RunAtLoad", "KeepAlive", "LaunchEvents")}
+            matching += after == [(path, expected)]
+    return defined, retained, matching, masked
+
+
+def account_jobs_installed(root):
+    cache = root / "System/Library/xpc/launchd.plist"
+    disabled = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+    counts = account_job_counts(
+        plistlib.loads(cache.with_name("launchd.plist.orig").read_bytes())["LaunchDaemons"],
+        plistlib.loads(cache.read_bytes())["LaunchDaemons"],
+        plistlib.loads(disabled.read_bytes()))
+    print("NETFIX_ACCOUNT_SET defined=%d retained=%d on_demand=%d overrides=%d" % counts)
+    return counts == (14, 14, 14, 0)
+
+
 def service_installed(root):
     cache = root / "System/Library/xpc/launchd.plist"
     disabled = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
@@ -385,6 +421,7 @@ def main():
     import netfix_settings_ui as ui
     home = prepare(root, source)
     retained = service_installed(root)
+    profile_ok = account_jobs_installed(root)
     timing = os.environ.get("POLICY_TIMING", "late")
     status, trigger = register(root, ws / "probe/netfix_key_probe", os.environ["NETFIX_PROBE_SHA256"], timing)
     with tempfile.TemporaryDirectory(dir=work) as private:
@@ -449,7 +486,7 @@ def main():
             print(f"NETFIX_SETTINGS components_ok={int(retained and services_ok)} form_reached={int(form)} "
                   f"all_keys_ok={int(keys_ok)} observed_errors_during_ui={int(blocking_error(delta))} "
                   f"observed_errors_total={int(blockers)}")
-            passed = (keys_ok and retained and services_ok and form and len(manual) == 1
+            passed = (profile_ok and keys_ok and retained and services_ok and form and len(manual) == 1
                       and after["adi_ok"] > manual[0]["adi_ok"] and not blockers)
         finally:
             panel.stop_event.set()

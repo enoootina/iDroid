@@ -35,6 +35,21 @@ NETFIX_KEY DONE
 
 
 class Comparison(unittest.TestCase):
+    def test_mobile_profile(self):
+        labels = sorted(probe.ACCOUNT_LABELS)
+        self.assertEqual(len(labels), 14)
+        stock = {label: {"Label": label, "MachServices": {label + ".test": True},
+                         "RunAtLoad": True, "KeepAlive": True, "LaunchEvents": {"test": True}}
+                 for label in labels}
+        prepared = {label: {"Label": label, "MachServices": {label + ".test": True}}
+                    for label in labels}
+        self.assertEqual(probe.account_job_counts(stock, prepared, {}), (14, 14, 14, 0))
+        prepared[labels[0]]["RunAtLoad"] = True
+        del prepared[labels[1]]["MachServices"]
+        prepared["duplicate"] = prepared[labels[2]]
+        del prepared[labels[3]]
+        self.assertEqual(probe.account_job_counts(stock, prepared, {labels[4]: True}), (14, 12, 10, 1))
+
     def test_explicit_mode(self):
         self.assertEqual(probe.acm_flags("normal"), [])
         self.assertEqual(probe.acm_flags("empty-context"), ["--experimental-acm-context"])
