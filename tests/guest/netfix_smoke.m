@@ -358,10 +358,37 @@ static void webkit_spin(void) {
 @property(nonatomic) unsigned frameCount;
 @end
 @implementation NetFixReadyProbe
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+    decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    (void)webView;
+    NSURLResponse *r=navigationResponse.response;
+    if([r isKindOfClass:NSHTTPURLResponse.class]) {
+        NSString *host=r.URL.host.lowercaseString;
+        const char *group=[host isEqualToString:@"www.icloud.com"]?"icloud":
+            [host isEqualToString:@"idmsa.apple.com"]?"idmsa":
+            [host isEqualToString:@"appleid.apple.com"]?"appleid":
+            [host isEqualToString:@"account.apple.com"]?"account":"other";
+        printf("NETFIX_ICLOUD_RESPONSE host=%s top=%d status=%ld\n",group,
+               navigationResponse.isForMainFrame,(long)((NSHTTPURLResponse *)r).statusCode);
+    }
+    decisionHandler(navigationResponse.canShowMIMEType ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
+}
 - (void)userContentController:(WKUserContentController *)controller
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
     if(![message.body isKindOfClass:NSNumber.class]) return;
+    if([message.name isEqualToString:@"policyBits"]) {
+        unsigned v=[message.body unsignedIntValue];
+        const char *kinds[]={"other","script","script-element","connect","style","style-element",
+            "image","frame","worker","font","media","form","style-attribute","script-attribute"};
+        unsigned index=v&255u;
+        if(index<sizeof(kinds)/sizeof(kinds[0]) && self.frameCount<96) {
+            self.frameCount++;
+            printf("NETFIX_ICLOUD_CSP top=%d enforced=%d directive=%s inline=%d\n",
+                  !!(v&256u),!!(v&512u),kinds[index],!!(v&1024u));
+        }
+        return;
+    }
     if([message.name isEqualToString:@"frameBits"]) {
         unsigned v=[message.body unsignedIntValue];
         unsigned h=v>>20;
@@ -391,10 +418,13 @@ static int icloud_readiness(void) {
     probe.began=NSProcessInfo.processInfo.systemUptime;
     WKWebViewConfiguration *config=[WKWebViewConfiguration new];
     config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
+    // Public WebKit scheduling policy for this detached CI view only.
+    config.preferences.inactiveSchedulingPolicy=WKInactiveSchedulingPolicyNone;
     WKUserContentController *controller=config.userContentController;
     WKContentWorld *world=WKContentWorld.defaultClientWorld;
     [controller addScriptMessageHandler:probe contentWorld:world name:@"readyBits"];
     [controller addScriptMessageHandler:probe contentWorld:world name:@"frameBits"];
+    [controller addScriptMessageHandler:probe contentWorld:world name:@"policyBits"];
     NSString *frameSource=
         @"(()=>{"
         "if(location.protocol!=='https:')return;"
@@ -407,7 +437,12 @@ static int icloud_readiness(void) {
         "if(b!==prev){prev=b;window.webkit.messageHandlers.frameBits.postMessage((host<<20)|(self===top?1<<19:0)|b);}"
         "};"
         "function mark(bit){flags|=bit;report();}"
-        "addEventListener('securitypolicyviolation',()=>mark(256));"
+        "addEventListener('securitypolicyviolation',e=>{"
+        "const tags=['other','script-src','script-src-elem','connect-src','style-src','style-src-elem','img-src','frame-src','worker-src','font-src','media-src','form-action','style-src-attr','script-src-attr'];"
+        "const v=Math.max(0,tags.indexOf(e.effectiveDirective))|(self===top?256:0)|(e.disposition==='enforce'?512:0)|(e.blockedURI==='inline'?1024:0);"
+        "window.webkit.messageHandlers.policyBits.postMessage(v);"
+        "mark(256);"
+        "});"
         "addEventListener('error',e=>mark(e.target && e.target.tagName==='SCRIPT'?512:1024),true);"
         "addEventListener('load',e=>{if(e.target && e.target.tagName==='IFRAME')mark(2048);},true);"
         "addEventListener('load',()=>mark(4096));"
@@ -479,6 +514,7 @@ static int icloud_readiness(void) {
     [view stopLoading];
     view.navigationDelegate=nil;
     [controller removeScriptMessageHandlerForName:@"frameBits" contentWorld:world];
+    [controller removeScriptMessageHandlerForName:@"policyBits" contentWorld:world];
     [controller removeScriptMessageHandlerForName:@"readyBits" contentWorld:world];
     printf("NETFIX_ICLOUD_READY accepted=%d finished=%d failed=%d error=%ld main_seen=%d idmsa_seen=%d username_seen=%d button_seen=%d landing_click=%d landing_seen=%d frame_seen=%d hidden_seen=%d timer_seen=%d control_seen=%d unsupported_seen=%d input_seen=%d username_dom=%d control_layout=%d child_layout=%d disabled=%d root_path=%d foreground=%d submitted=0\n",
            nav!=nil,probe.finished,probe.failed,(long)probe.errorCode,
