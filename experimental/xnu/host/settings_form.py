@@ -5,9 +5,10 @@ Use only labels in a single recognized frame. No typing or submit actions, no
 screenshots or raw recognition output. Unknown views have no tap target.
 """
 from time import sleep
+from PIL import ImageChops
 
 LABELS = set("settings apple account sign manually device another email phone number continue "
-             "airplane bluetooth cellular wifi battery general".split())
+             "airplane bluetooth cellular wifi battery general loading unable unavailable failed verification error cancel account forgotten nearby".split())
 
 
 def route(detections, width, height):
@@ -42,25 +43,53 @@ def route(detections, width, height):
     return "unknown", None
 
 
+def identify(image, recognize, expected):
+    # A sheet on the inner display can leave the underlying settings labels
+    # visible. Never stop at that background while waiting for the sheet.
+    best = ("unknown", None)
+    rank = {"unknown": 0, "settings": 1, "account_options": 2, "manual_form": 3}
+    seen = set()
+    for mode in (0, 2, 3, 1, 4):
+        found = list(recognize(image, mode))
+        seen.update(word for word, _ in found)
+        match = route(found, *image.size)
+        if rank[match[0]] > rank[best[0]]:
+            best = match
+        if best[0] == "manual_form" or (best[0] == expected and expected != "manual_form"):
+            break
+    if seen & {"unable", "unavailable", "failed", "error"}:
+        return "error", None
+    if best[0] == "settings" and seen & {"manually", "continue", "cancel", "nearby", "forgotten"}:
+        return "obscured", None
+    return best
+
+
 def verify_form(read, recognize, tap):
     expected = "settings"
-    for attempt in range(12):
+    previous = None
+    for attempt in range(18):
         image = read()
-        stage, target = "unknown", None
-        for mode in (0, 2, 3, 1):
-            stage, target = route(recognize(image, mode), *image.size)
-            if stage != "unknown":
-                break
-        print("XNU_FORM expected=%s visible=%s" % (expected, stage))
+        stage, target = identify(image, recognize, expected)
+        delta = -1
+        if previous is not None and hasattr(image,"mode"):
+            delta = sum(ImageChops.difference(image,previous).histogram()[22:])
+        print("XNU_FORM expected=%s visible=%s changed_pixels=%d" % (expected,stage,delta))
+        if stage == "error":
+            raise RuntimeError("error prompt, no action taken")
         if stage == "manual_form":
             if expected == "settings":
                 raise RuntimeError("unexpected starting view")
             print("XNU_FORM empty_form_seen=1 typed=0 submitted=0")
             return
         if stage == expected and target is not None:
+            previous = image
             tap(target)
             expected = {"settings": "account_options", "account_options": "manual_form"}[expected]
-            sleep(4)
+            sleep(5)
+        elif expected == "account_options" and stage == "settings" and 0 <= delta < 1600 and attempt >= 5:
+            # One fresh visit from the desktop is permitted by the caller.
+            # Do not replay a tap against the unchanged view.
+            return "unchanged"
         else:
             sleep(2)
     raise RuntimeError("form check could not confirm "+expected)

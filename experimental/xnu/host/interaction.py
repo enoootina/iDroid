@@ -59,11 +59,17 @@ def read_frame(client):
 
 
 def recognize(frame, mode):
+    offset = scale_shift = 0
     if mode == 1:
         frame = frame.point(lambda n: 0 if n >= 204 else 255)
     elif mode == 2:
         frame = ImageOps.invert(frame)
-    data = b"P5\n%d %d\n255\n" % (W, H) + frame.tobytes()
+    elif mode == 4:
+        # Contrast for an iOS sheet above a dimmed background.
+        offset, scale_shift = 96, 1
+        frame = ImageOps.autocontrast(frame.crop((offset,offset,W-offset,H-offset)), cutoff=1)
+        frame = frame.resize((2*frame.width,2*frame.height))
+    data = b"P5\n%d %d\n255\n" % frame.size + frame.tobytes()
     out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm",
                           "6" if mode == 3 else "11", "tsv"], input=data,
                          env=dict(os.environ, OMP_THREAD_LIMIT="1"), timeout=12,
@@ -75,7 +81,7 @@ def recognize(frame, mode):
         x, y, w, h = map(int, fields[6:10])
         word = re.sub("[^a-z]", "", fields[-1].lower())
         if word in ICONS | PREFS | LABELS | {"search", "swipe", "open", "unlock", "press"}:
-            yield word, (x + w//2, y + h//2, h)
+            yield word, (offset+((x+w//2)>>scale_shift), offset+((y+h//2)>>scale_shift), h>>scale_shift)
 
 
 def classify(words):
@@ -93,7 +99,8 @@ def check(client, finger):
     before = None
     wanted = "desktop"
     last = None
-    for attempt in range(33):
+    visits = 0
+    for attempt in range(43):
         frame = read_frame(client)
         # A first frame can be just the boot logo. Count visibly different
         # pixels since the last sample, including *before* Settings opens.
@@ -127,11 +134,23 @@ def check(client, finger):
             time.sleep(6)
         elif wanted == "settings" and state == "settings" and changed >= 5:
             print("XNU_UI settings_opened=1")
-            verify_form(lambda:read_frame(client), recognize, lambda target:finger.gesture([target]))
-            wanted = "returned"
+            visits += 1
+            time.sleep(8)
+            result = verify_form(lambda:read_frame(client), recognize, lambda target:finger.gesture([target]))
+            if result == "unchanged":
+                if visits >= 2:
+                    raise RuntimeError("two separate visits to Settings left the account row unchanged")
+                wanted = "reopen"
+                print("XNU_FORM unchanged=1 action=home")
+            else:
+                wanted = "returned"
             before = read_frame(client)
             finger.home()
             time.sleep(4)
+        elif wanted == "reopen" and state == "desktop" and changed >= 5:
+            print("XNU_UI desktop_returned=1 action=recheck_settings")
+            wanted = "desktop"
+            time.sleep(3)
         elif wanted == "returned" and state == "desktop" and changed >= 5:
             print("XNU_UI desktop_returned=1 settings_roundtrip=PASS")
             return
@@ -144,7 +163,7 @@ def check(client, finger):
             if attempt < 4 or dominant < 90 or attempt % 4 == 0:
                 finger.home()
             time.sleep(6)
-        elif wanted == "returned" and state != "desktop":
+        elif wanted in {"returned","reopen"} and state != "desktop":
             finger.home()
             time.sleep(4)
         else:

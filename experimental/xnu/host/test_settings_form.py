@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-from settings_form import route, verify_form
+from settings_form import route, verify_form, identify
 from unittest.mock import patch
 import unittest
 
@@ -18,6 +18,15 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(route(self.top,*self.size), ("settings",(265,250)))
         self.assertEqual(route(self.options,*self.size), ("account_options",(380,850)))
         self.assertEqual(route(self.form,*self.size), ("manual_form",None))
+
+    def test_sheet_over_root(self):
+        def detector(image,mode):
+            return self.top + (self.options if mode==4 else [])
+        self.assertEqual(identify(self,detector,"account_options"),("account_options",(380,850)))
+        self.assertEqual(identify(self,lambda img,m:self.top+line(850,"cancel"),"account_options"),
+                         ("obscured",None))
+        self.assertEqual(identify(self,lambda img,m:self.top+line(850,"unable"),"settings"),
+                         ("error",None))
 
     def test_unrecognized_or_ambiguous_never_taps(self):
         for words in [[], line(920,"continue"), line(450,"sign","in","manually"),

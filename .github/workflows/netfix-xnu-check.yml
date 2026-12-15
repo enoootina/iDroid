@@ -28,15 +28,15 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: NetFix-XNU
-          run-id: 49623748177
+          run-id: 49627020825
           github-token: ${{ github.token }}
           path: build/release
-      - name: Verify the adapter and run the actual engine from NetFix XNU 0.2
+      - name: Verify the adapter and run the actual engine from NetFix XNU 0.3
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 --max-time 180 'https://github.com/alpersamur3/asoft-ios-android/releases/download/v0.1.9.3/ASoftware-iOS-Android-0.1.9.3.apk' -o build/engine.apk
           python3 experimental/xnu/stage.py build/adapter build/engine.apk build/check host
-          echo '84305ad2ebcc29626fd513454314249fd5eeda49e8ed28fb50502885183ca11f  build/release/NetFix-XNU.apk' | sha256sum -c
+          echo 'b76db15a5446d30f887ae25a20e0f79e39916b73a1cefffe1bffa37d7d150d1a  build/release/NetFix-XNU.apk' | sha256sum -c
           unzip -p build/release/NetFix-XNU.apk lib/arm64-v8a/libxnuhost.so > build/packaged
           cmp build/packaged build/check/lib/arm64-v8a/libxnuhost.so
           install -m755 build/packaged build/check/lib/arm64-v8a/libxnuhost.so
