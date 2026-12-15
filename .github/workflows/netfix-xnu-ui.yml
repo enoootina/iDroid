@@ -52,7 +52,9 @@ jobs:
             if adb -s emulator-5554 shell getprop sys.boot_completed | grep -q 1; then break; fi
             sleep 2
           done
+          sleep 25
           adb -s emulator-5554 shell input keyevent 82
+          sleep 5
           python3 experimental/xnu/host/ui_test.py || {
             adb -s emulator-5554 logcat -d -b crash | tail -36
             exit 1
@@ -63,3 +65,50 @@ jobs:
           name: NetFix-XNU-Android
           path: screens
           retention-days: 3
+  ikernel:
+    runs-on: ubuntu-24.04-arm
+    if: github.repository == 'enoootina/iDroid'
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: e0fcecc9dffe128caa9005e0015340d85eadaf3e
+          path: harness
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: NetFix-XNU
+          run-id: 49614917268
+          github-token: ${{ github.token }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache: false
+      - name: Verify the actual APK and build firmware preparation
+        run: |
+          echo '2306085f9b7992569404902b938ad570592a17743a63945f681a10bca325b475  NetFix-XNU.apk' | sha256sum --check
+          if ! command -v tesseract; then
+            sudo apt-get -qq update
+            sudo apt-get -qy --no-install-recommends install tesseract-ocr tesseract-ocr-eng >/dev/null
+          fi
+          scripts/build-fwprep.sh host
+      - name: Fetch and prepare iOS 27.2.1
+        run: |
+          set -euo pipefail
+          mkdir -p build/ikernel
+          unzip -p NetFix-XNU.apk lib/arm64-v8a/libikernel.so >build/ikernel/ikernel
+          chmod 755 build/ikernel/ikernel
+          curl -fsSL --retry 3 --max-time 350 \
+            'https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw' -o build/guest.ipsw
+          build/host/fwprep install -local-ipsw -firmware "$PWD/build/ikernel/firmware" \
+            -root "$PWD/build/ikernel/root" -ikernel "$PWD/build/ikernel/ikernel" <build/guest.ipsw 2>&1 | grep -v '^progress ' | tail -10
+          rm build/guest.ipsw
+      - name: Verify desktop and Settings using the packaged kernel
+        run: |
+          ulimit -c 0
+          python3 -u experimental/xnu/host/ikernel.py
+      - if: always()
+        run: rm -rf -- build/ikernel build/guest.ipsw

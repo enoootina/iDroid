@@ -25,12 +25,21 @@ def snapshot():
 
 
 def find(label):
-    for attempt in range(5):
+    for attempt in range(10):
         view = snapshot()
+        if any("Pixel Launcher isn't responding" in n.get("text", "") for n in view.iter("node")):
+            for n in view.iter("node"):
+                if n.get("text") == "Wait":
+                    a,b,c,d=map(int,re.findall(r'\d+',n.get("bounds")))
+                    adb("shell","input","tap",str((a+c)//2),str((b+d)//2))
+                    break
+            time.sleep(2)
+            continue
         for node in view.iter('node'):
             if node.get("text") == label:
                 return node
         time.sleep(0.7)
+    capture("unexpected")
     print("focus", focus())
     print("labels", [e.get("text","")[:70] for e in view.iter("node") if e.get("text")])
     raise AssertionError(label)
