@@ -117,7 +117,7 @@ done:
 int main(void) {
     puts("NETFIX_KEY READY");
     fflush(0);
-    for (int i = 0; access("/private/var/tmp/netfix-key-probe.go", 0) != 0; ++i) {
+    for (int i = 0; access("/private/var/idroid/netfix-key-probe.go", 0) != 0; ++i) {
         if (i >= 390) return 2;
         sleep(1);
     }

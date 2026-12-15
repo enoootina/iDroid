@@ -54,7 +54,12 @@ def parse(data):
 
 
 def read_status(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    # Guest markers can disappear between polls and home-ready is published by
+    # rename. Only a missing file is transient. Reject links and malformed data.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return b""
     with os.fdopen(fd, 'rb') as f:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
@@ -72,12 +77,14 @@ def register(root, probe, digest):
     program = "/usr/libexec/netfix_key_probe"
     target = root / program[1:]
     cache = root / "System/Library/xpc/launchd.plist"
-    tmp = root / "private/var/tmp"
-    if any(p.resolve() != p for p in (target, cache, tmp)) or target.exists():
+    # First boot can clear /var/tmp after host setup. Use the same guest
+    # directory as idroid-installd's home-ready marker for both signals.
+    control = root / "private/var/idroid"
+    if any(p.resolve() != p for p in (target, cache, control)) or target.exists():
         raise ValueError("invalid guest layout")
-    tmp.mkdir(mode=0o1777, exist_ok=True)
-    status = tmp / "netfix-key-probe.log"
-    trigger = tmp / "netfix-key-probe.go"
+    control.mkdir(mode=0o755, exist_ok=True)
+    status = control / "netfix-key-probe.log"
+    trigger = control / "netfix-key-probe.go"
     if trigger.is_symlink() or trigger.exists():
         raise ValueError("stale trigger")
     with status.open("xb"):
@@ -92,7 +99,7 @@ def register(root, probe, digest):
         raise ValueError("duplicate job")
     jobs[name] = {"Label": "dev.netfix.keyprobe", "ProgramArguments": [program],
                   "UserName": "mobile", "RunAtLoad": True, "POSIXSpawnType": "Interactive",
-                  "StandardOutPath": "/private/var/tmp/netfix-key-probe.log"}
+                  "StandardOutPath": "/private/var/idroid/netfix-key-probe.log"}
     cache.write_bytes(plistlib.dumps(blob, fmt=plistlib.FMT_BINARY, sort_keys=False))
     return status, trigger
 
@@ -102,10 +109,14 @@ class Counters(threading.Thread):
     def __init__(self, stream):
         super().__init__(daemon=True)
         self.stream = stream
-        self.unsupported = self.shape132 = 0
+        self.unsupported = self.shape132 = self.probe_seen = self.dyld_error = 0
 
     def run(self):
         while line := self.stream.readline(65536):
+            if b"netfix_key_probe" in line:
+                self.probe_seen = 1
+            if any(k in line for k in (b"Symbol not found:", b"Library not loaded:", b"missing symbol called")):
+                self.dyld_error = 1
             if (b"AUTH_IOKIT method host_pid=" in line and
                     b"dispatch=AppleKeyStore type=0 async=0 selector=43 " in line and
                     b"handler=unsupported status=0xe00002c7" in line):
@@ -143,11 +154,12 @@ def compare(proc, kernel, home, status, trigger, counters):
             raise RuntimeError("boot exited")
         names = set(boot.kernel_processes(kernel).values())
         service = "securityd" in names
-        desktop = home.is_file() and read_status(home) == b"1\n"
+        desktop = read_status(home) == b"1\n"
         loaded = READY in read_status(status).splitlines()
         if elapsed >= report_at:
             print(f"NETFIX_KEY boot={int(elapsed)} home={int(desktop)} securityd={int(service)} "
-                  f"command={int(loaded)} ctkd={int('ctkd' in names)} probe_live={int('netfix_key_prob' in names)}")
+                  f"command={int(loaded)} ctkd={int('ctkd' in names)} probe_live={int('netfix_key_prob' in names)} "
+                  f"load_seen={counters.probe_seen} dyld_error_any={counters.dyld_error}")
             report_at += 30
         if loaded and desktop and "launchd" in names:
             if ready_at is None:

@@ -109,7 +109,7 @@ static BOOL probe(BOOL enclave) {
 int main(void) {
     puts("NETFIX_KEY READY");
     fflush(stdout);
-    for (int second = 0; access("/private/var/tmp/netfix-key-probe.go", F_OK) != 0; second++) {
+    for (int second = 0; access("/private/var/idroid/netfix-key-probe.go", F_OK) != 0; second++) {
         if (second >= 390) return 2;
         sleep(1);
     }

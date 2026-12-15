@@ -51,6 +51,22 @@ class Comparison(unittest.TestCase):
         c.run()
         self.assertEqual((c.unsupported, c.shape132), (2, 1))
 
+    def test_recreated_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "ready"
+            self.assertEqual(probe.read_status(marker), b"")
+            marker.write_bytes(b"1\n")
+            self.assertEqual(probe.read_status(marker), b"1\n")
+            marker.unlink()
+            self.assertEqual(probe.read_status(marker), b"")
+            marker.symlink_to("missing")
+            with self.assertRaises(OSError):
+                probe.read_status(marker)
+            marker.unlink()
+            marker.write_bytes(b"x" * 65537)
+            with self.assertRaises(ValueError):
+                probe.read_status(marker)
+
     def test_guest_registration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -63,6 +79,8 @@ class Comparison(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe.register(root, exe, '0'*64)
             status, trigger = probe.register(root, exe, probe.boot.sha256(exe))
+            self.assertEqual(trigger.parent, root / "private/var/idroid")
+            self.assertEqual(status.parent, trigger.parent)
             self.assertFalse(trigger.exists())
             self.assertEqual(probe.read_status(status), b"")
             jobs = plistlib.loads(cache.read_bytes())["LaunchDaemons"]
