@@ -11,6 +11,32 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+func TestNetFixSettingsSearchOwner(t *testing.T) {
+	const service = "com.apple.spotlightknowledged"
+	for _, owner := range []string{"com.apple.corespotlightservice", "com.apple.searchd", service + ".updater", "com.apple.bookassetd"} {
+		for _, duplicate := range []bool{false, true} {
+			original := map[string]any{"Label": owner, "RunAtLoad": true, "MachServices": map[string]any{service: true}}
+			jobs := map[string]any{
+				"actual": original,
+				"decoy":  map[string]any{"Label": service, "MachServices": map[string]any{"test.unrelated": true}},
+			}
+			if duplicate {
+				jobs["also"] = map[string]any{"Label": "com.apple.test.other", "MachServices": map[string]any{service: true}}
+			}
+			if err := pruneLaunchdDoc(map[string]any{"LaunchDaemons": jobs}); err != nil {
+				t.Fatal(err)
+			}
+			want := !duplicate && owner != "com.apple.bookassetd"
+			if (jobs["actual"] != nil) != want || jobs["decoy"] != nil {
+				t.Fatalf("unexpected owner selection for %s (duplicate=%v)", owner, duplicate)
+			}
+			if want && (original["RunAtLoad"] != nil || original["MachServices"].(map[string]any)[service] != true) {
+				t.Fatal("declaring job changed or left eager")
+			}
+		}
+	}
+}
+
 func TestNetFixSettingsMigration(t *testing.T) {
 	const spot = "com.apple.spotlightknowledged"
 	const dmd = "com.apple.dmd"

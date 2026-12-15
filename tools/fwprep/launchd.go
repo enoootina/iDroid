@@ -17,7 +17,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-settings11\n"
+const launchdPruneVersion = "p1-2-v12-netfix-search-owner12\n"
 
 const netFixIndexService = "com.apple.spotlight.IndexAgent"
 const netFixHSAService = "com.apple.hsa-authentication-server"
@@ -50,8 +50,10 @@ func netFixOwns(doc map[string]any, expected, service string) bool {
 }
 
 // Use the same owners when pruning and migrating disabled.plist. Settings
-// requested dmd.policy and spotlightknowledged on the phone. The latter is
-// distinct from the Spotlight index agent and its updater stays disabled.
+// requested dmd.policy and spotlightknowledged on the phone. Search
+// service names can differ from the label of their declaring job. Only
+// consider jobs already excluded by our search pruning, and only retain
+// the single owner, never all the candidates.
 // ScreenTimeAgent needs dmd to avoid a reconnect loop (tiann/iDroid#2025,
 // #2088). Keep this dependency together on roots that contain both jobs.
 func netFixSettingsOwners(doc map[string]any) []string {
@@ -60,8 +62,11 @@ func netFixSettingsOwners(doc map[string]any) []string {
 		owners = append(owners, netFixHSAJob)
 	}
 	const spotlight = "com.apple.spotlightknowledged"
-	if netFixOwns(doc, spotlight, spotlight) {
-		owners = append(owners, spotlight)
+	for _, label := range []string{spotlight, "com.apple.corespotlightservice", "com.apple.searchd", spotlight + ".updater"} {
+		if netFixOwns(doc, label, spotlight) {
+			owners = append(owners, label)
+			break
+		}
 	}
 	if netFixOwns(doc, "com.apple.dmd", "com.apple.dmd.policy") {
 		owners = append(owners, "com.apple.dmd")
