@@ -705,6 +705,7 @@ Sys socket_batch(int fd, uint64_t addr, uint64_t count, uint64_t flags, bool rec
 }
 
 Sys open_event_socket(int type);
+bool is_event_socket(int fd);
 
 Sys open_socket(int domain, int type, int protocol) {
   if (domain == 2 || domain == 30) {
@@ -853,7 +854,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   socklen_t domain_len = sizeof domain;
   if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &domain_len) < 0) {
     if (errno == EBADF) return Sys::fail(d::EBADF_);
-    // Non-socket descriptors (e.g. eventfd for PF_SYSTEM): advisory options.
+    // Non-socket descriptors: advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
       uint32_t n = std::min(*gp<uint32_t>(a[4]), 4096u);
@@ -879,6 +880,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     if (getsockopt(fd, SOL_SOCKET, native, &value, &size) < 0)
       return Sys::fail(d::err(errno));
     if (native == SO_ERROR && value) value = d::err(value);
+    // PF_SYSTEM consumers ask about the guest socket, not its backing queue.
+    if (native == SO_TYPE && value == SOCK_DGRAM && is_event_socket(fd)) value = SOCK_RAW;
     if (native == SO_TYPE && value == SOCK_SEQPACKET) value = 5; // Darwin SOCK_SEQPACKET
     memcpy(gp<void>(a[3]), &value, sizeof value);
     *len = sizeof value;
@@ -1401,6 +1404,12 @@ void refresh_route() {
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
   }
+}
+
+bool is_event_socket(int fd) {
+  if (!g_has_network_fds) return false;
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  return descriptor(g_links, fd) != nullptr;
 }
 
 // A datagram queue gives recv, select and kevent the same readiness.

@@ -207,6 +207,12 @@ static void link_monitor() {
   auto a = call(B_socket, {32, SOCK_RAW, 1}), b = call(B_socket, {32, SOCK_RAW, 1});
   if (a.err || b.err) { check("PF_SYSTEM event sockets", false); return; }
   int fd = int(a.v0), second = int(b.v0);
+  auto type_of = [](int fd) {
+    *P<uint32_t>(kLen) = sizeof(int);
+    auto got = call(B_getsockopt, {uint64_t(fd), 0xffff, 0x1008, G(kPeer), G(kLen)});
+    return !got.err && *P<uint32_t>(kLen) == sizeof(int) ? *P<int>(kPeer) : -1;
+  };
+  check("raw event type independent of transport", type_of(fd) == SOCK_RAW);
   check("event filter invalid buffer", trap::net_event_ioctl(fd, set, 0).err == 14);
   check("event filter invalid fd", trap::net_event_ioctl(-1, set, G(kData)).err == 9);
   check("network and unrelated subscriptions", apply(fd, 1, 1, 0) && apply(second, 1, 2, 0));
@@ -216,6 +222,7 @@ static void link_monitor() {
   int alias = dup(fd);
   if (alias >= 0) trap::necp_duplicated(fd, alias);
   release(fd);
+  check("event type follows duplicate", type_of(alias) == SOCK_RAW);
   check("wildcard joins while up", apply(second, 0, 0, 0) && !readable(second));
   check("event loss reaches dup and wildcard once", publish_route(false) &&
         receive(alias, 2, -2) && receive(second, 1, -2));
@@ -248,6 +255,33 @@ static void link_monitor() {
   release(second);
   release(alias);
   check("event-only watch removed after last close", watch >= 0 && fcntl(watch, F_GETFD) < 0 && errno == EBADF);
+  route_source = -1;
+  int local[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, local)) {
+    check("ordinary socket pair", false);
+    return;
+  }
+  check("ordinary local datagram keeps its type", type_of(local[0]) == SOCK_DGRAM &&
+        trap::net_event_ioctl(local[0], current, G(kLen)).err == 25);
+  release(local[0]);
+  release(local[1]);
+  auto c = call(B_socket, {32, SOCK_RAW, 1});
+  if (c.err) { check("reopened event socket", false); return; }
+  int fd2 = int(c.v0);
+  check("new subscription does not inherit old events", apply(fd2, 1, 1, 2) &&
+        !trap::net_event_ioctl(fd2, current, G(kLen)).err && *P<uint32_t>(kLen) == 0 && !readable(fd2));
+  check("CLOFORK flag is per descriptor", trap::necp_clofork(fd2, 2) == 2);
+  trap::necp_before_fork();
+  child = fork();
+  trap::necp_after_fork();
+  if (child == 0) {
+    trap::necp_reset(trap::NecpReset::Fork);
+    _exit(fcntl(fd2, F_GETFD) < 0 && errno == EBADF ? 0 : 1);
+  }
+  waited = child > 0 && waitpid(child, &status, 0) == child;
+  check("CLOFORK closes child only", waited && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        publish_route(true) && receive(fd2, 1, 100));
+  release(fd2);
   route_source = -1;
 }
 
