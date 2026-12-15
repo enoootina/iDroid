@@ -360,7 +360,7 @@ static void webkit_spin(void) {
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
     if(![message.body isKindOfClass:NSNumber.class]) return;
-    unsigned bits=[message.body unsignedIntValue] & 31u;
+    unsigned bits=[message.body unsignedIntValue] & 511u;
     if(bits & ~self.observed) {
         self.observed |= bits;
         printf("NETFIX_ICLOUD_DOM seen=%u elapsed_ms=%lld\n",self.observed,
@@ -379,22 +379,34 @@ static int icloud_readiness(void) {
     WKContentWorld *world=WKContentWorld.defaultClientWorld;
     [controller addScriptMessageHandler:probe contentWorld:world name:@"readyBits"];
     NSString *source=
-        @"(()=>{if(location.protocol!=='https:')return;"
-        "const auth=location.hostname==='idmsa.apple.com';"
+        @"(()=>{"
+        "if(location.protocol!=='https:')return;"
+        "const auth=['idmsa.apple.com','appleid.apple.com','account.apple.com'].includes(location.hostname);"
         "if(!auth && location.hostname!=='www.icloud.com')return;"
-        "let prev=0,n=0,opened=false;const visible=e=>e.getClientRects().length>0 && "
-        "getComputedStyle(e).visibility==='visible' && !e.matches(':disabled');"
+        "let prev=0,n=0,opened=false;"
+        "const visible=e=>e.getClientRects().length>0 && getComputedStyle(e).visibility==='visible' && !e.matches(':disabled,[aria-disabled=true]');"
         "const any=q=>Array.from(document.querySelectorAll(q)).some(visible);"
-        "function poll(){let bits=(self===top?1:0)|(auth?2:0);"
-        "if(any('input#account_name_text_field:not([readonly]),input[autocomplete=username]:not([readonly])'))bits|=4;"
-        "if(any('button.sign-in-button,button[data-testid=sign-in-button]'))bits|=8;"
-        "if(!auth && self===top && !opened && location.pathname==='/' && !document.querySelector('input,form')){"
-        "const start=Array.from(document.querySelectorAll('button')).find(b=>visible(b) && !b.form && "
-        "(/^(sign in|войти)$/i.test(b.textContent.trim()) || b.matches('button.sign-in-button')));"
-        "if(start){opened=true;start.click();}}"
+        "function inspect(){"
+        "let bits=(self===top?1:0)|(auth?2:0);"
+        "if(any('input#account_name_text_field:not([readonly]),input[autocomplete=username]:not([readonly]),input[type=email]:not([readonly])'))bits|=4;"
+        "const landing='.landing-page ui-button.sign-in-button.redirect:not(.authenticated),.landing-page button.sign-in-button:not(.authenticated)';"
+        "const start=Array.from(document.querySelectorAll(landing)).find(visible);"
+        "if(start)bits|=8;"
+        "if(document.querySelector('.landing-page'))bits|=32;"
+        "if(document.querySelector('iframe'))bits|=64;"
+        "if(document.hidden)bits|=128;"
+        "if(n>0)bits|=256;"
+        "const open=!!start && !auth && self===top && !opened && location.pathname==='/' && !start.closest('form') && !document.querySelector('input[type=password],input[autocomplete=username],input[type=email]');"
+        "if(open)opened=true;"
         "if(opened)bits|=16;"
         "if(bits!==prev){window.webkit.messageHandlers.readyBits.postMessage(bits);prev=bits;}"
-        "if(++n<80 && !(bits&4))setTimeout(poll,500);}poll();})()";
+        "if(open)start.click();"
+        "}"
+        "const observer=new MutationObserver(inspect);"
+        "observer.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['class','style','disabled','readonly']});"
+        "inspect();"
+        "const timer=setInterval(()=>{n++;inspect();if(n>=80 || (prev&4)){observer.disconnect();clearInterval(timer);}},500);"
+        "})()";
     [controller addUserScript:[[WKUserScript alloc] initWithSource:source
         injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:NO inContentWorld:world]];
     WKWebView *view=[[WKWebView alloc] initWithFrame:CGRectMake(0,0,390,844) configuration:config];
@@ -405,9 +417,10 @@ static int icloud_readiness(void) {
     [view stopLoading];
     view.navigationDelegate=nil;
     [controller removeScriptMessageHandlerForName:@"readyBits" contentWorld:world];
-    printf("NETFIX_ICLOUD_READY accepted=%d finished=%d failed=%d error=%ld main_seen=%d idmsa_seen=%d username_seen=%d button_seen=%d landing_click=%d submitted=0\n",
+    printf("NETFIX_ICLOUD_READY accepted=%d finished=%d failed=%d error=%ld main_seen=%d idmsa_seen=%d username_seen=%d button_seen=%d landing_click=%d landing_seen=%d frame_seen=%d hidden_seen=%d timer_seen=%d submitted=0\n",
            nav!=nil,probe.finished,probe.failed,(long)probe.errorCode,
-           !!(probe.observed&1u),!!(probe.observed&2u),!!(probe.observed&4u),!!(probe.observed&8u),!!(probe.observed&16u));
+           !!(probe.observed&1u),!!(probe.observed&2u),!!(probe.observed&4u),!!(probe.observed&8u),!!(probe.observed&16u),!!(probe.observed&32u),
+           !!(probe.observed&64u),!!(probe.observed&128u),!!(probe.observed&256u));
     return nav && !probe.failed && (probe.observed&4u) ? 0 : 2;
 }
 
