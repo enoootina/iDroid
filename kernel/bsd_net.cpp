@@ -704,6 +704,8 @@ Sys socket_batch(int fd, uint64_t addr, uint64_t count, uint64_t flags, bool rec
   return Sys::ok(completed);
 }
 
+Sys open_event_socket(int type);
+
 Sys open_socket(int domain, int type, int protocol) {
   if (domain == 2 || domain == 30) {
     if ((type != SOCK_STREAM && type != SOCK_DGRAM) ||
@@ -726,12 +728,7 @@ Sys open_socket(int domain, int type, int protocol) {
     return host(fd);
   }
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
-  // PF_SYSTEM: configd needs an event socket even when no events arrive.
-  if (domain == 32 && protocol == 1) {
-    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (fd >= 0) set_inert_ctl(fd, false);
-    return host(fd);
-  }
+  if (domain == 32 && protocol == 1) return open_event_socket(type);  // SYSPROTO_EVENT
   if (domain == 32 && protocol == 2) {
     // Keep the other end of the inert kernel control socket outside the guest's fd range.
     int pair[2];
@@ -1107,21 +1104,54 @@ struct NecpState {
     if (n == sizeof count || (n < 0 && errno == EAGAIN)) signalled = unread;
   }
 };
-struct NecpDescriptor {
+// Shared open descriptions, process-local fd numbers for both NECP and
+// PF_SYSTEM event listeners. The same route sampler feeds both protocols.
+template <typename State>
+struct NetworkDescriptor {
   struct Fd {
     int number;
     bool clofork;
     bool operator==(int fd) const { return number == fd; }
   };
   struct Unmap {
-    void operator()(NecpState* state) const { munmap(state, sizeof *state); }
+    void operator()(State* state) const { munmap(state, sizeof *state); }
   };
   std::vector<Fd> fds;
-  std::unique_ptr<NecpState, Unmap> state;
+  std::unique_ptr<State, Unmap> state;
 };
+using NecpDescriptor = NetworkDescriptor<NecpState>;
+
+// Darwin ABI from XNU bsd/sys/kern_event.h and bsd/net/{net_kev,if_var,
+// if_private}.h: kern_event_msg, net_event_data, kev_dl_link_quality_metric_data.
+struct EventFilter {
+  uint32_t vendor = 0, group = 0, subclass = 0;
+  bool matches_link() const {
+    return (!vendor || vendor == 1) && (!group || group == 1) && (!subclass || subclass == 2);
+  }
+};
+struct QualityEvent {
+  uint32_t size = sizeof(QualityEvent), vendor = 1, group = 1, subclass = 2;
+  uint32_t sequence = 0, code = 20;  // KEV_DL_LINK_QUALITY_METRIC_CHANGED
+  uint32_t family = 2, unit = 0;     // IFNET_FAMILY_ETHERNET, en0
+  char name[16] = "en";
+  int32_t quality = -2;
+};
+static_assert(sizeof(EventFilter) == 12 && sizeof(QualityEvent) == 52);
+
+struct LinkState {
+  shm::Lock lock;
+  EventFilter filter;
+  uint32_t sequence = 0;
+  std::atomic<bool> listening{false};
+  bool up = false;
+};
+struct LinkDescriptor : NetworkDescriptor<LinkState> {
+  int sender = -1;
+};
+std::vector<LinkDescriptor> g_links;
 std::mutex g_necp_lock;
 std::vector<NecpDescriptor> g_necp;
-std::atomic<bool> g_has_necp{false};
+std::atomic<bool> g_has_network_fds{false};
 int g_route_source = -1;
 
 // Guest socket attributes, keyed by the Linux socket's unique cookie rather
@@ -1303,8 +1333,9 @@ Sys necp_socket_option(int fd,int opt,const uint64_t* a,bool get) {
   return Sys::ok();
 }
 
-NecpDescriptor* necp_descriptor(int fd) {
-  for (auto& desc : g_necp)
+template <class D>
+D* descriptor(std::vector<D>& entries, int fd) {
+  for (auto& desc : entries)
     if (std::find(desc.fds.begin(), desc.fds.end(), fd) != desc.fds.end()) return &desc;
   return nullptr;
 }
@@ -1332,6 +1363,8 @@ void start_route_watch() {
 }
 
 bool have_clients() {
+  for (const auto& link : g_links)
+    if (link.sender >= 0 && link.state->listening.load()) return true;
   return std::any_of(g_necp.begin(), g_necp.end(), [](const auto& d) { return d.state->nclients != 0; });
 }
 
@@ -1346,6 +1379,19 @@ void refresh_route() {
   // Adapted from tiann/iDroid commit 38f7bd92362ca65d290ab869632f10c5fc88aa86 (GPL-3.0-or-later).
   const uint32_t source = net_ipv4_source();
   const bool up = source != 0;
+  for (auto& desc : g_links) {
+    auto& link = *desc.state;
+    shm::Hold hold(link.lock);
+    if (!link.listening || link.up == up || desc.sender < 0) continue;
+    QualityEvent event;
+    event.sequence = link.sequence + 1;
+    event.quality = up ? 100 : -2;  // same source as SIOCGIFLINKQUALITYMETRIC
+    // Keep the pending transition for the next sample on a full socket.
+    if (send(desc.sender, &event, sizeof event, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof event) {
+      link.sequence = event.sequence;
+      link.up = up;
+    }
+  }
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
@@ -1355,6 +1401,33 @@ void refresh_route() {
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
   }
+}
+
+// A datagram queue gives recv, select and kevent the same readiness.
+Sys open_event_socket(int type) {
+  if (type != SOCK_RAW) return Sys::fail(d::err(EPROTOTYPE));
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair))
+    return Sys::fail(d::err(errno));
+  int sender = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
+  int error = errno;
+  close(pair[1]);
+  if (sender < 0) { close(pair[0]); return Sys::fail(d::err(error)); }
+  void* p = mmap(nullptr, sizeof(LinkState), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) {
+    error = errno;
+    close(sender);
+    close(pair[0]);
+    return Sys::fail(d::err(error));
+  }
+  auto& desc = g_links.emplace_back();
+  desc.state.reset(new (p) LinkState);
+  desc.fds.push_back({pair[0], false});
+  desc.sender = sender;
+  set_inert_ctl(pair[0], false);
+  g_has_network_fds = true;
+  return Sys::ok(pair[0]);
 }
 
 Sys necp_open() {
@@ -1370,7 +1443,7 @@ Sys necp_open() {
   auto& desc = g_necp.emplace_back();
   desc.state.reset(new (p) NecpState);
   desc.fds.push_back({fd, true});
-  g_has_necp = true;
+  g_has_network_fds = true;
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 
@@ -1402,7 +1475,7 @@ constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
 Sys necp_action(const uint64_t* a) {
   const int fd = static_cast<int>(a[0]);
   std::lock_guard<std::mutex> lock(g_necp_lock);
-  auto* owner = necp_descriptor(fd);
+  auto* owner = descriptor(g_necp, fd);
   if (!owner) return Sys::fail(fcntl(fd, F_GETFD) < 0 ? d::EBADF_ : d::err(ENODEV));
   auto* id = gp<uint8_t>(a[2]);
   auto* buf = gp<uint8_t>(a[4]);
@@ -1685,6 +1758,35 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 }
 }  // namespace
 
+Sys net_event_ioctl(int fd, uint32_t cmd, uint64_t arg) {
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  auto* desc = descriptor(g_links, fd);
+  if (!desc) return Sys::fail(fcntl(fd, F_GETFD) < 0 ? d::EBADF_ : d::ENOTTY_);
+  auto& state = *desc->state;
+  if (cmd == 0x800c6502u) {  // SIOCSKEVFILT
+    EventFilter next;
+    if (!copy_in(&next, arg, sizeof next)) return Sys::fail(d::EFAULT_);
+    if (next.matches_link()) start_route_watch();
+    shm::Hold hold(state.lock);
+    // Initial value comes from the ioctl. Never replay a stale transition
+    // when joining or changing a filter that did not match network events.
+    if (next.matches_link() && !state.listening) {
+      state.up = net_ipv4_source() != 0;
+      ILOG(kLinkStatus, "NETFIX_EVENT subscribed=1 initial=%s", state.up ? "good" : "off");
+    }
+    state.filter = next;
+    state.listening = next.matches_link();
+    if (!state.listening) stop_unused_route_watch();
+    return Sys::ok();
+  }
+  shm::Hold hold(state.lock);
+  if (cmd == 0x400c6503u)  // SIOCGKEVFILT
+    return copy_out(arg, &state.filter, sizeof state.filter) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  if (cmd == 0x40046501u)  // SIOCGKEVID, sequence for this queue
+    return copy_out(arg, &state.sequence, sizeof state.sequence) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  return Sys::fail(d::ENOTTY_);
+}
+
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
 bool net_route_fd(int fd) {
@@ -1701,7 +1803,7 @@ bool net_route_fd(int fd) {
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.
 void necp_route_tick() {
-  if (!g_has_necp) return;
+  if (!g_has_network_fds) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (have_clients()) refresh_route();
   else stop_unused_route_watch();
@@ -1725,7 +1827,7 @@ void necp_route_event() {
 
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
-  if (!g_has_necp && !g_has_socket_meta) return;
+  if (!g_has_network_fds && !g_has_socket_meta) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   socket_meta_closed(fd);
   if (fd == g_route_source) {
@@ -1733,34 +1835,45 @@ void net_fd_closed(int fd) {
     start_route_watch();
     return;
   }
-  auto* desc = necp_descriptor(fd);
-  if (!desc) return;
-  std::erase(desc->fds, fd);
-  if (desc->fds.empty()) {
-    std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
-    stop_unused_route_watch();
-    g_has_necp = !g_necp.empty();
+  for (auto& link : g_links) {
+    if (link.sender == fd) link.sender = -1;  // closing or overwriting an internal fd
   }
+  if (auto* desc = descriptor(g_links, fd)) {
+    std::erase(desc->fds, fd);
+    if (!desc->fds.empty()) return;
+    if (desc->sender >= 0) close(desc->sender);
+    std::erase_if(g_links, [](const auto& d) { return d.fds.empty(); });
+  } else if (auto* owner = descriptor(g_necp, fd)) {
+    std::erase(owner->fds, fd);
+    if (!owner->fds.empty()) return;
+    std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
+  } else return;
+  stop_unused_route_watch();
+  g_has_network_fds = !g_necp.empty() || !g_links.empty();
 }
 
 void necp_duplicated(int from, int to, bool clofork) {
-  if (!g_has_necp || from == to) return;
+  if (!g_has_network_fds || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
-  if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork});
+  if (auto* desc = descriptor(g_necp, from)) desc->fds.push_back({to, clofork});
+  if (auto* link = descriptor(g_links, from)) link->fds.push_back({to, clofork});
 }
 
 // Darwin's FD_CLOFORK (sys/fcntl.h) has no Linux fcntl counterpart.
 int necp_clofork(int fd, int flags) {
-  if (!g_has_necp) return 0;
+  if (!g_has_network_fds) return 0;
   std::lock_guard<std::mutex> lock(g_necp_lock);
-  for (auto& desc : g_necp) {
-    for (auto& f : desc.fds) {
+  auto update = [=](auto* desc) {
+    if (!desc) return 0;
+    for (auto& f : desc->fds) {
       if (f.number != fd) continue;
       if (flags >= 0) f.clofork = flags & 2;
       return f.clofork ? 2 : 0;
     }
-  }
-  return 0;
+    return 0;
+  };
+  if (auto* link = descriptor(g_links, fd)) return update(link);
+  return update(descriptor(g_necp, fd));
 }
 
 void necp_before_fork() { g_necp_lock.lock(); }
@@ -1769,23 +1882,28 @@ void necp_after_fork() { g_necp_lock.unlock(); }
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
-  if (!g_has_necp) return;
+  if (!g_has_network_fds) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (g_route_source >= 0) close(g_route_source);
   g_route_source = -1;
   // Keep these numbers occupied until any surviving clients have their new
   // watch and epoll. Otherwise a just-closed fd still looks open to the child.
   std::vector<int> closing;
-  for (auto& desc : g_necp) {
+  auto prune = [&](auto& desc) {
     std::erase_if(desc.fds, [&](const auto& f) {
       bool drop = how == NecpReset::Exec ? (fcntl(f.number, F_GETFD) & FD_CLOEXEC) : f.clofork;
-      if (!drop) return false;
-      closing.push_back(f.number);
-      return true;
+      if (drop) closing.push_back(f.number);
+      return drop;
     });
+  };
+  for (auto& desc : g_necp) prune(desc);
+  for (auto& link : g_links) {
+    prune(link);
+    if (link.fds.empty() && link.sender >= 0) closing.push_back(link.sender);
   }
   std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
-  g_has_necp = !g_necp.empty();
+  std::erase_if(g_links, [](const auto& d) { return d.fds.empty(); });
+  g_has_network_fds = !g_necp.empty() || !g_links.empty();
   if (how != NecpReset::Spawn && have_clients()) {
     start_route_watch();
     refresh_route();

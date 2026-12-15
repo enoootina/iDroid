@@ -182,6 +182,75 @@ static bool publish_route(bool up, uint32_t source = htonl(0x0a000001)) {
   return true;
 }
 
+// Exercise the real datagram queue and the firmware network monitor's
+// Darwin ioctl filter. Route changes come from the same host stub as NECP.
+static void link_monitor() {
+  constexpr uint32_t set = 0x800c6502u, get = 0x400c6503u, current = 0x40046501u;
+  auto apply = [&](int fd, uint32_t vendor, uint32_t group, uint32_t sub) {
+    uint32_t filter[3] = {vendor, group, sub};
+    memcpy(P<void>(kData), filter, sizeof filter);
+    return !trap::net_event_ioctl(fd, set, G(kData)).err &&
+           !trap::net_event_ioctl(fd, get, G(kPeer)).err && !memcmp(P<void>(kPeer), filter, sizeof filter);
+  };
+  auto receive = [&](int fd, uint32_t number, int32_t quality) {
+    auto got = call(B_recvfrom, {uint64_t(fd), G(kData), 56, 0, 0, 0});
+    if (got.err || got.v0 != 52) return false;
+    auto* words = P<uint32_t>(kData);
+    const uint32_t header[] = {52, 1, 1, 2, number, 20, 2, 0};
+    return !memcmp(words, header, sizeof header) && !memcmp(words + 8, "en\0", 3) &&
+           words[12] == static_cast<uint32_t>(quality) && !readable(fd) &&
+           !trap::net_event_ioctl(fd, current, G(kLen)).err && *P<uint32_t>(kLen) == number;
+  };
+  auto release = [](int fd) { trap::net_fd_closed(fd); close(fd); };
+  route_source = -1;
+  route_addr = 0;
+  auto a = call(B_socket, {32, SOCK_RAW, 1}), b = call(B_socket, {32, SOCK_RAW, 1});
+  if (a.err || b.err) { check("PF_SYSTEM event sockets", false); return; }
+  int fd = int(a.v0), second = int(b.v0);
+  check("event filter invalid buffer", trap::net_event_ioctl(fd, set, 0).err == 14);
+  check("event filter invalid fd", trap::net_event_ioctl(-1, set, G(kData)).err == 9);
+  check("network and unrelated subscriptions", apply(fd, 1, 1, 0) && apply(second, 1, 2, 0));
+  check("event has no initial replay", !readable(fd) && !readable(second));
+  check("event updates on reconnect", publish_route(true) && receive(fd, 1, 100) && !readable(second));
+  check("event stays quiet on IP handoff", publish_route(true, htonl(0x0a000002)) && !readable(fd));
+  int alias = dup(fd);
+  if (alias >= 0) trap::necp_duplicated(fd, alias);
+  release(fd);
+  check("wildcard joins while up", apply(second, 0, 0, 0) && !readable(second));
+  check("event loss reaches dup and wildcard once", publish_route(false) &&
+        receive(alias, 2, -2) && receive(second, 1, -2));
+  check("event filter rejects other vendor", apply(second, 2, 1, 2) && publish_route(true) &&
+        !readable(second) && receive(alias, 3, 100));
+  check("event filter rejects other subclass", apply(second, 1, 1, 3) && publish_route(false) &&
+        !readable(second) && receive(alias, 4, -2));
+  check("link-specific filter", apply(second, 1, 1, 2));
+  route_addr = htonl(0x0a000003);
+  trap::necp_route_tick();
+  check("periodic correction reaches both queues", receive(second, 2, 100) && receive(alias, 5, 100));
+  trap::necp_route_tick();
+  check("steady link has no duplicates", !readable(alias) && !readable(second));
+  trap::necp_before_fork();
+  pid_t child = fork();
+  trap::necp_after_fork();
+  if (child == 0) {
+    trap::necp_reset(trap::NecpReset::Fork);
+    route_addr = 0;
+    trap::necp_route_tick();
+    _exit(readable(alias) ? 0 : 1);
+  }
+  int status = 0;
+  bool waited = child > 0 && waitpid(child, &status, 0) == child;
+  route_addr = 0;
+  trap::necp_route_tick();
+  check("fork shares event state and queue", waited && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        receive(second, 3, -2) && receive(alias, 6, -2));
+  int watch = route_source;
+  release(second);
+  release(alias);
+  check("event-only watch removed after last close", watch >= 0 && fcntl(watch, F_GETFD) < 0 && errno == EBADF);
+  route_source = -1;
+}
+
 static void necp_monitor() {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -257,6 +326,7 @@ static void necp_monitor() {
   close(second);
   close(replacement);
   check("NECP last close removes watch", fcntl(route_source, F_GETFD) == -1 && errno == EBADF);
+  link_monitor();
   unlink((std::string(dir) + "/network-v4").c_str());
   rmdir(test_root.c_str());
   rmdir(dir);

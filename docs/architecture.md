@@ -215,6 +215,13 @@ If the active source is absent (for example on a stacked 464XLAT link), the kern
 queries Linux for that address and its route. A directly connected default route
 identifies the link itself and has no IPv4 gateway.
 
+The initial `en0` link quality comes from `SIOCGIFLINKQUALITYMETRIC`. A
+`PF_SYSTEM / SYSPROTO_EVENT` socket subscribed to matching network events receives
+`KEV_DL_LINK_QUALITY_METRIC_CHANGED` datagrams when the IPv4 source becomes available
+or disappears. This uses the same sampling and network file watch as NECP. It reports
+route availability, not measured radio strength or an authenticated connection. The
+event sequence is local to that queue. Only link-quality events are implemented.
+
 Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
 the app's network access:
 

@@ -90,6 +90,8 @@ jobs:
           "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
             tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp \
             kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp kernel/acm_context.cpp -o build/host/iokittest
+          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+            tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
       - name: Build ARM64 empty-context core and bridge tests
         run: |
           set -euo pipefail
@@ -115,6 +117,7 @@ jobs:
             build/android/ikernel
             build/host/acm-audit-test
             build/host/iokittest
+            build/host/socktest
             build/host/acm_context-test
             build/host/acm_context_bridge-test
           if-no-files-found: error
@@ -133,7 +136,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
-          chmod 755 build/host/iokittest build/host/acm_context-test build/host/acm_context_bridge-test
+          chmod 755 build/host/iokittest build/host/socktest build/host/acm_context-test build/host/acm_context_bridge-test
           build/host/acm_context-test
           build/host/acm_context_bridge-test
           build/host/iokittest
+          timeout 45 build/host/socktest

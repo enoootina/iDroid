@@ -1508,8 +1508,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       Sys net_res;
       if (net_ioctl(fd, req, a[2], &net_res)) return net_res;
       switch (req) {
-        case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
-          return Sys::ok();
+        case 0x800c6502u:  // SIOCSKEVFILT
+        case 0x400c6503u:  // SIOCGKEVFILT
+        case 0x40046501u:  // SIOCGKEVID
+          return net_event_ioctl(fd, req, a[2]);
         case 0xc0644e03u:  // CTLIOCGINFO (struct ctl_info: id, name[96]): any name has id 1
           if (a[2]) { uint32_t id = 1; memcpy(gp<void>(a[2]), &id, 4); }
           return Sys::ok();
@@ -1541,9 +1543,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, FD_CLOEXEC));
         case 0x20006602u:  // FIONCLEX
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, 0));
-        case 0x40046501u:  // SIOCGKEVID: the id of the last event
-          if (a[2]) memset(gp<void>(a[2]), 0, 4);
-          return Sys::ok();
       }
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {
