@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix Safari software display
+on:
+  push:
+    branches: [netfix-browser-compat]
+    paths:
+      - .github/workflows/netfix-safari-display.yml
+      - scripts/netfix_browser*.py
+      - tests/host/netfix_browser*_test.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: netfix-safari-display-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_SHA: 603b0625b175e6ad2b0927c94fb1706374880147
+
+jobs:
+  kernel:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-browser-compat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: tiann/iDroid
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Build the matching Android kernel
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          if ! test -d "$ANDROID_NDK"; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null || test -d "$ANDROID_NDK"
+          fi
+          scripts/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: display-kernel
+          path: build/android/ikernel
+          retention-days: 1
+          if-no-files-found: error
+
+  guest-build:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-browser-compat'
+    runs-on: macos-15-intel
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: tiann/iDroid
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Prepare disposable guest services with three fixed navigation commands
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p build/guest
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          p = Path('guest/installer/idroid-installd.m')
+          s = p.read_text()
+          marker = 'static void runAction(char command) {'
+          assert s.count(marker) == 1
+          p.write_text(s.replace(marker, marker + """
+            if (command=='Y' || command=='B' || command=='S') {
+              dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
+              LSApplicationWorkspace *ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+              NSString *page = command=='Y' ? @"http://127.0.0.1:28421/"
+                             : command=='B' ? @"https://account.apple.com/sign-in" : @"https://www.icloud.com/";
+              if ([ws respondsToSelector:@selector(openSensitiveURL:withOptions:)])
+                [ws openSensitiveURL:[NSURL URLWithString:page] withOptions:@{}];
+              return;
+            }
+          """))
+          PYTHON
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -Wall -fobjc-arc \
+            -framework Foundation guest/installer/idroid-installd.m -o build/guest/idroid-installd
+          codesign -f -s - --entitlements guest/installer/entitlements.plist build/guest/idroid-installd
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -Wall -fblocks \
+            -framework CoreFoundation -framework SystemConfiguration guest/dns/idroid-dns.c -o build/guest/idroid-dns
+          codesign -f -s - --entitlements guest/dns/idroid-dns.entitlements build/guest/idroid-dns
+      - uses: actions/upload-artifact@v7
+        with:
+          name: display-helpers
+          path: build/guest/
+          retention-days: 1
+          if-no-files-found: error
+
+  browser:
+    needs: [kernel, guest-build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 38
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [stock, appos]
+    env:
+      IDROID_TARGET: local
+      IDROID_LOCAL_DIR: ${{ github.workspace }}/work/local
+      IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+      OMP_THREAD_LIMIT: '2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: tiann/iDroid
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: source/tools/fwprep/go.mod
+          cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: display-kernel
+          path: source/build/android
+      - uses: actions/download-artifact@v8
+        with:
+          name: display-helpers
+          path: source/build/guest
+      - name: Verify the harness and build matching firmware tools
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = aarch64
+          mkdir -p "$IDROID_LOCAL_DIR"
+          test "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40
+          chmod 755 source/build/android/ikernel source/build/guest/*
+          sudo apt-get -q update
+          sudo apt-get -qy install --no-install-recommends tesseract-ocr tesseract-ocr-eng python3-pil fonts-dejavu-core
+          /usr/bin/python3 -B -m unittest discover -s harness/tests/host -p 'netfix_browser*_test.py' -v
+          source/scripts/build-fwprep.sh host
+      - name: Download a clean copy of iOS 27.2.1
+        timeout-minutes: 12
+        run: |
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+            --max-time 600 --retry-max-time 660 -C - -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
+          test "$(stat -c %s "$IDROID_LOCAL_DIR/fw.ipsw")" = 11435790353
+      - name: Prepare fresh system and check the selected layout
+        timeout-minutes: 11
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          source/build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \
+            -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/source/build/android/ikernel" \
+            < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -32
+          /usr/bin/python3 -Bu harness/scripts/netfix_browser_run.py prepare ${{ matrix.layout }}
+          rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
+      - name: Check Safari content and stop at an empty form
+        timeout-minutes: 13
+        run: |
+          ulimit -c 0
+          /usr/bin/python3 -Bu harness/scripts/netfix_browser_run.py observe ${{ matrix.layout }}
+      - name: Remove disposable firmware
+        if: always()
+        run: |
+          test "$IDROID_LOCAL_DIR" = "$GITHUB_WORKSPACE/work/local"
+          rm -rf -- "$IDROID_LOCAL_DIR"
