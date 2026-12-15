@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Disposable CI only. No account data, no keyboard input, no saved screen images."""
-import http.server, threading
+import http.server, threading, plistlib
 import os, pathlib, signal, socket, subprocess, sys, time, shutil, re, stat
 WS = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(WS/'tools'))
@@ -72,6 +72,17 @@ class Control(http.server.BaseHTTPRequestHandler):
     <section>LOCAL TEST<br>RENDER READY</section><img src="/pixel" alt="">
     <script>
     function eventAt(x){fetch('/'+x,{cache:'no-store'}).catch(()=>{});}
+    function tapped(){eventAt('tap');document.body.style.background='#9c1724'}
+    document.addEventListener('click',tapped,{once:true});
+    eventAt(window.isSecureContext?'secure':'insecure');
+    if(window.PublicKeyCredential && PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable){
+      PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().then(
+        ok=>eventAt(ok?'platform':'no-platform'),()=>eventAt('platform-error'));
+    }else eventAt('no-api');
+    if(window.crypto && crypto.subtle){
+      crypto.subtle.digest('SHA-256',new Uint8Array([1,2,3])).then(
+        d=>eventAt(d.byteLength===32?'digest':'bad-digest'),()=>eventAt('digest-error'));
+    }
     eventAt('js');eventAt(document.hidden?'hidden':'visible');
     document.addEventListener('visibilitychange',()=>eventAt(document.hidden?'hidden':'visible'));
     requestAnimationFrame(()=>eventAt('raf'));
@@ -80,7 +91,7 @@ class Control(http.server.BaseHTTPRequestHandler):
     </script>"""
     def log_message(self,*args):pass
     def do_GET(self):
-        if self.path not in ('/','/pixel','/js','/load','/timer','/raf','/hidden','/visible'):
+        if self.path not in ('/','/pixel','/js','/load','/timer','/raf','/hidden','/visible','/tap','/secure','/insecure','/platform','/no-platform','/platform-error','/no-api','/digest','/bad-digest','/digest-error'):
             self.send_response(404);self.end_headers();return
         self.server.signals.add(self.path)
         print('CONTROL_EVENT',self.path,flush=True)
@@ -103,7 +114,23 @@ def main():
         if not p.resolve().is_relative_to(root):raise SystemExit('unexpected path')
         shutil.copyfile(WS/'build/guest'/src,p);p.chmod(0o755)
     subprocess.run([WS/'build/host/fwprep','job','-root',root],check=True)
-    env=dict(os.environ,IDROID_PANEL_BIND='127.0.0.1')
+    # Use the mobile user without any special entitlements.
+    policy=marker.parent/'local-policy.log'
+    cache=root/'System/Library/xpc/launchd.plist'
+    exe=root/'usr/libexec/policy-check'
+    if any(p.resolve()!=p for p in (exe,policy,cache)) or exe.exists():raise ValueError('invalid paths')
+    policy.parent.mkdir(exist_ok=True)
+    policy.touch(exist_ok=False);policy.chmod(0o666)
+    shutil.copyfile(WS/'build/guest/policy-check',exe);exe.chmod(0o755)
+    blob=plistlib.loads(cache.read_bytes())
+    label='dev.idroid.localpolicy'
+    name='/System/Library/LaunchDaemons/'+label+'.plist'
+    jobs=blob['LaunchDaemons']
+    if name in jobs:raise ValueError('duplicate label')
+    jobs[name]=dict(Label=label,ProgramArguments=['/usr/libexec/policy-check'],UserName='mobile',
+                    RunAtLoad=True,POSIXSpawnType='Interactive',StandardOutPath='/private/var/idroid/local-policy.log')
+    cache.write_bytes(plistlib.dumps(blob,fmt=plistlib.FMT_BINARY,sort_keys=False))
+    env=dict(PATH=os.defpath,LANG='C.UTF-8',IDROID_PANEL_BIND='127.0.0.1')
     start=time.monotonic()
     def elapsed():return int(time.monotonic()-start)
     def log(*a):print('PANEL',elapsed(),*a,flush=True)
@@ -163,7 +190,24 @@ def main():
                     control_ok=True;break
                 if 'safari' in seen and first_safari is None:first_safari=elapsed()
                 if first_safari is not None and elapsed()-first_safari>=95:break
+            if '/visible' in server.signals and '/timer' in server.signals and 'safari' in roles():
+                panel.touch(sock,0,.5,.5);time.sleep(.09);panel.touch(sock,2,.5,.5)
+                pause(6)
             log('CONTROL_TEXT',control_ok,'signals',sorted(server.signals),'events',summary(trace))
+            for line in policy.read_bytes()[:512].splitlines():
+                if re.fullmatch(rb'policy=[01] available=[01] local=[01] code=-?[0-9]{1,6}',line):
+                    log('LOCAL_POLICY',line.decode())
+            opened=elapsed()
+            launch(b'B')
+            prior=-1
+            while elapsed()-opened<90:
+                pause(6)
+                f=frames.last
+                if f is None or f[2]==prior:continue
+                prior=f[2]
+                tags,_,field=identify(words(f,11))
+                middle,_,_=identify(words(body(f)[0],6))
+                log('APPLE_ACCOUNT',prior,sorted(tags),sorted(middle),'field',field,'submitted=0')
             opened=elapsed()
             launch(b'S')
             clicked=retry=False

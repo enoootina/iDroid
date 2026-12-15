@@ -17,9 +17,65 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12-netfix-service-owner9\n"
+const launchdPruneVersion = "p1-2-v12-netfix-search-owner12\n"
 
 const netFixIndexService = "com.apple.spotlight.IndexAgent"
+const netFixHSAService = "com.apple.hsa-authentication-server"
+const netFixHSAJob = "com.apple.imagent"
+
+// Retain the actual firmware job only when it uniquely owns this service
+// and its label is itself unique. Never move an endpoint between jobs.
+func netFixOwns(doc map[string]any, expected, service string) bool {
+	jobs, _ := doc["LaunchDaemons"].(map[string]any)
+	named, declared := 0, 0
+	for _, raw := range jobs {
+		job, _ := raw.(map[string]any)
+		label, _ := job["Label"].(string)
+		if label == expected {
+			named++
+		}
+		services, _ := job["MachServices"].(map[string]any)
+		value, found := services[service]
+		if !found {
+			continue
+		}
+		_, options := value.(map[string]any)
+		enabled, _ := value.(bool)
+		if label != expected || (!options && !enabled) {
+			return false
+		}
+		declared++
+	}
+	return named == 1 && declared == 1
+}
+
+// Use the same owners when pruning and migrating disabled.plist. Settings
+// requested dmd.policy and spotlightknowledged on the phone. Search
+// service names can differ from the label of their declaring job. Only
+// consider jobs already excluded by our search pruning, and only retain
+// the single owner, never all the candidates.
+// ScreenTimeAgent needs dmd to avoid a reconnect loop (tiann/iDroid#2025,
+// #2088). Keep this dependency together on roots that contain both jobs.
+func netFixSettingsOwners(doc map[string]any) []string {
+	var owners []string
+	if netFixOwns(doc, netFixHSAJob, netFixHSAService) { // tiann/iDroid#1627
+		owners = append(owners, netFixHSAJob)
+	}
+	const spotlight = "com.apple.spotlightknowledged"
+	for _, label := range []string{spotlight, "com.apple.corespotlightservice", "com.apple.searchd", spotlight + ".updater"} {
+		if netFixOwns(doc, label, spotlight) {
+			owners = append(owners, label)
+			break
+		}
+	}
+	if netFixOwns(doc, "com.apple.dmd", "com.apple.dmd.policy") {
+		owners = append(owners, "com.apple.dmd")
+		if netFixOwns(doc, "com.apple.ScreenTimeAgent", "com.apple.ScreenTimeAgent.private") {
+			owners = append(owners, "com.apple.ScreenTimeAgent")
+		}
+	}
+	return owners
+}
 
 // A job's Label is not necessarily one of its MachServices. Resolve the service
 // requested by Settings from the original firmware, rather than inventing a job
@@ -51,9 +107,9 @@ func netFixIndexOwner(doc map[string]any) (string, error) {
 	return owner, nil
 }
 
-func originalNetFixIndexOwner(root string) (string, error) {
+func originalNetFixOwners(root string) (string, []string, error) {
 	if isWatch(root) {
-		return "", nil
+		return "", nil, nil
 	}
 	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cache + ".orig")
@@ -61,24 +117,25 @@ func originalNetFixIndexOwner(root string) (string, error) {
 		raw, err = os.ReadFile(cache) // Before the first prune, this is the original.
 	}
 	if os.IsNotExist(err) {
-		return "", nil
+		return "", nil, nil
 	}
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return netFixIndexOwner(doc)
+	index, err := netFixIndexOwner(doc)
+	return index, netFixSettingsOwners(doc), err
 }
 
 func disableRootDaemons(root, dir string) error {
-	owner, err := originalNetFixIndexOwner(root)
+	index, owners, err := originalNetFixOwners(root)
 	if err != nil {
 		return err
 	}
-	return disableDaemons(dir, isWatch(root), owner)
+	return disableDaemons(dir, isWatch(root), append(owners, index)...)
 }
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
@@ -587,18 +644,20 @@ func disabledLabels(watch bool) []string {
 func pruneLaunchdDoc(doc map[string]any) error { return pruneLaunchdDocFor(doc, false) }
 
 func pruneLaunchdDocFor(doc map[string]any, watch bool) error {
-	indexOwner := ""
-	if !watch {
-		var err error
-		indexOwner, err = netFixIndexOwner(doc)
-		if err != nil {
-			return err
-		}
-	}
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
 		for _, l := range disabledLabels(watch) {
 			disabled[l] = true
+		}
+		if !watch {
+			index, err := netFixIndexOwner(doc)
+			if err != nil {
+				return err
+			}
+			delete(disabled, index)
+			for _, label := range netFixSettingsOwners(doc) {
+				delete(disabled, label)
+			}
 		}
 		for key, rawJob := range lds {
 			job, ok := rawJob.(map[string]any)
@@ -609,7 +668,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) error {
 			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
 				continue
 			}
-			if disabled[label] && label != indexOwner {
+			if disabled[label] {
 				delete(lds, key)
 				continue
 			}
@@ -790,7 +849,8 @@ func reportNetFixAccountJobs(root string) {
 		"com.apple.networkserviceproxy", "com.apple.syncdefaultsd",
 		"com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.StatusKitAgent",
 		"com.apple.chronod", "com.apple.dasd", "com.apple.assistantd",
-		"com.apple.siriactionsd", "com.apple.linkd",
+		"com.apple.siriactionsd", "com.apple.linkd", netFixHSAJob,
+		"com.apple.dmd", "com.apple.ScreenTimeAgent", "com.apple.spotlightknowledged",
 	} {
 		present, services, eager := false, 0, false
 		for _, rawJob := range jobs {
@@ -824,7 +884,7 @@ func reportNetFixAccountJobs(root string) {
 			fmt.Printf("NETFIX ACCOUNT_JOB label=%s present=%t mach_services=%d override=%s\n", label, present, services, override)
 		}
 	}
-	owner, err := originalNetFixIndexOwner(root)
+	owner, _, err := originalNetFixOwners(root)
 	if err != nil {
 		fmt.Printf("NETFIX SERVICE_OWNER service=%s state=unavailable\n", netFixIndexService)
 		return
