@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-from settings_form import route, verify_form, identify
+from settings_form import route, verify_form, identify, compare_layers
+from PIL import Image
 from unittest.mock import patch
 import unittest
 
@@ -27,6 +28,13 @@ class NavigationTest(unittest.TestCase):
                          ("obscured",None))
         self.assertEqual(identify(self,lambda img,m:self.top+line(850,"unable"),"settings"),
                          ("error",None))
+
+    def test_dim_and_panel(self):
+        source = Image.linear_gradient("L").resize((96,128))
+        dim = source.point(lambda p:p*.6)
+        self.assertEqual(compare_layers(source,dim),(60,0))
+        dim.paste(240,(24,32,72,96))
+        self.assertGreater(compare_layers(source,dim)[1],2000)
 
     def test_unrecognized_or_ambiguous_never_taps(self):
         for words in [[], line(920,"continue"), line(450,"sign","in","manually"),

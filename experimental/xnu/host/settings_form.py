@@ -64,6 +64,22 @@ def identify(image, recognize, expected):
     return best
 
 
+def compare_layers(before, after):
+    """Measure how much of the change a uniform brightness shift explains.
+    Never record pixels. Fit after = a * before + b on a small luminance grid.
+    The residual is a visual indicator, not proof of any application state."""
+    xs = before.resize((96,128)).tobytes()
+    ys = after.resize((96,128)).tobytes()
+    n = len(xs)
+    mx, my = sum(xs)/n, sum(ys)/n
+    variance = sum((x-mx)**2 for x in xs)
+    if variance < 1:
+        return -1,-1
+    gain = sum((x-mx)*(y-my) for x,y in zip(xs,ys))/variance
+    residual = sum(abs(y-my-gain*(x-mx))>14 for x,y in zip(xs,ys))
+    return round(gain*100), round(residual*10000/n)
+
+
 def verify_form(read, recognize, tap):
     expected = "settings"
     previous = None
@@ -73,6 +89,8 @@ def verify_form(read, recognize, tap):
         delta = -1
         if previous is not None and hasattr(image,"mode"):
             delta = sum(ImageChops.difference(image,previous).histogram()[22:])
+            gain, residual = compare_layers(previous,image)
+            print("XNU_LAYER gain_pct=%d residual_per_10000=%d" % (gain,residual))
         print("XNU_FORM expected=%s visible=%s changed_pixels=%d" % (expected,stage,delta))
         if stage == "error":
             raise RuntimeError("error prompt, no action taken")

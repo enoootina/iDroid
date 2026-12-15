@@ -14,7 +14,7 @@ import time
 from PIL import Image, ImageChops, ImageOps
 from settings_form import LABELS, verify_form
 
-W, H = 1312, 1456
+W, H = (844, 1976) if os.getenv("XNU_PROFILE")=="cover" else (1312, 1456)
 ICONS = set("calendar photos camera mail clock maps weather reminders notes stocks news books podcasts "
             "store appstore health wallet settings files shortcuts tips contacts music facetime "
             "findmy calculator games passwords preview messages home translate freeform journal".split())
@@ -136,7 +136,21 @@ def check(client, finger):
             print("XNU_UI settings_opened=1")
             visits += 1
             time.sleep(8)
-            result = verify_form(lambda:read_frame(client), recognize, lambda target:finger.gesture([target]))
+            try:
+                result = verify_form(lambda:read_frame(client), recognize, lambda target:finger.gesture([target]))
+            except RuntimeError:
+                # The form is an independent milestone. Always measure Home
+                # even if a foreground sheet could not be recognized.
+                finger.home()
+                for _ in range(3):
+                    time.sleep(4)
+                    candidate = read_frame(client)
+                    found = dict(recognize(candidate,0))
+                    found.update(recognize(candidate,1))
+                    if classify(found)=="desktop":
+                        print("XNU_UI desktop_returned=1 form_unconfirmed=1")
+                        break
+                raise
             if result == "unchanged":
                 if visits >= 2:
                     raise RuntimeError("two separate visits to Settings left the account row unchanged")
@@ -181,6 +195,8 @@ if __name__ == "__main__":
         with subprocess.Popen(["build/probe-frame", session / "display.sock"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
             try:
+                if client.stdout.readline(32) != b"%d %d\n" % (W,H):
+                    raise RuntimeError("unexpected guest display profile")
                 check(client, Finger(channel))
             finally:
                 client.stdin.close()

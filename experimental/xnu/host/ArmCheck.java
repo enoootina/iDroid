@@ -59,8 +59,11 @@ public final class ArmCheck {
         System.out.println("XNU_IMAGE verified=1");
         File dst = new File(x.root, "boot.txt");
         List<String> cmd = x.command(4096);
-        // Same HostedDisplay 100% fast settings as the Android inner-display profile.
-        cmd.addAll(List.of("--set","width=1968","--set","height=2184","--set","render=fast"));
+        // HostedDisplay fast mode: 1968x2184 inner at 100%, 1080x2520
+        // cover at the automatic 85% UI size, rounded to even points.
+        boolean cover = "cover".equals(System.getenv("XNU_PROFILE"));
+        cmd.addAll(List.of("--set",cover?"width=1266":"width=1968",
+                "--set",cover?"height=2964":"height=2184","--set","render=fast"));
         ProcessBuilder b = new ProcessBuilder(cmd).directory(x.root).redirectErrorStream(true).redirectOutput(dst);
         b.environment().clear();
         b.environment().put("HOME",x.root.getPath());

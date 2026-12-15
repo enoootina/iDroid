@@ -35,7 +35,10 @@ int main(int argc, char **argv) {
         if (varied>=3) break;
     } while (time(NULL)-start<30);
     fprintf(stderr,"XNU_FRAME width=%u height=%u updates=%d nonuniform=%d\n",f.width,f.height,events,varied);
-    if (varied < 3 || f.width != 1312 || f.height != 1456) return 5;
+    if (varied < 3 || !((f.width==1312 && f.height==1456) ||
+                        (f.width==844 && f.height==1976))) return 5;
+    printf("%u %u\n",f.width,f.height);
+    fflush(stdout);
     // Keep draining even while the OCR client is busy. A request returns one
     // grayscale frame over a private pipe, never to a file or the CI log.
     for (;;) {
@@ -52,7 +55,7 @@ int main(int argc, char **argv) {
             const unsigned char *v = f.pixels + y*f.stride;
             for (unsigned x=0;x<f.width;x++,v+=4)
                 row[x] = (v[0]*29 + v[1]*150 + v[2]*77) >> 8;
-            if (fwrite(row,1,sizeof row,stdout)!=sizeof row) return 8;
+            if (fwrite(row,1,f.width,stdout)!=f.width) return 8;
         }
         fflush(stdout);
     }
