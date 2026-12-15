@@ -156,6 +156,19 @@ def verify_marker(root, marker, stage):
     print(f"NETFIX_ADI restart stage={stage} guest_write_retained={int(marker is not None)}")
 
 
+def provider_status(sources, selected):
+    """Classify original declarations without exposing arbitrary firmware labels."""
+    if not sources:
+        return "missing_endpoint"
+    if len(sources) > 1:
+        return "multiple_owners"
+    if not selected:
+        return "missing_label"
+    if len(selected) > 1:
+        return "duplicate_label"
+    return "match" if sources == selected else "owner_mismatch"
+
+
 def check_providers(root, label, profile):
     """Compare the original declarations and actual on-disk jobs, separately from IPC replies."""
     cache = root / "System/Library/xpc/launchd.plist"
@@ -171,6 +184,7 @@ def check_providers(root, label, profile):
         sources = [k for k, v in prior.items() if isinstance(v, dict)
                    and isinstance(v.get("MachServices"), dict) and endpoint in v["MachServices"]]
         selected = [k for k, v in prior.items() if isinstance(v, dict) and v.get("Label") == expected]
+        status = provider_status(sources, selected)
         unique = len(sources) == 1 and sources == selected
         active = [k for k, v in jobs.items() if isinstance(v, dict) and (
             v.get("Label") == expected or isinstance(v.get("MachServices"), dict) and endpoint in v["MachServices"])]
@@ -186,6 +200,8 @@ def check_providers(root, label, profile):
         pruned = unique and not active and disabled.get(expected) is True
         verified = exact if profile == "restored" else pruned
         valid &= verified
+        print(f"NETFIX_ADI {label} declaration={alias} status={status} "
+              f"endpoint_count={len(sources)} label_count={len(selected)} active_count={len(active)}")
         print(f"NETFIX_ADI {label} provider_check={alias} unique={int(unique)} on_demand={int(exact)} "
               f"pruned={int(pruned)} verified={int(verified)}")
     return valid
@@ -342,6 +358,9 @@ def run_guest(label, root, work, source, flags, identity):
             metrics(label, "ui", change)
             metrics(label, "total", final)
             passed = verified and evaluate(final, form, retained, reader.skipped)
+            print(f"NETFIX_ADI {label} providers_verified={int(verified)} "
+                  f"registration_observed={int(final['paired_successes'] > 0)} "
+                  f"pairs_failed={final['paired_failures']} pairs_succeeded={final['paired_successes']}")
             marker = home_marker(root)
             print(f"NETFIX_ADI {label} form={int(form)} provider={int(retained)} skips={reader.skipped} "
                   f"ready_before_action={int(ready)} home_after_action={int(marker is not None)} "

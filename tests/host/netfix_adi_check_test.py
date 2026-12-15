@@ -119,6 +119,17 @@ class BootIsolation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 adi.home_marker(root)
 
+    def test_provider_diagnostics_preserve_unique_owner_rule(self):
+        for sources, labels, reason in [
+            ([], ["one"], "missing_endpoint"), (["one"], [], "missing_label"),
+            (["one", "two"], ["one"], "multiple_owners"),
+            (["one"], ["one", "two"], "duplicate_label"),
+            (["one"], ["two"], "owner_mismatch"), (["one"], ["one"], "match")
+        ]:
+            with self.subTest(reason=reason):
+                self.assertEqual(adi.provider_status(sources, labels), reason)
+                self.assertEqual(reason == "match", len(sources) == 1 and sources == labels)
+
     def test_compare_providers_with_original_definitions(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             root = Path(tmp).resolve()
