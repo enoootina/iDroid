@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Disposable CI only. No account data, no keyboard input, no saved screen images."""
+import http.server, threading
 import os, pathlib, signal, socket, subprocess, sys, time, shutil, re, stat
 WS = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(WS/'tools'))
@@ -24,7 +25,7 @@ def words(frame,mode):
     return entries
 
 def identify(entries):
-    allowed=set('icloud icloudcom sign in safari apple account email phone number password continue settings apps private address search example examplecom domain documentation learn more download unsupported javascript disabled privacy enabled cookies blocked offline connection internet securely page safari sign signin cancel next later suggestions contacts photos maps mail notes weather clock reminders start use browser terms open not now new verification internet page server cannot unable error failed connect reload create default setup'.split())
+    allowed=set('local test render ready icloud icloudcom sign in safari apple account email phone number password continue settings apps private address search example examplecom domain documentation learn more download unsupported javascript disabled privacy enabled cookies blocked offline connection internet securely page safari sign signin cancel next later suggestions contacts photos maps mail notes weather clock reminders start use browser terms open not now new verification internet page server cannot unable error failed connect reload create default setup'.split())
     tags={x[0] for x in entries}&allowed
     button=None
     for a,x,y in entries:
@@ -63,6 +64,34 @@ def summary(path):
         if b'jetsam:' in line and b'WebKit' in line:counts['web_jetsam']=counts.get('web_jetsam',0)+1
     return counts
 
+class Control(http.server.BaseHTTPRequestHandler):
+    # Synthetic page only. Do not retain headers, remote addresses or unknown paths.
+    page=b"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>body{margin:0;background:#26b59c;color:black;text-align:center;font:700 40px sans-serif}
+    section{margin-top:24vh;background:#ffd342;padding:32px 0}</style>
+    <section>LOCAL TEST<br>RENDER READY</section><img src="/pixel" alt="">
+    <script>
+    function eventAt(x){fetch('/'+x,{cache:'no-store'}).catch(()=>{});}
+    eventAt('js');eventAt(document.hidden?'hidden':'visible');
+    document.addEventListener('visibilitychange',()=>eventAt(document.hidden?'hidden':'visible'));
+    requestAnimationFrame(()=>eventAt('raf'));
+    window.addEventListener('load',()=>eventAt('load'));
+    setTimeout(()=>eventAt('timer'),1600);
+    </script>"""
+    def log_message(self,*args):pass
+    def do_GET(self):
+        if self.path not in ('/','/pixel','/js','/load','/timer','/raf','/hidden','/visible'):
+            self.send_response(404);self.end_headers();return
+        self.server.signals.add(self.path)
+        print('CONTROL_EVENT',self.path,flush=True)
+        self.send_response(200 if self.path=='/' else 204)
+        self.send_header('Cache-Control','no-store')
+        if self.path=='/':
+            self.send_header('Content-Type','text/html; charset=utf-8')
+            self.send_header('Content-Length',str(len(self.page)))
+        self.end_headers()
+        if self.path=='/':self.wfile.write(self.page)
+
 def main():
     work=WS/'work/local'
     root=work/'root'
@@ -81,6 +110,9 @@ def main():
     def pause(seconds):
         if proc.poll() is not None:raise SystemExit('guest exited')
         time.sleep(seconds)
+    server=http.server.ThreadingHTTPServer(('127.0.0.1',28421),Control)
+    server.signals=set()
+    threading.Thread(target=server.serve_forever,daemon=True).start()
     trace=work/'safari-boot.log'
     fifo=work/'quick-actions.fifo'
     with trace.open('wb') as out:
@@ -127,11 +159,11 @@ def main():
                 tags,_,_=identify(words(f,11))
                 centre,_,_=identify(words(crop,6))
                 log('control',f[2],sorted(tags),sorted(centre),'palette',palette,'roles',sorted(seen))
-                if 'safari' in seen and {'example','domain'} <= (tags|centre):
+                if 'safari' in seen and {'render','ready'} <= (tags|centre) and '/timer' in server.signals:
                     control_ok=True;break
                 if 'safari' in seen and first_safari is None:first_safari=elapsed()
                 if first_safari is not None and elapsed()-first_safari>=95:break
-            log('CONTROL_TEXT',control_ok,'events',summary(trace))
+            log('CONTROL_TEXT',control_ok,'signals',sorted(server.signals),'events',summary(trace))
             opened=elapsed()
             launch(b'S')
             clicked=retry=False
@@ -165,5 +197,6 @@ def main():
             try:os.killpg(proc.pid,signal.SIGKILL)
             except ProcessLookupError:pass
             proc.wait(timeout=12)
+        server.shutdown();server.server_close()
         log('finished','roles',sorted(roles()),'events',summary(trace))
 if __name__=='__main__':sys.exit(main())

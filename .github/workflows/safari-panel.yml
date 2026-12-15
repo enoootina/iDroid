@@ -27,7 +27,7 @@ jobs:
           set -eu
           xcrun --sdk iphoneos --show-sdk-version
           mkdir -p build/guest
-          # Modify only this runner's disposable helper, accepting two fixed public pages.
+          # Modify only this runner's disposable helper, accepting a loopback test and public iCloud.
           python3 - <<'PYTHON'
           from pathlib import Path
           p=Path('guest/installer/idroid-installd.m')
@@ -39,7 +39,7 @@ jobs:
               dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
               LSApplicationWorkspace *ws=[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
               if([ws respondsToSelector:@selector(openSensitiveURL:withOptions:)])
-                [ws openSensitiveURL:[NSURL URLWithString:(command=='S'?@"https://www.icloud.com/":@"https://example.com/")] withOptions:@{}];
+                [ws openSensitiveURL:[NSURL URLWithString:(command=='S'?@"https://www.icloud.com/":@"http://127.0.0.1:28421/")] withOptions:@{}];
               return;
             }
           """))
