@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix Android and ARM64 network checks
+on:
+  push:
+    branches: [netfix-oneplus-link]
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-oneplus-link'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Android NDK
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          if [ ! -d "$NDK" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null || test -d "$NDK"
+          fi
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null
+      - name: Compile Android panel and check Wi-Fi handover bands
+        run: |
+          set -euo pipefail
+          mkdir -p build/host/java build/host/gen
+          JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          if ! test -f "$JAR"; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"
+          fi
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT/aapt2" compile --dir app/res -o build/host/res.zip
+          "$BT/aapt2" link -I "$JAR" --manifest app/AndroidManifest.xml --java build/host/gen -o build/host/base.apk build/host/res.zip
+          javac --release 8 -Xlint:-options -cp "$JAR" -d build/host/java $(find app/src build/host/gen -name '*.java') tests/host/LinkQualityTest.java
+          java -cp build/host/java dev.idroid.panel.LinkQualityTest
+      - name: Build the normal application kernel and network tests
+        run: |
+          set -euo pipefail
+          scripts/build.sh
+          CXX="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+            tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
+          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+            tests/host/network_link_test.cpp kernel/bsd_if.cpp kernel/darwin.cpp -o build/host/network-link-test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: network-tests
+          path: |
+            build/host/network-link-test
+            build/host/socktest
+          if-no-files-found: error
+          retention-days: 7
+  network:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: network-tests
+          path: tests
+      - run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          chmod 755 tests/socktest tests/network-link-test
+          timeout 25 tests/network-link-test
+          timeout 45 tests/socktest

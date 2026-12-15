@@ -54,6 +54,14 @@ ALLOWED_CHANGES = {
     "app/src/dev/idroid/panel/MainActivity.java",
     "kernel/ipc.h",
     "app/src/dev/idroid/panel/NetworkLink.java",
+    # These are rebuilt in the Android panel and ikernel, or host-only.
+    # No guest binary, firmware job or guest-facing protocol has changed.
+    "app/src/dev/idroid/panel/LinkQuality.java",
+    "kernel/network_link.h",
+    "tests/host/LinkQualityTest.java",
+    "tests/host/network_link_test.cpp",
+    "docs/architecture.md",
+    ".github/workflows/netfix-android-link.yml",
     "app/src/dev/idroid/panel/Gpu.java",
     "kernel/bsd_if.cpp",
     "kernel/signals.cpp",

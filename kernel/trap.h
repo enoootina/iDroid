@@ -50,6 +50,7 @@ void reset_sync_after_fork();
 // NECP result readiness and lifetime (bsd_net.cpp).
 // Host-selected IPv4 source in network order, or zero when no route is available.
 uint32_t net_ipv4_source();
+Sys net_event_ioctl(int fd, uint32_t cmd, uint64_t arg);
 void necp_route_event();
 void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false);

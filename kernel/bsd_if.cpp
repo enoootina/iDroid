@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "darwin.h"
+#include "network_link.h"
 #include "path.h"
 #include "proc.h"
 #include "trap.h"
@@ -97,20 +98,13 @@ NetIfInfo net_if_info() {
 
   // The Android app receives LinkProperties for its default network. Match the
   // source, even during handover, before taking its prefix or next hop.
-  char file[path::kMax + 32];
-  snprintf(file, sizeof file, "%s/../network-v4", path::root());
-  if (FILE* f = fopen(file, "rb")) {
-    uint32_t entry[4];  // address, mask, gateway and default route presence in network order
-    while (fread(entry, sizeof entry, 1, f) == 1) {
-      if (entry[0] != info.addr) continue;
-      info.mask = entry[1];
-      info.has_mask = true;
-      info.gateway = entry[2];
-      info.has_default = entry[3] != 0;
-      fclose(f);
-      return info;
-    }
-    fclose(f);
+  network_link::Route entry;
+  if (network_link::lookup(info.addr, entry)) {
+    info.mask = entry.mask;
+    info.has_mask = true;
+    info.gateway = entry.gateway;
+    info.has_default = entry.flags != 0;
+    return info;
   }
   // A stacked CLAT link can supply IPv4 while LinkProperties lists only
   // the parent IPv6 link. Match the actual source on Linux in that case
@@ -493,7 +487,14 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     case 0xc020695bu:  // SIOCGIFCAP
     case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
-    case 0xc020698au: return answer(lo || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
+    case 0xc020698au:  // SIOCGIFLINKQUALITYMETRIC
+    case 0xc02069aau: {  // SIOCGIFINTERFACESTATE (XNU bsd/sys/sockio_private.h)
+      const auto lqm = lo ? 100 : network_link::quality(net_ipv4_source());
+      const bool state = cmd == 0xc02069aau;
+      if (state) answer(network_link::state(lqm));
+      else answer(lqm);
+      return true;
+    }
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
     case 0xc02069a0u: return answer(uint32_t{0});  // SIOCGIFEXPENSIVE
     case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (ANY)

@@ -168,11 +168,14 @@ static bool readable(int fd, int ms = 0) {
 
 // Publish the same rename as Android's NetworkLink. Stand in for epoll_main
 // by dispatching the actual inotify event; no guest NECP call is involved.
-static bool publish_route(bool up, uint32_t source = htonl(0x0a000001)) {
+static bool publish_route(bool up, uint32_t source = htonl(0x0a000001),
+                          uint32_t flags = 0, uint32_t stored_source = 0) {
   std::string file = test_root + "/../network-v4";
   std::string tmp = file + ".tmp";
   int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd < 0) return false;
+  uint32_t row[] = {stored_source ? stored_source : source, htonl(0xffffff00), 0, htonl(flags)};
+  if (flags && write(fd, row, sizeof row) != sizeof row) { close(fd); return false; }
   close(fd);
   route_addr = up ? source : 0;
   if (rename(tmp.c_str(), file.c_str())) return false;
@@ -180,6 +183,121 @@ static bool publish_route(bool up, uint32_t source = htonl(0x0a000001)) {
   if (!readable(route_source, 1000)) return false;
   trap::necp_route_event();
   return true;
+}
+
+// Exercise the real datagram queue and the firmware network monitor's
+// Darwin ioctl filter. Route changes come from the same host stub as NECP.
+static void link_monitor() {
+  constexpr uint32_t set = 0x800c6502u, get = 0x400c6503u, current = 0x40046501u;
+  auto apply = [&](int fd, uint32_t vendor, uint32_t group, uint32_t sub) {
+    uint32_t filter[3] = {vendor, group, sub};
+    memcpy(P<void>(kData), filter, sizeof filter);
+    return !trap::net_event_ioctl(fd, set, G(kData)).err &&
+           !trap::net_event_ioctl(fd, get, G(kPeer)).err && !memcmp(P<void>(kPeer), filter, sizeof filter);
+  };
+  auto receive = [&](int fd, uint32_t number, int32_t quality) {
+    auto got = call(B_recvfrom, {uint64_t(fd), G(kData), 56, 0, 0, 0});
+    if (got.err || got.v0 != 52) return false;
+    auto* words = P<uint32_t>(kData);
+    const uint32_t header[] = {52, 1, 1, 2, number, 20, 2, 0};
+    return !memcmp(words, header, sizeof header) && !memcmp(words + 8, "en\0", 3) &&
+           words[12] == static_cast<uint32_t>(quality) && !readable(fd) &&
+           !trap::net_event_ioctl(fd, current, G(kLen)).err && *P<uint32_t>(kLen) == number;
+  };
+  auto release = [](int fd) { trap::net_fd_closed(fd); close(fd); };
+  route_source = -1;
+  route_addr = 0;
+  auto a = call(B_socket, {32, SOCK_RAW, 1}), b = call(B_socket, {32, SOCK_RAW, 1});
+  if (a.err || b.err) { check("PF_SYSTEM event sockets", false); return; }
+  int fd = int(a.v0), second = int(b.v0);
+  auto type_of = [](int fd) {
+    *P<uint32_t>(kLen) = sizeof(int);
+    auto got = call(B_getsockopt, {uint64_t(fd), 0xffff, 0x1008, G(kPeer), G(kLen)});
+    return !got.err && *P<uint32_t>(kLen) == sizeof(int) ? *P<int>(kPeer) : -1;
+  };
+  check("raw event type independent of transport", type_of(fd) == SOCK_RAW);
+  check("event filter invalid buffer", trap::net_event_ioctl(fd, set, 0).err == 14);
+  check("event filter invalid fd", trap::net_event_ioctl(-1, set, G(kData)).err == 9);
+  check("network and unrelated subscriptions", apply(fd, 1, 1, 0) && apply(second, 1, 2, 0));
+  check("event has no initial replay", !readable(fd) && !readable(second));
+  check("event updates on reconnect", publish_route(true) && receive(fd, 1, 100) && !readable(second));
+  check("event stays quiet on IP handoff", publish_route(true, htonl(0x0a000002)) && !readable(fd));
+  int alias = dup(fd);
+  if (alias >= 0) trap::necp_duplicated(fd, alias);
+  release(fd);
+  check("event type follows duplicate", type_of(alias) == SOCK_RAW);
+  check("wildcard joins while up", apply(second, 0, 0, 0) && !readable(second));
+  check("event loss reaches dup and wildcard once", publish_route(false) &&
+        receive(alias, 2, -2) && receive(second, 1, -2));
+  check("event filter rejects other vendor", apply(second, 2, 1, 2) && publish_route(true) &&
+        !readable(second) && receive(alias, 3, 100));
+  check("event filter rejects other subclass", apply(second, 1, 1, 3) && publish_route(false) &&
+        !readable(second) && receive(alias, 4, -2));
+  check("link-specific filter", apply(second, 1, 1, 2));
+  route_addr = htonl(0x0a000003);
+  trap::necp_route_tick();
+  check("periodic correction reaches both queues", receive(second, 2, 100) && receive(alias, 5, 100));
+  trap::necp_route_tick();
+  check("steady link has no duplicates", !readable(alias) && !readable(second));
+  auto wifi = [&](uint32_t flags, uint32_t other = 0) {
+    return publish_route(true, htonl(0x0a000003), flags, other);
+  };
+  check("poor Wi-Fi with unchanged IP", wifi(0x4c510032) &&
+        receive(alias, 6, 50) && receive(second, 3, 50));
+  check("same Wi-Fi band has no duplicates", wifi(0x4c510032) && !readable(alias) && !readable(second));
+  check("minimal Wi-Fi is not down", wifi(0x4c510014) &&
+        receive(alias, 7, 20) && receive(second, 4, 20));
+  check("old source cannot lower handover quality", wifi(0x4c510014, htonl(0x0a000002)) &&
+        receive(alias, 8, 100) && receive(second, 5, 100));
+  check("legacy and invalid quality never abort TCP", wifi(1) && wifi(0x4c51000a) &&
+        wifi(0x4c510064) && !readable(alias) && !readable(second));
+  trap::necp_before_fork();
+  pid_t child = fork();
+  trap::necp_after_fork();
+  if (child == 0) {
+    trap::necp_reset(trap::NecpReset::Fork);
+    route_addr = 0;
+    trap::necp_route_tick();
+    _exit(readable(alias) ? 0 : 1);
+  }
+  int status = 0;
+  bool waited = child > 0 && waitpid(child, &status, 0) == child;
+  route_addr = 0;
+  trap::necp_route_tick();
+  check("fork shares event state and queue", waited && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        receive(second, 6, -2) && receive(alias, 9, -2));
+  int watch = route_source;
+  release(second);
+  release(alias);
+  check("event-only watch removed after last close", watch >= 0 && fcntl(watch, F_GETFD) < 0 && errno == EBADF);
+  route_source = -1;
+  int local[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, local)) {
+    check("ordinary socket pair", false);
+    return;
+  }
+  check("ordinary local datagram keeps its type", type_of(local[0]) == SOCK_DGRAM &&
+        trap::net_event_ioctl(local[0], current, G(kLen)).err == 25);
+  release(local[0]);
+  release(local[1]);
+  auto c = call(B_socket, {32, SOCK_RAW, 1});
+  if (c.err) { check("reopened event socket", false); return; }
+  int fd2 = int(c.v0);
+  check("new subscription does not inherit old events", apply(fd2, 1, 1, 2) &&
+        !trap::net_event_ioctl(fd2, current, G(kLen)).err && *P<uint32_t>(kLen) == 0 && !readable(fd2));
+  check("CLOFORK flag is per descriptor", trap::necp_clofork(fd2, 2) == 2);
+  trap::necp_before_fork();
+  child = fork();
+  trap::necp_after_fork();
+  if (child == 0) {
+    trap::necp_reset(trap::NecpReset::Fork);
+    _exit(fcntl(fd2, F_GETFD) < 0 && errno == EBADF ? 0 : 1);
+  }
+  waited = child > 0 && waitpid(child, &status, 0) == child;
+  check("CLOFORK closes child only", waited && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        publish_route(true) && receive(fd2, 1, 100));
+  release(fd2);
+  route_source = -1;
 }
 
 static void necp_monitor() {
@@ -257,6 +375,7 @@ static void necp_monitor() {
   close(second);
   close(replacement);
   check("NECP last close removes watch", fcntl(route_source, F_GETFD) == -1 && errno == EBADF);
+  link_monitor();
   unlink((std::string(dir) + "/network-v4").c_str());
   rmdir(test_root.c_str());
   rmdir(dir);
