@@ -47,8 +47,14 @@ loader = work/"phone.o"
 run([tools/"CommandLineTools/usr/bin/clang","-arch","arm64e","-mkernel","-ffreestanding",
      "-O2","-c",source,"-o",loader])
 stem = "mach.development.bcm2837"
-archives = (objects/(stem+".link")/(stem+".linkarchives")).read_text().split()
-flags = (objects/".LDFLAGS").read_text().split()
+# XNU make records can have NUL padding. Match the upstream shell's
+# command substitution, with explicit argv rather than executing the record.
+def words(path):
+    return path.read_bytes().replace(b"\0", b"").decode("utf-8").split()
+
+
+archives = words(objects/(stem+".link")/(stem+".linkarchives"))
+flags = words(objects/".LDFLAGS")
 private = str(tree/"build/corecrypto-2023/libcorecrypto_kernel_noasm-namespaced.a")
 if archives.count(private) != 1 or any("corecrypto-2023" in t for t in flags):
     raise ValueError("unexpected upstream library layout")
