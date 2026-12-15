@@ -40,7 +40,7 @@ def body(frame):
     # Ignore system bars and the address field. Keep only the centre area in memory.
     top=int(h*.19); bottom=int(h*.79)
     crop=pix[top*w*4:bottom*w*4]
-    samples=crop[0::76]
+    samples=crop[0::76]+crop[1::76]+crop[2::76]
     from collections import Counter
     common=Counter(samples).most_common(1)[0]
     return (w,bottom-top,seq,crop),(common[0],round(common[1]/len(samples),3),len(set(samples)))
@@ -52,7 +52,15 @@ def summary(path):
         if event:
             k=':'.join(t.decode() for t in event.groups())
             counts[k]=counts.get(k,0)+1
-        if b'WebKit' in line and b'host signal' in line: counts['webkit_signal']=counts.get('webkit_signal',0)+1
+        opt=re.search(rb'AUTH_TRACE role=(webkit-networking|safari) .*stage=socket-error code=(\d+) status=(\d+) detail=(-?\d+) target=(setsockopt|getsockopt|none) ',line)
+        if opt:
+            k=':'.join(t.decode() for t in opt.groups())
+            if k in counts or len(counts)<100:counts[k]=counts.get(k,0)+1
+        sig=re.search(rb'com.apple.WebKit.(WebContent|GPU|Networking).*host signal (\d+)',line)
+        if sig:
+            k='signal:'+sig[1].decode()+':'+sig[2].decode()
+            counts[k]=counts.get(k,0)+1
+        if b'jetsam:' in line and b'WebKit' in line:counts['web_jetsam']=counts.get('web_jetsam',0)+1
     return counts
 
 def main():
@@ -78,7 +86,7 @@ def main():
     with trace.open('wb') as out:
         proc=subprocess.Popen([WS/'build/android/ikernel','--root',root,'--panel-port','27042','--refresh','30',
             '--log','missing,load','--only','MobileSafari,SpringBoard,com.apple.WebKit.WebContent',
-            '--guest-env','CA_DISABLE_ASYNCHRONOUS=1','/sbin/launchd'],cwd=work,env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
+            '/sbin/launchd'],cwd=work,env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
     def roles():
         found=set()
         with trace.open('rb') as f:
@@ -109,8 +117,8 @@ def main():
                 finally:os.close(fd)
                 log('public_url_requested',action)
             launch(b'E')
-            control_ok=False
-            while elapsed()-opened<125:
+            control_ok=False; first_safari=None
+            while elapsed()-opened<210:
                 pause(8)
                 f=frames.last
                 if f is None:continue
@@ -121,8 +129,9 @@ def main():
                 log('control',f[2],sorted(tags),sorted(centre),'palette',palette,'roles',sorted(seen))
                 if 'safari' in seen and {'example','domain'} <= (tags|centre):
                     control_ok=True;break
-                if elapsed()-opened>75 and 'safari' in seen:break
-            log('CONTROL_TEXT',control_ok)
+                if 'safari' in seen and first_safari is None:first_safari=elapsed()
+                if first_safari is not None and elapsed()-first_safari>=95:break
+            log('CONTROL_TEXT',control_ok,'events',summary(trace))
             opened=elapsed()
             launch(b'S')
             clicked=retry=False
@@ -144,7 +153,7 @@ def main():
                     tags,button,field=identify(words_cache)
                     log('frame',lastseq,'mode',mode,'roles',sorted(seen),'labels',sorted(tags),'word_count',len(words_cache))
                     if 'safari' not in seen:continue
-                    if field:
+                    if field and ('icloudcom' in tags or 'icloud' in tags):
                         log('PUBLIC_FIELD_LABELS_FOUND','submitted=0');return 0
                     if not clicked and button and ('icloud' in tags or 'icloudcom' in tags) and not tags & {'account','email','password','verification'}:
                         if frames.last[2]!=lastseq:break
