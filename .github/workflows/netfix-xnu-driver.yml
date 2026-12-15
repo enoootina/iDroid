@@ -112,3 +112,8 @@ jobs:
           llvm-nm -u "$obj" | grep -w _ifnet_set_link_quality
           test -s out/kernel/current-hosted-netfix/xnu.macho
           sha256sum out/kernel/current-hosted-netfix/xnu.macho
+      - name: Audit the reference and candidate kernel collections without exporting them
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          python3 -B -u experimental/xnu/link/audit.py build/engine/out/kernel/current-hosted-netfix/xnu.macho
