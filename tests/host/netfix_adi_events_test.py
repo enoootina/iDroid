@@ -133,6 +133,20 @@ class EventsTest(unittest.TestCase):
         for code in codes:
             self.assertEqual(after[f"url_error_{code}"], 1)
 
+    def test_only_settings_reply_for_known_provider(self):
+        prefix = LOOKUP.replace(b"role=akd", b"role=settings")
+        tail = b"error_known=0 error=0 descriptors=1\n"
+        policy = prefix.replace(b"com.apple.adid", b"com.apple.dmd.policy")
+        missing = prefix.replace(b"com.apple.adid", b"com.apple.spotlightknowledged").replace(
+            b"configured", b"pruned")
+        screen = prefix.replace(b"com.apple.adid", b"com.apple.ScreenTimeAgent.private")
+        self.check(prefix + tail, policy + tail, screen + tail, missing + b"error_known=1 error=3 descriptors=0\n",
+                   missing.replace(b"role=settings", b"role=akd") + tail,
+                   policy.replace(b"policy", b"policy.extra") + tail, screen.replace(b"reply", b"request") + tail,
+                   settings_policy_configured=1, settings_policy_descriptor=1,
+                   settings_screen_time_configured=1, settings_screen_time_descriptor=1,
+                   settings_search_pruned=1, settings_search_known=1, settings_search_errors=1)
+
     def test_paired_network_and_key_markers(self):
         markers = (b"NSURLErrorDomain Code=-999\n", b"SecKeyCreateRandomKey -26276\n",
                    b"SecKeyCreateRandomKey -26275\n", b"Failed to create reference key\n",

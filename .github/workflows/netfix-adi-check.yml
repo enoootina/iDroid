@@ -27,34 +27,46 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: 211d59584085e634e09748548245f37e9c927889
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ARTIFACT_ID: '16837856570'
-  ACM_KERNEL_RUN_ID: '49450278847'
   ACM_KERNEL_ZIP_SIZE: '8063126'
-  ACM_KERNEL_ZIP_SHA256: 7d237cdd259c462accf662bd4242cdc05168f60b67310aa4657a782dd5ca58d5
   ACM_KERNEL_SHA256: fa79bdf9cbafb424f9f802445ebc76c193a9dff28cdd85a2185baf9214428c82
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   runtime:
+    name: Settings services (${{ matrix.profile }})
     if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-adi-checks'
     strategy:
       fail-fast: false
       matrix:
-        # Compare the Linux harness stop with the Android guest stop on
-        # separate disposable roots. Both use the normal kernel settings.
-        stop_mode: [term-first, immediate]
+        # Both signed-off source revisions produced byte-identical kernels.
+        # Compare only the fwprep migration under the same teardown policy.
+        include:
+          - profile: control
+            revision: '211d59584085e634e09748548245f37e9c927889'
+            artifact: '16837856570'
+            run: '49450278847'
+            zip_sha: '7d237cdd259c462accf662bd4242cdc05168f60b67310aa4657a782dd5ca58d5'
+          - profile: restored
+            revision: 'f599e938d4327530ccba6b012eaf3f3e08fc027d'
+            artifact: '16855031925'
+            run: '49489464200'
+            zip_sha: 'a3ebe7eae6a0e6b98cb4d999f2a40b0c2758b456d1696d512f08cf21c2008f0f'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
       SETTINGS_ACM_MODE: normal
-      SETTINGS_STOP_MODE: ${{ matrix.stop_mode }}
+      SETTINGS_STOP_MODE: immediate
+      SETTINGS_PROFILE: ${{ matrix.profile }}
+      PRODUCTION_SHA: ${{ matrix.revision }}
+      ACM_KERNEL_ARTIFACT_ID: ${{ matrix.artifact }}
+      ACM_KERNEL_RUN_ID: ${{ matrix.run }}
+      ACM_KERNEL_ZIP_SHA256: ${{ matrix.zip_sha }}
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
       RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source

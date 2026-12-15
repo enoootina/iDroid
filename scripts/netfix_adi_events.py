@@ -9,9 +9,15 @@ _TRACE = re.compile(
     rb"stage=(storage|socket-error|exit) code=\d+ status=(\d+) detail=-?\d+ "
     rb"target=([a-z-]+) capped=([01])$"
 )
+SETTINGS_SERVICES = {
+    "policy": ("com.apple.dmd", "com.apple.dmd.policy"),
+    "screen_time": ("com.apple.ScreenTimeAgent", "com.apple.ScreenTimeAgent.private"),
+    "search": ("com.apple.spotlightknowledged", "com.apple.spotlightknowledged"),
+}
+_SETTINGS_NAMES = {service.encode(): alias for alias, (_, service) in SETTINGS_SERVICES.items()}
 _LOOKUP = re.compile(
-    rb"NETFIX AUTH_LOOKUP role=akd pid=\d+ stage=reply id=\d+ request=\d+ "
-    rb"service=com\.apple\.adid state=(?:configured|pruned|unknown) "
+    rb"NETFIX AUTH_LOOKUP role=(akd|settings) pid=\d+ stage=reply id=\d+ request=\d+ "
+    rb"service=([a-zA-Z0-9._-]{1,160}) state=(configured|pruned|unknown) "
     rb"method=(?:typed-field|catalog-token|unresolved) "
     rb"error_known=([01]) error=(-?\d+) descriptors=(\d+)$"
 )
@@ -85,6 +91,8 @@ _OUTCOMES = (
       for relation in ("same", "different", "unknown")),
 )
 _FIELDS = frozenset((
+    *("settings_" + alias + "_" + suffix for alias in SETTINGS_SERVICES
+      for suffix in ("configured", "pruned", "unknown", "descriptor", "known", "errors")),
     "paired_successes", "anisette", "key_context", "key_decode",
     *(prefix + name for prefix in ("failure_", "success_") for name in _OUTCOMES),
     "start_http_200", "start_http_other", "start_ok", "start_without_http_200",
@@ -134,12 +142,19 @@ class Events:
             return
         if b"NETFIX AUTH_LOOKUP" in line:
             if match := _LOOKUP.search(line):
-                known, error, descriptors = match.groups()
-                counts["lookup_replies"] += 1
-                counts["lookup_descriptor"] += descriptors != b"0"
+                role, service, state, known, error, descriptors = match.groups()
+                if role == b"akd" and service == b"com.apple.adid":
+                    prefix = "lookup_"
+                    counts["lookup_replies"] += 1
+                elif role == b"settings" and service in _SETTINGS_NAMES:
+                    prefix = "settings_" + _SETTINGS_NAMES[service] + "_"
+                    counts[prefix + state.decode("ascii")] += 1
+                else:
+                    return
+                counts[prefix + "descriptor"] += descriptors != b"0"
                 if known == b"1":
-                    counts["lookup_known"] += 1
-                    counts["lookup_errors"] += error != b"0"
+                    counts[prefix + "known"] += 1
+                    counts[prefix + "errors"] += error != b"0"
             return
 
         for name, markers in _CHECKS.items():

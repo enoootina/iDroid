@@ -18,7 +18,7 @@ import time
 
 import netfix_settings_ui as ui
 import netfix_panel_sample
-from netfix_adi_events import Events
+from netfix_adi_events import Events, SETTINGS_SERVICES
 
 spec = importlib.util.spec_from_file_location("netfix_key_host", Path(__file__).with_name("netfix-key-probe.py"))
 host = importlib.util.module_from_spec(spec)
@@ -156,6 +156,41 @@ def verify_marker(root, marker, stage):
     print(f"NETFIX_ADI restart stage={stage} guest_write_retained={int(marker is not None)}")
 
 
+def check_providers(root, label, profile):
+    """Compare the original declarations and actual on-disk jobs, separately from IPC replies."""
+    cache = root / "System/Library/xpc/launchd.plist"
+    overrides = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+    original = cache.with_suffix(".plist.orig")
+    if profile not in ("control", "restored") or any(p.resolve() != p for p in (cache, overrides, original)):
+        raise ValueError("unexpected settings profile")
+    jobs = plistlib.loads(cache.read_bytes())["LaunchDaemons"]
+    prior = plistlib.loads(original.read_bytes())["LaunchDaemons"]
+    disabled = plistlib.loads(overrides.read_bytes())
+    valid = True
+    for alias, (expected, endpoint) in SETTINGS_SERVICES.items():
+        sources = [k for k, v in prior.items() if isinstance(v, dict)
+                   and isinstance(v.get("MachServices"), dict) and endpoint in v["MachServices"]]
+        selected = [k for k, v in prior.items() if isinstance(v, dict) and v.get("Label") == expected]
+        unique = len(sources) == 1 and sources == selected
+        active = [k for k, v in jobs.items() if isinstance(v, dict) and (
+            v.get("Label") == expected or isinstance(v.get("MachServices"), dict) and endpoint in v["MachServices"])]
+        exact = False
+        if unique:
+            k = sources[0]
+            reference = dict(prior[k])
+            declaration = reference["MachServices"][endpoint]
+            for attr in ("RunAtLoad", "KeepAlive", "LaunchEvents"):
+                reference.pop(attr, None)
+            exact = (active == [k] and jobs[k] == reference and expected not in disabled
+                     and (declaration is True or isinstance(declaration, dict)))
+        pruned = unique and not active and disabled.get(expected) is True
+        verified = exact if profile == "restored" else pruned
+        valid &= verified
+        print(f"NETFIX_ADI {label} provider_check={alias} unique={int(unique)} on_demand={int(exact)} "
+              f"pruned={int(pruned)} verified={int(verified)}")
+    return valid
+
+
 def cpu_samples(processes):
     """Cumulative CPU ticks of selected live guest processes. Never export PIDs or names from procfs."""
     for role in ("SpringBoard", "backboardd", "launchd", "idroid-installd"):
@@ -270,6 +305,7 @@ def run_guest(label, root, work, source, flags, identity):
     if data_id(root) != identity or home.exists() or home.is_symlink():
         raise ValueError("unexpected state before boot")
     retained = host.service_installed(root)
+    verified = check_providers(root, label, os.environ["SETTINGS_PROFILE"])
     print(f"NETFIX_ADI {label} same_data=1 key_probe=absent signin=NOT_RUN experimental_acm={int(bool(flags))}")
     port = host.PORT if label == "first" else host.PORT + 2
     with socket.socket() as check:
@@ -303,7 +339,7 @@ def run_guest(label, root, work, source, flags, identity):
             change = {k: final[k] - baseline[k] for k in FIELDS}
             metrics(label, "ui", change)
             metrics(label, "total", final)
-            passed = evaluate(final, form, retained, reader.skipped)
+            passed = verified and evaluate(final, form, retained, reader.skipped)
             marker = home_marker(root)
             print(f"NETFIX_ADI {label} form={int(form)} provider={int(retained)} skips={reader.skipped} "
                   f"ready_before_action={int(ready)} home_after_action={int(marker is not None)} "

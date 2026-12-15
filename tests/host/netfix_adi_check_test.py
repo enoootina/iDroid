@@ -119,6 +119,39 @@ class BootIsolation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 adi.home_marker(root)
 
+    def test_compare_providers_with_original_definitions(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            cache = root / "System/Library/xpc/launchd.plist"
+            original = cache.with_suffix(".plist.orig")
+            overrides = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+            for d in (cache.parent, overrides.parent):
+                d.mkdir(parents=True)
+
+            def put(path, jobs):
+                path.write_bytes(plistlib.dumps({"LaunchDaemons": jobs}))
+
+            jobs = {k: {"Label": owner, "MachServices": {endpoint: {"ResetAtClose": True}},
+                        "ProgramArguments": ["test"]} for k, (owner, endpoint) in adi.SETTINGS_SERVICES.items()}
+            put(original, {k: dict(v, KeepAlive=True, RunAtLoad=True, LaunchEvents={}) for k, v in jobs.items()})
+            put(cache, {})
+            overrides.write_bytes(plistlib.dumps({v["Label"]: True for v in jobs.values()}))
+            self.assertTrue(adi.check_providers(root, "first", "control"))
+            self.assertFalse(adi.check_providers(root, "first", "restored"))
+            put(cache, jobs)
+            self.assertFalse(adi.check_providers(root, "first", "restored"))
+            overrides.write_bytes(plistlib.dumps({}))
+            self.assertTrue(adi.check_providers(root, "restart", "restored"))
+            self.assertFalse(adi.check_providers(root, "restart", "control"))
+            for field in ({"KeepAlive": True}, {"ProgramArguments": ["changed"]}, {"MachServices": {}}):
+                put(cache, dict(jobs, policy=dict(jobs["policy"], **field)))
+                self.assertFalse(adi.check_providers(root, "restart", "restored"))
+            put(cache, dict(jobs, duplicate=jobs["policy"]))
+            self.assertFalse(adi.check_providers(root, "first", "restored"))
+            put(cache, jobs)
+            put(original, dict(jobs, extra=jobs["search"]))
+            self.assertFalse(adi.check_providers(root, "first", "restored"))
+
     def test_stop_policy_retains_pidfd_and_rechecks_executable(self):
         kernel = Path("/synthetic/ikernel")
         for immediate, signal in ((False, adi.signal.SIGTERM), (True, adi.signal.SIGKILL)):

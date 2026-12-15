@@ -51,8 +51,16 @@ if runtime_kind == 'acm-empty-context-experiment':
     probe_allowed |= {'kernel/bsd.cpp', 'kernel/open_lock.h', 'tests/host/open_lock_test.cpp',
                       'tools/fwprep/launchd.go', 'tools/fwprep/netfix_hsa_test.go'}
 reviewed_tree = 'a0a207f05456b142dc811b891b1b4da48e108d81'
-if production == '211d59584085e634e09748548245f37e9c927889' and runtime_kind == 'acm-empty-context-experiment':
-    reviewed_tree = 'df1fd2450edb67e3218a16e6c29cae619a8844ec'
+profiles = {
+    '211d59584085e634e09748548245f37e9c927889': ('control', 'df1fd2450edb67e3218a16e6c29cae619a8844ec'),
+    'f599e938d4327530ccba6b012eaf3f3e08fc027d': ('restored', '136d6c6780c6dbb4de69a5c830be7a44bd20acdf'),
+}
+if production in profiles and runtime_kind == 'acm-empty-context-experiment':
+    profile, reviewed_tree = profiles[production]
+    if 'SETTINGS_PROFILE' in os.environ and os.environ['SETTINGS_PROFILE'] != profile:
+        raise SystemExit('Settings profile does not match the reviewed firmware tools')
+    if profile == 'restored':
+        probe_allowed.add('tools/fwprep/netfix_settings_test.go')
     probe_allowed |= {'kernel/auth_parent.h', 'kernel/auth_storage.h', 'kernel/log.cpp', 'kernel/log.h',
                       'kernel/trap.cpp', 'tests/host/auth_parent_test.cpp', 'tests/host/auth_storage_test.cpp'}
 if production_tree != reviewed_tree:
