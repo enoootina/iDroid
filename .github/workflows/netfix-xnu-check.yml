@@ -31,24 +31,25 @@ jobs:
           python3 experimental/xnu/stage.py build/adapter build/engine.apk build/check host
           test "$(uname -m)" = aarch64
           df -h .
-      - name: Build the setup adapter and the public compression library
-        run: |
-          set -euo pipefail
-          javac --release 17 -d build/classes build/check/src/*.java
-          JDK=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")
-          cd build/adapter/app/src/main/cpp
-          cc -O3 -fPIC -shared -I"$JDK/include" -I"$JDK/include/linux" unpack.c lzfse/*.c -o "$GITHUB_WORKSPACE/build/libunpack.so"
       - name: Install system emulator for the two image preparation tasks
         run: |
           sudo apt-get -qq update
-          sudo apt-get -qy --no-install-recommends install qemu-system-arm >/dev/null
+          sudo apt-get -qy --no-install-recommends install qemu-system-arm libandroid-json-java >/dev/null
           command -v qemu-system-aarch64
+          qemu-system-aarch64 -cpu help | grep -E "cortex-a7[26]"
+      - name: Build the setup adapter and the public compression library
+        run: |
+          set -euo pipefail
+          javac --release 17 -cp /usr/share/java/com.android.json.jar -d build/classes build/check/src/*.java
+          JDK=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")
+          cd build/adapter/app/src/main/cpp
+          cc -O3 -fPIC -shared -I"$JDK/include" -I"$JDK/include/linux" unpack.c lzfse/*.c -o "$GITHUB_WORKSPACE/build/libunpack.so"
       - name: Prepare disposable iOS 27 and require a first frame marker
         run: |
           set -euo pipefail
           mkdir -p "$GUEST"
           ulimit -c 0
-          java -Xmx2g -Djava.library.path="$PWD/build" -cp build/classes com.asoft.ios.ArmCheck "$PWD/build/check" "$GUEST" 2>build/errors || {
+          java -Xmx2g -Djava.library.path="$PWD/build" -cp build/classes:/usr/share/java/com.android.json.jar com.asoft.ios.ArmCheck "$PWD/build/check" "$GUEST" 2>build/errors || {
             python3 experimental/xnu/host/results.py
             exit 1
           }
