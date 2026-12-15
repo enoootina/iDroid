@@ -61,6 +61,31 @@ class OriginTest(unittest.TestCase):
         self.feed("start", "incomplete", "end_fail")
         self.check(incomplete=1, unpaired_end=1, paired_failures=1)
 
+    def test_iterator_progress_and_later_message_are_distinct(self):
+        def akd(event):
+            return record(event, role="akd", pid=42)
+        reply = (b"NETFIX AUTH_TRACE role=adid pid=28 host=3 ms=2 stage=peer code=5 "
+                 b"status=0 detail=42 target=akd capped=0\n")
+        for after in (True, False):
+            self.feed(akd("start"), akd("key_context"), record("service_absent", "match"))
+            if not after:
+                self.events.peer(reply)
+            self.feed(record("iter_end", "iterator"), record("iter_end", "iterator"))
+            if after:
+                self.events.peer(reply)
+            self.feed(akd("end_fail"))
+        self.check(iter_end=4, inside_iter_end=4, failure_iter_end=2, failure_iter_after_match=2,
+                   failure_iter_same_thread=2, failure_peer_after_match=2, failure_peer_after_iter=1)
+
+    def test_wrong_role_order_or_pid_cannot_prove_progress(self):
+        self.feed(record("iter_end", "iterator", role="akd"), record("iter_end", "write"),
+                  record("iter_valid", "iterator"), record("iter_reset", "iterator"),
+                  "start", record("iter_end", "iterator"), record("service_absent", "match"),
+                  "end_fail", "start", record("service_absent", "match"),
+                  record("iter_end", "iterator", pid=29), "end_fail")
+        self.check(iter_end=2, iter_valid=1, iter_reset=1, failure_iter_after_match=0,
+                   failure_iter_same_thread=0, failure_peer_after_iter=0)
+
     def test_strict_records(self):
         start = record("start")
         self.feed(start[:-1], start[:-1] + b"\r\n", start + start, b"guest " + start,

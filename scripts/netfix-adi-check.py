@@ -453,6 +453,8 @@ STAGE_KEYS = (
     "origin_read_missing", "origin_anisette", "origin_ambiguous", "origin_unpaired_end",
     "match_requests", "match_service", "match_not_found", "match_empty_iterator", "match_found",
     "match_capped", "match_invalid", "match_other",
+    "origin_iter_end", "origin_iter_item", "origin_iter_valid", "origin_iter_reset",
+    "origin_failure_iter_after_match", "origin_failure_peer_after_iter",
     "origin_capped", "origin_incomplete", "lookup_typed", "lookup_pruned", "lookup_pruned_error",
 )
 

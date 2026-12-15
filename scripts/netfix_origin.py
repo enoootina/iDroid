@@ -8,7 +8,9 @@ _ROLES = ("akd", "adid", "ctkd", "mobileactivationd")
 _MESSAGES = ("start", "start_fail", "end_fail", "end_ok", "end_other",
              "key_context", "key_decode", "reference", "anisette", "incomplete", "ref_prefix")
 _SERVICES = ("service_absent", "acm_absent")
+_ITERATORS = ("iter_end", "iter_item", "iter_reset", "iter_valid")
 _CHANNELS = {
+    "iterator": _ITERATORS,
     **{channel: _MESSAGES for channel in ("write", "writev", "fallback", "other")},
     "match": _SERVICES, "notify": _SERVICES, "open": ("read_missing",),
 }
@@ -22,12 +24,12 @@ _RECORD = re.compile(
     rb"ms=\d{1,20} channel=([a-z]{1,8}) event=([a-z_]{1,16}) capped=([01])\n"
 )
 _MARKERS = ("key", "service_absent", "read_missing", "acm_absent", "reference",
-            "service_match", "service_notify")
+            "service_match", "service_notify", *_ITERATORS)
 _AUTHORS = ("start", "end_fail", "key", "service_absent", "reference")
 _FIRST_AUTHORS = ("key", "service_absent", "read_missing", "acm_absent", "reference")
 _FIELDS = (
     *(f"channel_{channel}" for channel in _CHANNELS),
-    *_MESSAGES, *_SERVICES, "read_missing", "capped", "crossing", "ambiguous",
+    *_MESSAGES, *_SERVICES, *_ITERATORS, "read_missing", "capped", "crossing", "ambiguous",
     "unpaired_end", "paired_failures", "paired_successes",
     "akd_pairs_ok", "akd_pairs_failed",
     *(f"{event}_{role}" for event in _AUTHORS
@@ -36,6 +38,7 @@ _FIELDS = (
     *(f"failure_{name}_{role}" for name in _FIRST_AUTHORS for role in _ROLES),
     *(f"failure_{name}" for name in _MARKERS),
     "peer_to_adid", "peer_to_akd", "peer_capped", "failure_peer_before_match",
+    "failure_iter_after_match", "failure_iter_same_thread", "failure_peer_after_iter",
     "failure_peer_after_match", "failure_peer_both", "failure_peer_both_single_key",
     "failure_start_end_same_tid", "failure_start_key_match_end_same_tid",
     *(f"failure_{order}{suffix}" for order in ("key_before_match", "match_before_key")
@@ -66,7 +69,7 @@ class OriginEvents:
         self._owner = None
         self._first = {}
         self._forward = None
-        self._back = False
+        self._back = self._after_iter = False
         self._key_count = 0
 
     def snapshot(self):
@@ -105,6 +108,9 @@ class OriginEvents:
             elif (sender == "adid" and receiver_pid == self._owner[1] and service
                   and service[:2] == (sender, pid)):
                 self._back = True
+                cursor = self._first.get("iter_end")
+                if cursor and cursor[:2] == service[:2]:
+                    self._after_iter = True
 
     def feed(self, line: bytes):
         with self._lock:
@@ -112,6 +118,8 @@ class OriginEvents:
             if not match:
                 return
             role, pid, tid, channel, event, capped = (field.decode("ascii") for field in match.groups())
+            if channel == "iterator" and role != "adid":
+                return
             if role not in _ROLES or event not in _CHANNELS.get(channel, ()):
                 return
             counts = self._counts
@@ -129,7 +137,7 @@ class OriginEvents:
             if event == "start":
                 self._depth += 1
                 self._forward = None
-                self._back = False
+                self._back = self._after_iter = False
                 self._key_count = 0
                 self._first.clear()
                 # Without a request ID, quarantine overlaps until all ends arrive.
@@ -187,6 +195,12 @@ class OriginEvents:
                         counts[f"failure_{name}_before_{label}"] += 1
         counts["failure_start_end_same_tid"] += self._owner == end
         direct = first.get("service_match")
+        cursor = first.get("iter_end")
+        if (direct and cursor and direct[:2] == cursor[:2]
+                and order.index("service_match") < order.index("iter_end")):
+            counts["failure_iter_after_match"] += 1
+            counts["failure_iter_same_thread"] += direct == cursor
+            counts["failure_peer_after_iter"] += self._after_iter
         if key and direct:
             forward = direct[:2] == ("adid", self._forward)
             counts["failure_peer_before_match"] += forward
