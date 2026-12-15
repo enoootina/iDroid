@@ -32,6 +32,7 @@
 #include "hostlink.h"
 #include "iosurface.h"
 #include "ipc.h"
+#include "auth_origin.h"
 #include "log.h"
 #include "path.h"
 #include "shm.h"
@@ -1205,6 +1206,16 @@ bool parse_matching(const std::string& s, Value* m) {
   if (!s.empty() && (static_cast<uint8_t>(s[0]) == 0xd3 || static_cast<uint8_t>(s[0]) == 0xd4))
     return BinParser(reinterpret_cast<const uint8_t*>(s.data()), s.size()).parse(m);
   return XmlParser(s).parse(m);
+}
+
+// Exact top-level classes only. An empty initial notification iterator
+// alone cannot establish that a provider will remain absent.
+void trace_empty_match(const Value& m, auth_origin::Channel channel) {
+  if (!auth_origin::enabled()) return;
+  for (const char* field : {"IOProviderClass", "IOClass", "IONameMatch"}) {
+    const Value* v = m.get(field);
+    if (v && v->t == Value::kString && auth_origin::empty_match(v->s, channel)) break;
+  }
 }
 
 std::string describe(const Value& m) {
@@ -2548,6 +2559,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<int> found = match_all(m);
+      if (found.empty()) trace_empty_match(m, auth_origin::Channel::Match);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
       else out.ports.push_back(iterator_port(found));
@@ -2559,8 +2571,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value m;
       std::vector<int> found;
       if (parse_matching(ms, &m) && (type == "IOServiceFirstPublish" || type == "IOServicePublish" ||
-                                     type == "IOServiceFirstMatch" || type == "IOServiceMatched"))
+                                     type == "IOServiceFirstMatch" || type == "IOServiceMatched")) {
         found = match_all(m);
+        if (found.empty()) trace_empty_match(m, auth_origin::Channel::Notify);
+      }
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
       out.ports.push_back(iterator_port(found));
       return true;

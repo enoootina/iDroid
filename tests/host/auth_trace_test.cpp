@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../kernel/auth_trace.h"
+#include "../../kernel/auth_origin.h"
 #include "../../kernel/auth_lookup.h"
 #include <cstdarg>
 #include <cstdio>
@@ -11,6 +12,7 @@
 static int failures, logs;
 static std::string last_line;
 namespace idroid {
+uint32_t g_log_mask = 0;
 void logf(const char* format, ...) {
   char line[512]{};
   va_list a;
@@ -44,6 +46,53 @@ int main() {
     check(found && !strcmp(found,role),"key-service-role");
     path=std::string("/var/containers/Bundle/Application/123/")+role;
     check(!role_for_path(path),"key-service-excludes-app");
+  }
+  {
+    namespace origin = idroid::auth_origin;
+    using origin::Channel;
+    start("/usr/libexec/adid", 42);
+    int prior = logs;
+    origin::observe("ADIProvisioningStart succeeded", Channel::Write);
+    check(logs == prior, "origin-default-off");
+    idroid::g_log_mask = static_cast<uint32_t>(idroid::Log::kAuthOrigin);
+    origin::observe("ADIProvisioningStart succeeded DO_NOT_EXPORT@example.com", Channel::Write);
+    check(logs == prior+1 && last_line.starts_with("NETFIX AUTH_ORIGIN role=adid pid=42 tid=") &&
+          last_line.ends_with("channel=write event=start capped=0"), "origin-fixed-start-summary");
+    prior = logs;
+    origin::observe("SecKeyCreateRandomKey -262761 -26276X --26275\n-26276", Channel::Other);
+    origin::observe("xxADIProvisioningStart succeeded", Channel::Write);
+    check(logs == prior, "origin-exact-code-and-line");
+    origin::VectorPreview v;
+    constexpr std::string_view a = "SecKeyCreateRan", b = "domKey failed -26276 DO_NOT_EXPORT";
+    v.append(a.data(), a.size(), false);
+    v.append(b.data(), b.size(), false);
+    v.finish();
+    check(logs == prior+1 && last_line.ends_with("channel=writev event=key_context capped=0"),
+          "origin-split-vector-once");
+    origin::VectorPreview gap;
+    gap.append(a.data(), a.size(), true);
+    gap.append(b.data(), b.size(), false);
+    gap.finish();
+    check(logs == prior+1, "origin-no-join-over-gap");
+    prior = logs;
+    errno = EAGAIN;
+    origin::observe("ADIProvisioningEnd failed -43004 DO_NOT_EXPORT", Channel::Fallback);
+    check(errno == EAGAIN && logs == prior+1 && last_line.ends_with("event=end_fail capped=0"),
+          "origin-end-error-and-errno");
+    origin::observe("ADIProvisioningEnd failed -430045", Channel::Writev);
+    check(logs == prior+2 && last_line.ends_with("event=end_other capped=0"), "origin-end-other");
+    origin::observe("ADIProvisioningEnd succeeded", Channel::Writev);
+    check(logs == prior+3 && last_line.ends_with("event=end_ok capped=0"), "origin-end-ok");
+    prior = logs;
+    origin::empty_match("AppleCredentialManager-extra", Channel::Match);
+    origin::empty_match("com_apple_driver_FairPlayIOKit", Channel::Match);
+    check(logs == prior+1 && last_line.ends_with("channel=match event=service_absent capped=0"),
+          "origin-service-class-match");
+    start("/usr/libexec/securityd", 43);
+    prior = logs;
+    origin::observe("SecKeyCreateRandomKey -26276", Channel::Writev);
+    check(logs == prior, "origin-role-limit");
+    idroid::g_log_mask = 0;
   }
   const char hsa_service[]="com.apple.hsa-authentication-server";
   check(dependency(hsa_service,sizeof hsa_service) &&

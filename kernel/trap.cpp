@@ -14,6 +14,7 @@
 
 #include "commpage.h"
 #include "gen/trap_names.inc"
+#include "auth_origin.h"
 #include "log.h"
 #include "signals.h"
 #include "proc.h"
@@ -28,8 +29,11 @@ void trace_auth_bsd(int n, const uint64_t* a, const Sys& r) {
   if (!auth_trace::active()) return;
   using S = auth_trace::Stage;
   if (auth_storage::active()) {
-    if (const char* label = auth_storage::label(n, a))
+    if (const char* label = auth_storage::label(n, a)) {
       auth_trace::event(S::Storage, 0, r.err, 0, label);
+      if (r.err == darwin::ENOENT_ && !strcmp(label, "open-read"))
+        auth_origin::record(auth_origin::Channel::Open, auth_origin::Event::ReadMissing);
+    }
   }
   using namespace gen;
   switch (n) {

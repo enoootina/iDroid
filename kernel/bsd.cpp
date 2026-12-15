@@ -36,6 +36,7 @@
 #include "torch.h"
 #include "darwin.h"
 #include "loader.h"
+#include "auth_origin.h"
 #include "log.h"
 #include "memobj.h"
 #include "open_lock.h"
@@ -1190,10 +1191,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_write: case B_write_nocancel: {
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
       if (net_route_fd(static_cast<int>(a[0]))) return net_route_write(static_cast<int>(a[0]), a[1], a[2]);
-      if (log_on(Log::kTrap) && a[2] < 1024) {
+      const bool previewed = log_on(Log::kTrap) && a[2] < 1024;
+      if (previewed) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
         memcpy(t, gp<char>(a[1]), m);
+        auth_origin::observe({t, m}, (a[0] == 1 || a[0] == 2) ?
+                             auth_origin::Channel::Write : auth_origin::Channel::Other);
         for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
         t[m] = 0;
         logf("  write fd %d: %s", static_cast<int>(a[0]), t);
@@ -1202,8 +1206,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (r < 0 && net_lo_reconnect(static_cast<int>(a[0]))) r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
-        logf("[pid %d fd %d] %.*s", proc::self_pid(), static_cast<int>(a[0]),
-             static_cast<int>(a[2] > 900 ? 900 : a[2]), gp<char>(a[1]));
+        const int length = static_cast<int>(a[2] > 900 ? 900 : a[2]);
+        if (!previewed && auth_origin::enabled()) {
+          char text[901];
+          snprintf(text, sizeof text, "%.*s", length, gp<char>(a[1]));
+          auth_origin::observe(text, auth_origin::Channel::Fallback);
+          logf("[pid %d fd %d] %s", proc::self_pid(), static_cast<int>(a[0]), text);
+        } else {
+          logf("[pid %d fd %d] %.*s", proc::self_pid(), static_cast<int>(a[0]), length, gp<char>(a[1]));
+        }
       }
       return host(r);
     }
@@ -1240,14 +1251,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
       if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
         const iovec* v = gp<iovec>(a[1]);
+        auth_origin::VectorPreview preview;
         for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
           char t[600];
           size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
           memcpy(t, v[k].iov_base, m);
+          preview.append(t, m, m < v[k].iov_len);
           for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
           t[m] = 0;
           logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
         }
+        preview.finish();
       }
       long r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
       if (r < 0 && net_lo_reconnect(static_cast<int>(a[0])))
