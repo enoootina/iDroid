@@ -127,11 +127,11 @@ jobs:
           du -sh "$IDROID_LOCAL_DIR/root"; df -h "$IDROID_LOCAL_DIR"
       - name: Verify ten real executable paths
         run: python3 scripts/check-safari-appos.py "$IDROID_LOCAL_DIR/root"
-      - name: Mobile policy, local control and public sign-in pages
+      - name: Wait for the guest install receipt and test foreground policy
         timeout-minutes: 22
         run: |
           command -v tesseract || (sudo apt-get update -qq && sudo apt-get install -y tesseract-ocr)
-          OMP_THREAD_LIMIT=2 python3 scripts/safari-panel.py
+          OMP_THREAD_LIMIT=2 python3 scripts/foreground-policy.py
       - name: Remove disposable system
         if: always()
         run: |
