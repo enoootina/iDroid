@@ -22,7 +22,23 @@ for invalid in (b"",driver+b" ",result.encode()):
     raise AssertionError("unexpected driver accepted")
 with tempfile.TemporaryDirectory() as work:
     Path(work,"reference.inc").write_bytes(snippet)
-    exe = Path(work,"test")
-    subprocess.run(["g++","-Wall","-Wextra","-Werror","-std=c++17","-pthread","-I",work,
-                    LOCAL / "test_quality.cpp","-o",exe],check=True)
-    subprocess.run([exe],check=True,timeout=12)
+    # Compile real callbacks from the patched upstream file, not a second
+    # implementation of the connection state machine. Only the two relevant
+    # message types are needed. All generated fragments die with the test.
+    def span(first, after):
+        a = result.index(first)
+        return result[a:result.index(after,a)]
+
+    station = (span("static int linkMetric(", "static void post_assoc_done()") +
+               span("static void link_changed(", "static void scan_timeout(") +
+               span("static void joined()", "static void copy_bss(") +
+               span("static void host_message(", "    case OW_BSS:") +
+               span("    case OW_JOIN_RESULT:", "    default: break;") +
+               "    default: break;\n    }\n}\n")
+    Path(work,"station.inc").write_text(station)
+    Path(work,"controller.inc").write_text(span("    IOReturn enable(", "    UInt32 outputPacket("))
+    for src in ("test_quality.cpp","test_station.cpp"):
+        exe = Path(work,"test")
+        subprocess.run(["g++","-Wall","-Wextra","-Werror","-std=c++17","-pthread","-I",work,
+                        LOCAL / src,"-o",exe],check=True)
+        subprocess.run([exe],check=True,timeout=12)

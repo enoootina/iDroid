@@ -43,11 +43,31 @@ jobs:
         run: |
           set -euo pipefail
           bash ../../experimental/xnu/link/prepare.sh
+      - name: Index public headers and select the arm64e compiler
+        working-directory: build/engine
+        run: |
+          set -euo pipefail
+          python3 -B ../../experimental/xnu/link/headers.py
+          for cc in /usr/lib/llvm-*/bin/clang "$(dirname "$(readlink -f "$(command -v swiftc)")")/clang" /usr/bin/clang; do
+            test -x "$cc" || continue
+            "$cc" --version | head -1
+            if "$cc" -target arm64e-apple-ios27.0 -fptrauth-function-pointer-type-discrimination -mllvm -disable-atexit-based-global-dtor-lowering -x c -c /dev/null -o ../probe.o; then
+              echo "XNU_LINUX_CLANG=$cc" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+      - uses: actions/cache/restore@v5
+        id: restore
+        with:
+          path: |
+            build/engine/kernel/tool/target/debug/oneios-tool
+            build/engine/out/toolchain
+          key: netfix-host-1fdda34-ubuntu24-v1
       - name: Build OneiOS host tool from the pinned workspace
         working-directory: build/engine
         run: |
           set -euo pipefail
-          cargo build --locked --quiet --manifest-path kernel/tool/Cargo.toml -p oneios-tool
+          test -x kernel/tool/target/debug/oneios-tool || cargo build --locked --quiet --manifest-path kernel/tool/Cargo.toml -p oneios-tool
           echo "ONEIOS_TOOL=$PWD/kernel/tool/target/debug/oneios-tool" >> "$GITHUB_ENV"
       - name: Build Linux tools for XNU
         working-directory: build/engine
@@ -58,11 +78,23 @@ jobs:
           for name in xcrun plutil codesign csh; do
             test -e "/usr/bin/$name" || sudo ln -s "$PWD/out/toolchain/unixnu/usrbin/$name" "/usr/bin/$name"
           done
+      - uses: actions/cache/save@v5
+        if: steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: |
+            build/engine/kernel/tool/target/debug/oneios-tool
+            build/engine/out/toolchain
+          key: netfix-host-1fdda34-ubuntu24-v1
       - name: Compile the hosted controller and link the development kernel
         working-directory: build/engine
         run: |
           set -euo pipefail
-          bash kernel/build-hosted.sh > ../build.log 2>&1 || { tail -48 ../build.log; exit 1; }
+          unset LDFLAGS CPPFLAGS
+          bash kernel/build-hosted.sh > ../build.log 2>&1 || {
+            tail -55 ../build.log
+            find out/kernel-hosted-netfix -name '*.log' -type f -exec grep -iEm8 'fatal error|error:|failed$|no such file|undefined symbols|missing target' {} \; | cut -c1-400 | tail -35
+            exit 1
+          }
           obj=$(find out/kernel-hosted-netfix -name OneiOSWifi.o -type f -print -quit)
           llvm-nm -u "$obj" | grep -w _ifnet_set_link_quality
           test -s out/kernel/current-hosted-netfix/xnu.macho
