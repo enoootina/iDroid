@@ -66,6 +66,56 @@ class BootIsolation(unittest.TestCase):
                     adi.account_profile(root, root, "demand")
                 run.assert_not_called()
 
+    def test_link_counters_and_push_lifecycle(self):
+        events = adi.Observations()
+        events.feed(b"NETFIX AUTH_TRACE role=apsd pid=27 host=202 ms=8 stage=start code=0 status=0 detail=0 target=none capped=0\n")
+        events.feed(b"NETFIX_LINK query=quality result=good role=other capped=0\n")
+        events.feed(b"NETFIX_LINK query=quality result=off role=account capped=1\n")
+        events.feed(b"NETFIX_LINK query=state result=unhandled role=push capped=0\n")
+        events.feed(b"NETFIX_LINK query=state result=good role=push capped=0\n")
+        events.feed(b"NETFIX_LINK query=quality result=good role=push capped=0 extra\n")
+        self.assertEqual({k: v for k, v in events.snapshot().items() if v},
+                         {"lifecycle_apsd_start": 1, "link_other_good": 1, "link_account_off": 1,
+                          "link_push_unhandled": 1, "link_capped": 1, "link_invalid": 2})
+
+    def test_startup_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            original = root / "System/Library/xpc/launchd.plist.orig"
+            cache = original.with_suffix("")
+            overrides = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+            original.parent.mkdir(parents=True)
+            overrides.parent.mkdir(parents=True)
+            overrides.write_bytes(plistlib.dumps({"example.unrelated": True}))
+            jobs = {k: {"Label": "com.apple." + k, "MachServices": {"test." + k: True}}
+                    for k in ("apsd", "ctkd", "adid", "other")}
+            baseline = plistlib.dumps({"LaunchDaemons": jobs})
+            stock = {k: dict(v, KeepAlive=True, LaunchEvents={"event": {}}) for k, v in jobs.items()}
+            original.write_bytes(plistlib.dumps({"LaunchDaemons": stock}))
+            for name, roles in [("control", ()), ("push", ("apsd",)), ("providers", ("adid", "ctkd"))]:
+                cache.write_bytes(baseline)
+                def simulate(args, **kw):
+                    if name == "control":
+                        self.assertNotIn("-settings-startup", args)
+                    else:
+                        self.assertEqual(args[-2:], ["-settings-startup", name])
+                    doc = plistlib.loads(baseline)
+                    for role in roles:
+                        doc["LaunchDaemons"][role] = stock[role]
+                    cache.write_bytes(plistlib.dumps(doc))
+                with patch.object(adi.subprocess, "run", side_effect=simulate):
+                    adi.startup_profile(root, root, name)
+            cache.write_bytes(baseline)
+            with patch.object(adi.subprocess, "run") as action:
+                with self.assertRaises(ValueError):
+                    adi.startup_profile(root, root, "unknown")
+                action.assert_not_called()
+                with self.assertRaises(ValueError):
+                    adi.startup_profile(root, root, "push")  # missing restoration
+                action.side_effect = lambda *a, **k: cache.write_bytes(original.read_bytes())
+                with self.assertRaises(ValueError):
+                    adi.startup_profile(root, root, "providers")  # unrelated changes
+
     def test_role_activation_traces_use_fixed_names(self):
         events = adi.Observations()
         line = b"NETFIX AUTH_TRACE role=akd pid=27 host=202 ms=8 stage=start code=0 status=0 detail=0 target=none capped=0\n"

@@ -191,6 +191,53 @@ def account_profile(root, source, policy):
     print(f"NETFIX_ADI activation demand={int(policy == 'demand')} configurable={changed} verified=1")
 
 
+STARTUP_GROUPS = {"control": (), "push": ("apsd",), "providers": ("adid", "ctkd")}
+
+
+def startup_profile(root, source, profile):
+    """Only original activation fields can differ from on-demand jobs."""
+    if profile not in STARTUP_GROUPS:
+        raise ValueError("unrecognized startup profile")
+    cache = root / "System/Library/xpc/launchd.plist"
+    original = cache.with_suffix(".plist.orig")
+    overrides = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+    if any(p.resolve() != p for p in (cache, original, overrides)):
+        raise ValueError("invalid job files")
+    pristine = original.read_bytes()
+    prior = plistlib.loads(pristine)["LaunchDaemons"]
+    disabled = plistlib.loads(overrides.read_bytes())
+    expected = plistlib.loads(cache.read_bytes())
+    jobs = expected["LaunchDaemons"]
+    changed = 0
+    for role in ("apsd", "adid", "ctkd"):
+        label = "com.apple." + role
+        owners = [k for k, v in prior.items() if isinstance(v, dict) and v.get("Label") == label]
+        active = [k for k, v in jobs.items() if isinstance(v, dict) and v.get("Label") == label]
+        if len(owners) != 1 or active != owners or label in disabled:
+            raise ValueError("unexpected startup ownership")
+        key = owners[0]
+        stock = prior[key]
+        fields = {k: stock[k] for k in ACTIVATION if k in stock}
+        if jobs[key] != {k: v for k, v in stock.items() if k not in ACTIVATION}:
+            raise ValueError("altered startup baseline")
+        selected = role in STARTUP_GROUPS[profile]
+        if selected:
+            jobs[key].update(fields)
+            changed += int(bool(fields))
+        print(f"NETFIX_STARTUP role={role} selected={int(selected)} "
+              f"load={int('RunAtLoad' in fields)} keep={int('KeepAlive' in fields)} "
+              f"events={int('LaunchEvents' in fields)}")
+    args = [str(source / "build/host/fwprep"), "job", "-root", str(root)]
+    if profile != "control":
+        args += ["-settings-startup", profile]
+    subprocess.run(args, env=boot.child_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=True, timeout=180)
+    if (original.read_bytes() != pristine or plistlib.loads(cache.read_bytes()) != expected
+            or plistlib.loads(overrides.read_bytes()) != disabled):
+        raise ValueError("unexpected startup differences")
+    print(f"NETFIX_STARTUP profile={profile} changed={changed} verified=1")
+
+
 def check_clean(root):
     if root.resolve() != root:
         raise ValueError("invalid root")
@@ -421,11 +468,19 @@ def run_guest(label, root, work, source, flags, identity):
     immediate = label == "first" and stop_mode == "immediate"
     if data_id(root) != identity:
         raise RuntimeError("new data volume")
+    if "SETTINGS_STARTUP" in os.environ:
+        if flags or os.environ.get("SETTINGS_ACTIVATION", "original") != "original":
+            raise ValueError("startup test must keep the original account jobs and default ACM")
+        startup_profile(root, source, os.environ["SETTINGS_STARTUP"])
     check_clean(root)
     reset_fifo(work)
     home = host.prepare(root, source)
     if "SETTINGS_ACTIVATION" in os.environ:
         account_profile(root, source, os.environ["SETTINGS_ACTIVATION"])
+    if "SETTINGS_STARTUP" in os.environ:
+        if flags or os.environ.get("SETTINGS_ACTIVATION", "original") != "original":
+            raise ValueError("startup test must keep the original account jobs and default ACM")
+        startup_profile(root, source, os.environ["SETTINGS_STARTUP"])
     check_clean(root)
     if data_id(root) != identity or home.exists() or home.is_symlink():
         raise ValueError("unexpected state before boot")
@@ -445,7 +500,7 @@ def run_guest(label, root, work, source, flags, identity):
             raise ValueError("kernel digest")
         panel = ui.settings_panel(boot, port)
         args = [str(kernel), "--root", str(root), "--scratch", private, "--panel-port", str(port),
-                "--log", "missing,load,trap,auth-storage,auth-origin,frames", "--only", "akd,adid,ctkd,mobileactivationd",
+                "--log", "missing,load,trap,auth-storage,auth-origin,frames,link-status", "--only", "akd,adid,ctkd,mobileactivationd",
                 "--guest-env", "OS_ACTIVITY_DT_MODE=1", *flags, "/sbin/launchd"]
         proc = subprocess.Popen(args, cwd=work, env=boot.child_environment(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)

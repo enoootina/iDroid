@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The usual guest system programs only. No account data or diagnostic guest probe.
-name: NetFix Settings timing after Home readiness
+name: NetFix Settings original service activation and link status
 
 on:
   push:
-    branches: [netfix-adi-checks]
+    branches: [netfix-settings-link-test]
     paths:
       - .github/workflows/netfix-adi-check.yml
       - scripts/netfix-adi-check.py
@@ -25,33 +25,33 @@ permissions:
   actions: read
 
 concurrency:
-  group: netfix-adi-checks-${{ github.ref }}
+  group: netfix-settings-link-test-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  PRODUCTION_SHA: '3d7484f7d3ffab7f28c40d901c2aa6845a2ab66f'
-  ACM_KERNEL_ARTIFACT_ID: '16861191272'
-  ACM_KERNEL_RUN_ID: '49502868280'
-  ACM_KERNEL_ZIP_SHA256: '1a6939407bdd0545fad51f95ea5797ed6af71e02c2ddc94735cee61d196ab8f8'
+  PRODUCTION_SHA: '027fe3bde02da895301536e813f515f0160110e9'
+  ACM_KERNEL_ARTIFACT_ID: '16887262935'
+  ACM_KERNEL_RUN_ID: '49556515301'
+  ACM_KERNEL_ZIP_SHA256: '81e9fb9d963c74b5bfd214f96e8055d1b2207d4b6c26534ece5860bf7392f664'
   BASELINE_PRODUCTION_SHA: 1628020cfbb4b03aced63801fdbab3faf3dd5dfe
   GUEST_SOURCE_SHA: 26888c2963a93b6f0baa13346b9be9848c78f8ff
   # Update this complete pin set only after its build and native IOKit checks
   # pass. RUNTIME_KIND pins the reviewed source and build. Normal boots omit
   # the opt-in flag even though this binary contains the experimental code.
   RUNTIME_KIND: acm-empty-context-experiment
-  ACM_KERNEL_ZIP_SIZE: '8081363'
-  ACM_KERNEL_SHA256: '31c5d70edc19ecbf040bf113d17aba63c3c10b60ac69da3c70b0ce2a2f760859'
+  ACM_KERNEL_ZIP_SIZE: '8086433'
+  ACM_KERNEL_SHA256: 'c89f6f58cc950e7704dbdfd306f647a02fec4ba7297e4deafe8492ecacee0b09'
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
   runtime:
-    name: Settings (wait ${{ matrix.home_delay }}s)
-    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-adi-checks'
+    name: Settings (${{ matrix.startup }})
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/netfix-settings-link-test'
     strategy:
       fail-fast: false
       matrix:
-        # Observe both samples for the same interval after opening Settings.
-        home_delay: [0, 90]
+        # Observe all three samples for the same interval after opening Settings.
+        startup: [control, push, providers]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     env:
@@ -60,8 +60,8 @@ jobs:
       SETTINGS_STOP_MODE: immediate
       SETTINGS_PROFILE: restored
       SETTINGS_FIRST_SCREEN: settings
-      SETTINGS_ACTIVATION: original
-      SETTINGS_HOME_DELAY: ${{ matrix.home_delay }}
+      SETTINGS_HOME_DELAY: "0"
+      SETTINGS_STARTUP: ${{ matrix.startup }}
       IDROID_TARGET: local
       IDROID_LOCAL_DIR: ${{ github.workspace }}/work/runtime
       RUNTIME_SOURCE_DIR: ${{ github.workspace }}/source

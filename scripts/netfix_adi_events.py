@@ -4,8 +4,12 @@ import re
 from threading import Lock
 
 
+_LINK = re.compile(
+    rb"NETFIX_LINK query=(quality|state) result=(good|off|fault|unhandled) "
+    rb"role=(push|account|other) capped=([01])"
+)
 _LIFECYCLE = re.compile(
-    rb"NETFIX AUTH_TRACE role=(akd|appleaccountd|appleidsetupd|adid|ctkd|mobileactivationd) "
+    rb"NETFIX AUTH_TRACE role=(akd|appleaccountd|appleidsetupd|adid|ctkd|mobileactivationd|apsd) "
     rb"pid=[1-9]\d{0,9} host=[1-9]\d{0,9} ms=\d{1,20} stage=(start|exit) code=\d+ "
     rb"status=\d+ detail=-?\d+ target=[a-z-]+ capped=[01]$"
 )
@@ -110,10 +114,13 @@ _OUTCOMES = (
       for relation in ("same", "different", "unknown")),
 )
 _FIELDS = frozenset((
+    "link_capped", "link_invalid",
+    *("link_" + role + "_" + outcome for role in ("push", "account", "other")
+      for outcome in ("good", "off", "fault", "unhandled")),
     *("settings_" + alias + "_" + suffix for alias in SETTINGS_SERVICES
       for suffix in ("configured", "pruned", "unknown", "descriptor", "known", "errors")),
     *("lifecycle_" + role + "_" + stage
-      for role in ("akd", "appleaccountd", "appleidsetupd", "adid", "ctkd", "mobileactivationd")
+      for role in ("akd", "appleaccountd", "appleidsetupd", "adid", "ctkd", "mobileactivationd", "apsd")
       for stage in ("start", "exit")),
     *("source_" + marker + "_" + family for marker in ("start", "end", "key")
       for family in ("writev", "write", "wrapper", "process", "other")),
@@ -156,6 +163,14 @@ class Events:
 
     def _consume(self, line):
         counts = self._counts
+        if line.startswith(b"NETFIX_LINK "):
+            m = _LINK.fullmatch(line)
+            if not m or (m[1] == b"state") != (m[2] == b"unhandled"):
+                counts["link_invalid"] += 1
+            else:
+                counts["link_" + m[3].decode("ascii") + "_" + m[2].decode("ascii")] += 1
+                counts["link_capped"] += m[4] == b"1"
+            return
         if b"NETFIX AUTH_TRACE" in line:
             if match := _LIFECYCLE.fullmatch(line):
                 counts["lifecycle_" + match[1].decode("ascii") + "_" + match[2].decode("ascii")] += 1
