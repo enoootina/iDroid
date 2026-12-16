@@ -15,7 +15,9 @@ import com.asoft.ios.XnuViewer;
 public final class DualActivity extends Activity {
     private static final int PAPER=0xfff0f3f8, SUB=0xffaeb9ca, BLUE=0xff8ebfff, MINT=0xff77e1c4;
     private LinearLayout body;
-    private TextView message;
+    private TextView message, metrics;
+    private CheckBox reduce;
+    private String previousMetrics = "";
     private ProgressBar bar;
     private Button normal, xnu, shutdown, check;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -68,7 +70,7 @@ public final class DualActivity extends Activity {
         scroll.addView(body,new FrameLayout.LayoutParams(Math.min(getResources().getDisplayMetrics().widthPixels,dp(560)),
                 -2, Gravity.CENTER_HORIZONTAL));
         setContentView(scroll);
-        TextView badge = text("NETFIX    /    СЛУЖБЫ 0.5",12,MINT,0);
+        TextView badge = text("NETFIX    /    FOLD 0.6",12,MINT,0);
         badge.setLetterSpacing(0.13f);
         text("Запуск iOS",32,PAPER,10).setTypeface(Typeface.DEFAULT_BOLD);
         text("Каждый режим хранит систему и приложения отдельно. Одновременно работает один движок.",15,SUB,6);
@@ -78,13 +80,29 @@ public final class DualActivity extends Activity {
             if (!XnuRuntime.busy()) startActivity(new Intent(this,MainActivity.class));
         });
         text("XNU   ·   iOS 27.0.1",23,MINT,25).setTypeface(Typeface.DEFAULT_BOLD);
-        text("В iOS выберите Settings → Wi-Fi → ASoftware. Нажмите «Сеть» для проверки четырёх служб. Вход в Apple Account не подтверждён. Личные данные не вводите.",15,PAPER,6);
+        text("В iOS выберите Wi-Fi → ASoftware. Показатели доступны по кнопке «Режимы». Вход в Apple Account не подтверждён.",15,PAPER,6);
+        reduce=new CheckBox(this);
+        reduce.setTextColor(PAPER);
+        reduce.setTextSize(15);
+        reduce.setButtonTintList(android.content.res.ColorStateList.valueOf(MINT));
+        reduce.setMinHeight(dp(48));
+        reduce.setChecked(XnuRuntime.reduced(this));
+        reduce.setText("Снизить разрешение iOS");
+        reduce.setOnCheckedChangeListener((v,on)->{
+            XnuRuntime.setReduced(this,on);
+            describePlan();
+        });
+        body.addView(reduce,new LinearLayout.LayoutParams(-1,-2));
+        describePlan();
         xnu=button("Подготовить XNU",MINT,v->startXnu());
         check=button("Проверить без загрузки",0xffc7d7e9,v->{
             openWhenReady=false;
             XnuRuntime.checkOnly(this);
         });
         message=text("",14,SUB,14);
+        metrics=text("",14,MINT,10);
+        metrics.setVisibility(View.GONE);
+        metrics.setTextIsSelectable(true);
         bar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100);
         body.addView(bar,new LinearLayout.LayoutParams(-1,dp(20)));
@@ -96,6 +114,9 @@ public final class DualActivity extends Activity {
             new AlertDialog.Builder(this).setTitle("NetFix XNU")
               .setMessage("Основано на iDroid, ASoftware и OneiOS. В APK есть лицензии и ссылки на исходники в assets/xnulicenses и assets/NOTICES.txt.")
               .setPositiveButton("Закрыть",null).show());
+    }
+    private void describePlan() {
+        reduce.setText("Снизить разрешение iOS  ·  "+XnuRuntime.resolution(this,reduce.isChecked()));
     }
     private void startXnu() {
         if (XnuRuntime.hasScreen()) { openViewer(); return; }
@@ -117,7 +138,7 @@ public final class DualActivity extends Activity {
         String available = String.format(java.util.Locale.getDefault(),"%.1f",getFilesDir().getUsableSpace()/1e9);
         String setup=installed?"":"Загрузка с серверов Apple займёт около 11,4 ГБ, также понадобятся файлы с GitHub. " +
                 "Для первой установки ориентируйтесь на 25 ГБ свободного места. Сейчас доступно " +
-                available + " ГБ. У этой версии отдельное хранилище. Данные версий 0.3 и 0.4 сохранятся.";
+                available + " ГБ. У этой версии отдельное хранилище. Данные версии 0.5 сохранятся. Не вводите личные данные.";
         java.util.List<String> notes=new java.util.ArrayList<>();
         if (!setup.isEmpty()) notes.add(setup);
         if (!graphics.isEmpty()) notes.add(graphics);
@@ -162,6 +183,13 @@ public final class DualActivity extends Activity {
         @Override public void run() {
             boolean running=XnuRuntime.busy(), shown=XnuRuntime.hasScreen(), clash=XnuRuntime.conflict();
             check.setVisibility(running?View.GONE:View.VISIBLE);
+            reduce.setEnabled(!running);
+            String current=XnuRuntime.report(DualActivity.this);
+            if (!current.equals(previousMetrics)) {
+                previousMetrics=current;
+                metrics.setText(current);
+                metrics.setVisibility(current.isEmpty()?View.GONE:View.VISIBLE);
+            }
             normal.setEnabled(!running);
             normal.setAlpha(running?0.42f:1f);
             String label=shown?"Вернуться в iOS":running?"Подождите…":XnuRuntime.installed(DualActivity.this)?"Запустить XNU":"Подготовить XNU";
@@ -179,7 +207,7 @@ public final class DualActivity extends Activity {
             ui.postDelayed(this,500);
         }
     };
-    @Override protected void onResume() { super.onResume(); ui.post(tick); }
+    @Override protected void onResume() { super.onResume(); describePlan(); ui.post(tick); }
     @Override protected void onPause() { ui.removeCallbacks(tick); super.onPause(); }
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putBoolean("open",openWhenReady);

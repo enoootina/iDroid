@@ -24,7 +24,7 @@ fi
 python3 -B experimental/xnu/package.py "$1"
 "$BT/aapt2" compile --dir "$A/res" -o "$O/res.zip"
 "$BT/aapt2" link -I "$JAR" --manifest "$A/AndroidManifest.xml" --java "$O/gen" \
-    --version-name "0.5-$(git rev-parse --short HEAD)" --version-code 5 -o "$O/base.apk" "$O/res.zip"
+    --version-name "0.6-$(git rev-parse --short HEAD)" --version-code 6 -o "$O/base.apk" "$O/res.zip"
 javac --release 17 -cp "$JAR" -d "$O/classes" $(find "$A/src" "$O/src" "$O/gen" -name '*.java')
 mkdir -p "$O/tests"
 javac --release 17 -cp "$O/classes:$JAR" -d "$O/tests" experimental/xnu/tests/*.java
@@ -33,6 +33,8 @@ java -cp "$O/classes:$O/tests:$JAR" com.asoft.ios.ViewportTest
 java -cp "$O/classes:$O/tests:$JAR" com.asoft.ios.DisplayStateTest
 java -cp "$O/classes:$O/tests:$JAR" com.asoft.ios.NetworkTest
 java -cp "$O/classes:$O/tests:$JAR" com.asoft.ios.JobsTest
+java -cp "$O/classes:$O/tests:$JAR" com.asoft.ios.ReportTest
+java -cp "$O/classes:$O/tests:$JAR" com.asoft.ios.FoldTest
 "$BT/d8" --lib "$JAR" --min-api 33 --output "$O/dex" $(find "$O/classes" -name '*.class')
 (cd "$O/dex" && zip -q -j ../base.apk classes*.dex)
 if [ "${2:-}" = java-only ]; then exit; fi
@@ -57,7 +59,7 @@ file=build/verified/NetFix-XNU.apk
 "$BT/apksigner" verify --verbose "$file"
 "$BT/zipalign" -c -P 16 4 "$file"
 "$BT/aapt2" dump badging "$file" > "$O/badging"
-grep "^package: name='dev.enoootina.netfix.xnu.services'" "$O/badging"
-grep "^launchable-activity: name='dev.enoootina.netfix.xnu.services.DualActivity'" "$O/badging"
+grep "^package: name='dev.enoootina.netfix.xnu.fold'" "$O/badging"
+grep "^launchable-activity: name='dev.enoootina.netfix.xnu.fold.DualActivity'" "$O/badging"
 unzip -tq "$file"
 (cd build/verified && sha256sum NetFix-XNU.apk > NetFix-XNU.apk.sha256)

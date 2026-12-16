@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'dev.enoootina.netfix.xnu.fold'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'dev.enoootina.netfix.xnu.fold'
+        minSdk 33
+        targetSdk 33
+        versionCode 6
+        versionName '0.6-studio'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        encoding 'UTF-8'
+    }
+    // Some native payloads are executable tools. Android must extract them
+    // intact into nativeLibraryDir, just like the signed standalone APK.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += ['**/*.so']
+        }
+    }
+    androidResources {
+        noCompress += ['bin']
+        // Keep _CodeSignature directories in bundled resources.
+        ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!CVS:!thumbs.db:!picasa.ini:!*~'
+    }
+    testOptions {
+        unitTests.all {
+            systemProperty 'file.encoding', 'UTF-8'
+            testLogging { events 'passed', 'skipped', 'failed' }
+        }
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}

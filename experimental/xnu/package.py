@@ -10,7 +10,7 @@ from stage import verify
 OUT = Path("build/dual")
 APP = OUT / "app"
 PANEL = APP / "src/dev/idroid/panel"
-ID = "dev.enoootina.netfix.xnu.services"
+ID = "dev.enoootina.netfix.xnu.fold"
 A = "{http://schemas.android.com/apk/res/android}"
 BASE = "df4b0deb191b12256e20f8e62cd1d99cd147b7de9e4ea652a167b0326e0be64b"
 
@@ -35,7 +35,7 @@ def package(base):
                 for sep in (".", "_", "/"):
                     text = text.replace(before.replace(".", sep), ID.replace(".", sep))
             f.write_text(text.replace("NetFix Next", "NetFix XNU"))
-    edit(PANEL / 'PanelLink.java', "static final int PORT = 27242;", "static final int PORT = 27542;")
+    edit(PANEL / 'PanelLink.java', "static final int PORT = 27242;", "static final int PORT = 27642;")
     k = PANEL / "Kernel.java"
     edit(k, 'static synchronized State boot(Context c) {', '''static synchronized boolean liveForSwitch(Context c) {
         if (process != null && process.isAlive()) return true;
@@ -82,7 +82,7 @@ def package(base):
                            A+"foregroundServiceType":"specialUse"})
     ET.SubElement(service, "property", {A+"name":"android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
         A+"value":"User-initiated iOS guest preparation and foreground session, stopped from the notification."})
-    app.set(A+"label","NetFix XNU Services")
+    app.set(A+"label","NetFix XNU Fold")
     tree.write(manifest, encoding="utf-8", xml_declaration=True)
     rebuild = ("libikernel.so","libfwprep.so","libidroidpanel.so","libidroidrelay.so")
     # Only the previous signed guest utilities, GPU stack and third-party notices are unchanged.

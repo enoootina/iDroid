@@ -17,6 +17,9 @@ final class XnuNetwork {
     private final byte[] block = new byte[16384];
     private final byte[] line = new byte[1024];
     private final XnuJobs jobs = new XnuJobs();
+    private final XnuReport report;
+    XnuNetwork() { this(null); }
+    XnuNetwork(XnuReport report) { this.report=report; }
     private int used;
     private long offset;
     private boolean joined, lease, unavailable;
@@ -63,6 +66,7 @@ final class XnuNetwork {
     }
 
     private void observe(String s) {
+        if (report != null) report.line(s);
         jobs.accept(s);
         int start = s.indexOf(USER);
         if (start >= 0) {

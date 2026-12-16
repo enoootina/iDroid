@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.graphics.Color;
 import android.os.*;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.*;
@@ -28,6 +29,7 @@ public final class XnuViewer extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private int pressed;
     private int frameW, frameH;
+    private long motionUntil;
 
     // The guest is sized once at boot. Its hello may arrive after the Android
     // window has already been laid out, and either size can change independently.
@@ -63,6 +65,13 @@ public final class XnuViewer extends Activity {
                 else getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
             if (frameW != screen.frameWidth() || frameH != screen.frameHeight()) fit();
+            long now = SystemClock.elapsedRealtime();
+            boolean moving = !sleeping && hasWindowFocus() && !screen.touchLocked()
+                    && now<motionUntil && screen.getHolder().getSurface().isValid();
+            if (moving) {
+                try { XnuRuntime.frameSample(now,screen.postedFrames(),true); }
+                catch (RuntimeException | LinkageError unavailable) { XnuRuntime.frameSample(now,0,false); }
+            } else XnuRuntime.frameSample(now,0,false);
             ui.postDelayed(this,350);
         }
     };
@@ -87,6 +96,12 @@ public final class XnuViewer extends Activity {
         box.setBackgroundColor(Color.BLACK);
         box.setOrientation(LinearLayout.VERTICAL);
         screen = new HostedScreenView(this,new File(getFilesDir(),"hosted27/run/session"));
+        // Observe motion only, without reading locations or intercepting any input.
+        screen.setOnTouchListener((v,e) -> {
+            if (e.getActionMasked()==MotionEvent.ACTION_MOVE && !screen.touchLocked())
+                motionUntil=SystemClock.elapsedRealtime()+950;
+            return false;
+        });
         stage = new FrameLayout(this);
         stage.addView(screen,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
         wake = new TextView(this);
@@ -129,12 +144,15 @@ public final class XnuViewer extends Activity {
         super.onWindowFocusChanged(focused);
         if (screen != null) screen.setTouchLocked(!focused || XnuRuntime.sleeping());
         if (!focused) {
+            motionUntil=0;
+            XnuRuntime.frameSample(SystemClock.elapsedRealtime(),0,false);
             ui.removeCallbacks(releaseKey);
             releaseKey.run();
         }
     }
     @Override protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
+        XnuRuntime.frameSample(SystemClock.elapsedRealtime(),0,false);
         releaseKey.run();
         if (networkDialog != null) networkDialog.dismiss();
         if (screen != null) screen.release();

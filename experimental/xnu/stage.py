@@ -67,6 +67,13 @@ def stage(up, apk, out, android):
         code = f.read_text()
         if name in ('HostedSeedJob', 'HostedKernelJob'):
             code = portable_job(code)
+        if name == 'HostedScreenView':
+            # Only expose the atomic total already maintained by libxhscreen.
+            # Do not request screenshots or enable per-frame disk logging.
+            anchor = '    int frameWidth() {'
+            if code.count(anchor) != 1:
+                raise ValueError('unexpected display adapter')
+            code = code.replace(anchor,'    long postedFrames() { return screen.stats()[0]; }\n' + anchor)
         if name == 'HostedSetupCore':
             code = code.replace('PhoneSetup.Progress', 'XnuSetup.Progress')
             code = code.replace('HostedAddon.ADDON', '"kernel.kc.gpuaddon"')

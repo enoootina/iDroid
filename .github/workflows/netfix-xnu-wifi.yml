@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: NetFix XNU 0.5 Services
+name: NetFix XNU 0.6 Fold and Android Studio
 on:
   push:
-    branches: [netfix-xnu-services]
+    branches: [netfix-xnu-fold]
     paths:
       - '.github/workflows/netfix-xnu-wifi.yml'
       - 'experimental/xnu/android/**'
       - 'experimental/xnu/common/**'
       - 'experimental/xnu/tests/**'
       - 'experimental/xnu/panel/**'
+      - 'experimental/xnu/studio/**'
+      - 'experimental/xnu/stage.py'
       - 'experimental/xnu/package.py'
       - 'scripts/build-xnu.sh'
   workflow_dispatch:
@@ -17,9 +19,11 @@ permissions:
   actions: read
 jobs:
   package:
-    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-services'
+    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-fold'
     runs-on: ubuntu-24.04
     timeout-minutes: 28
+    outputs:
+      project: ${{ steps.studio.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -96,23 +100,7 @@ jobs:
           mkdir -p build/panel
           ln -s "$PWD/experimental" build/panel/experimental
           cp -r build/fixture/experimental/xnu/host/{ui_test.py,viewer_test.py,viewer_fixture} experimental/xnu/host/
-          python3 - <<'PY'
-          from pathlib import Path
-          host = Path("experimental/xnu/host")
-          ui = host/"ui_test.py"
-          ui.write_text(ui.read_text().replace('PKG = "dev.enoootina.netfix.xnu"','PKG = "dev.enoootina.netfix.xnu.services"'))
-          runtime = host/"viewer_fixture/XnuRuntime.java"
-          runtime.write_text(runtime.read_text().replace("    static boolean only2D()", """
-              static String networkState() { return "ASoftware · DHCP OK · 100 · Службы iOS · проверено 4 из 4"; }
-              static boolean only2D()"""))
-          test = host/"viewer_test.py"
-          test.write_text(test.read_text().replace("        before = len(points())", """        tap("Сеть")
-                  find("Сеть iOS")
-                  find("ASoftware · DHCP OK · 100 · Службы iOS · проверено 4 из 4")
-                  tap("Закрыть")
-                  print("PASS network dialog and close")
-                  before = len(points())"""))
-          PY
+          python3 -B experimental/xnu/tests/prepare_emulator.py
       - name: Compile isolated emulator viewer against a synthetic display and input peer
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
@@ -121,6 +109,16 @@ jobs:
             sudo apt-get -qq update
             sudo apt-get -yq --no-install-recommends install python3-pil > /dev/null
           fi
+      - name: Create editable Studio project from the same compiled inputs
+        run: bash experimental/xnu/studio/export.sh
+      - uses: actions/upload-artifact@v7
+        id: studio
+        with:
+          name: NetFix-Fold-Studio-0.6
+          path: build/NetFixFold/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
       - name: Boot disposable emulator and test Android screens
         run: |
           set -euo pipefail
@@ -165,7 +163,7 @@ jobs:
           path: |
             build/verified/NetFix-XNU.apk
             build/verified/NetFix-XNU.apk.sha256
-          name: NetFix-XNU-Services-0.5
+          name: NetFix-XNU-Fold-0.6
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -176,7 +174,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: NetFix-XNU-Services-0.5
+          name: NetFix-XNU-Fold-0.6
       - name: Verify the two binaries from the final package
         run: |
           set -euo pipefail
@@ -187,3 +185,43 @@ jobs:
           chmod 755 libikernel.so libxnuhost.so
           readelf -h libikernel.so | grep AArch64
           timeout 45 ./libxnuhost.so --selftest
+  windows:
+    needs: package
+    if: ${{ !cancelled() && needs.package.outputs.project != '' }}
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: experimental/xnu/studio
+          path: checks
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: NetFix-Fold-Studio-0.6
+          path: NetFix
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run the actual Windows launcher against the downloaded project
+        working-directory: NetFix
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = $env:ANDROID_HOME
+          $manager = Join-Path $sdk 'cmdline-tools/latest/bin/sdkmanager.bat'
+          if (!(Test-Path "$sdk/platforms/android-36/android.jar") -or !(Test-Path "$sdk/build-tools/35.0.0/aapt2.exe")) {
+            & $manager 'platforms;android-36' 'build-tools;35.0.0' | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          .\NetFix.cmd check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B ../checks/experimental/xnu/studio/verify.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $apk = 'app/build/outputs/apk/debug/app-debug.apk'
+          & "$sdk/build-tools/35.0.0/apksigner.bat" verify --verbose $apk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifest = & "$sdk/build-tools/35.0.0/aapt2.exe" dump xmltree $apk --file AndroidManifest.xml
+          if (!($manifest | Select-String 'android:extractNativeLibs.*0xffffffff')) { throw 'Native extraction disabled' }
+          & "$sdk/build-tools/35.0.0/aapt2.exe" dump badging $apk | Select-String 'package:|launchable-activity:'

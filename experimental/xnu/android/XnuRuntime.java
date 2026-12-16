@@ -20,6 +20,33 @@ public final class XnuRuntime extends Service {
     private static volatile String status = "";
     private static volatile String network = "";
     static String networkState() { return network; }
+    private static final String PREFERENCES = "fold-view";
+    private static final String LAST = "local-summary";
+    private static volatile XnuReport measuring;
+    public static boolean reduced(Context c) {
+        return c.getSharedPreferences(PREFERENCES,MODE_PRIVATE).getBoolean("reduced",true);
+    }
+    public static void setReduced(Context c, boolean on) {
+        if (!busy()) c.getSharedPreferences(PREFERENCES,MODE_PRIVATE).edit().putBoolean("reduced",on).apply();
+    }
+    public static String resolution(Context c, boolean on) {
+        HostedDisplay.Plan plan=FoldDisplay.choose(HostedDisplay.panel(c),on);
+        return plan.frameW()+" × "+plan.frameH();
+    }
+    public static String report(Context c) {
+        XnuReport r = measuring;
+        if (r != null) return "Текущий запуск XNU\n"+r.summary();
+        String previous=c.getSharedPreferences(PREFERENCES,MODE_PRIVATE).getString(LAST,"");
+        return previous.isEmpty() ? "" : "Последний запуск XNU\n"+previous;
+    }
+    private void save(XnuReport r) {
+        // This preference is assembled from bounded numeric counters and fixed labels only.
+        getSharedPreferences(PREFERENCES,MODE_PRIVATE).edit().putString(LAST,r.summary()).apply();
+    }
+    static void frameSample(long now, long frames, boolean active) {
+        XnuReport r = measuring;
+        if (r != null) r.sample(now,frames,active);
+    }
     private static volatile int progress = -1;
     private static volatile String lastPhase = "";
     private final AtomicBoolean cancel = new AtomicBoolean();
@@ -132,7 +159,7 @@ public final class XnuRuntime extends Service {
     };
 
     private HostedDisplay.Plan displayPlan() {
-        return HostedDisplay.plan(HostedDisplay.AUTO, HostedDisplay.ZOOM_AUTO, true, HostedDisplay.panel(this));
+        return FoldDisplay.choose(HostedDisplay.panel(this),reduced(this));
     }
 
     private void run(boolean checkOnly) {
@@ -190,7 +217,8 @@ public final class XnuRuntime extends Service {
             overlay = HostedOverlay.start(this,x.session);
             int ram = info.totalMem >= 9L << 30 ? 4096 : 3072;
             List<String> cmd = x.command(ram);
-            for (String setting : displayPlan().sets()) {
+            HostedDisplay.Plan plan = displayPlan();
+            for (String setting : plan.sets()) {
                 cmd.add("--set"); cmd.add(setting);
             }
             for (String setting : HostedNet.sets(this)) { cmd.add("--set"); cmd.add(setting); }
@@ -200,7 +228,11 @@ public final class XnuRuntime extends Service {
                     new String[]{"HOME="+x.root, "TMPDIR="+getCacheDir(), "PATH=/system/bin"},
                     engineLog.getPath(),getFilesDir().getPath(),false);
             if (pid<=0) throw new IOException("Не удалось запустить процесс XNU");
-            XnuNetwork events = new XnuNetwork();
+            XnuReport counters = new XnuReport(plan.frameW(),plan.frameH());
+            XnuNetwork events = new XnuNetwork(counters);
+            long nextSystem = 0, nextSave = 0;
+            PowerManager powerManager = getSystemService(PowerManager.class);
+            ActivityManager activityManager = getSystemService(ActivityManager.class);
             network = "Жду данные сетевого адаптера.";
             long t0 = SystemClock.elapsedRealtime();
             long nextNetwork = t0;
@@ -220,10 +252,25 @@ public final class XnuRuntime extends Service {
                 if (!screen && ready.isFile() && new File(x.session,"display.sock").exists()
                         && new File(x.session,"input.sock").exists()) {
                     twoD = XnuDisplayState.twoDimensional(engineLog);
+                    measuring = counters;
                     screen = true;
                     long elapsed = (SystemClock.elapsedRealtime()-t0)/1000;
                     update("Первый кадр через " + elapsed + " с. " +
                             (twoD ? "Доступно только 2D. Рабочий стол может не появиться." : "Канал ввода открыт."),-1);
+                }
+                long now = SystemClock.elapsedRealtime();
+                if (screen && now>=nextSystem) {
+                    int thermal=-1;
+                    try { thermal=powerManager.getCurrentThermalStatus(); }
+                    catch (RuntimeException unavailable) { /* Android may not expose it. */ }
+                    try { activityManager.getMemoryInfo(info); }
+                    catch (RuntimeException unavailable) { info.lowMemory=false; }
+                    counters.system(thermal,info.lowMemory);
+                    nextSystem=now+5000;
+                    if (now>=nextSave) {
+                        save(counters);
+                        nextSave=now+15000;
+                    }
                 }
                 if (!screen && SystemClock.elapsedRealtime()-t0>300000)
                     throw new IOException(ready.isFile() ? "Не подключены экран или ввод" : "Нет первого кадра за 5 минут");
@@ -237,6 +284,9 @@ public final class XnuRuntime extends Service {
             }
         } finally {
             screen = false;
+            XnuReport completed = measuring;
+            if (completed != null) save(completed);
+            measuring = null;
             network = "";
             if (pid > 0 && Render.alive(pid)) {
                 Render.terminate(pid);
