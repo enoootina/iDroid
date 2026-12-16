@@ -12,7 +12,11 @@ echo "$dist  $t/gradle.zip" | sha256sum -c
 unzip -q "$t/gradle.zip" -d "$t"
 mkdir "$t/base"
 touch "$t/base/settings.gradle"
-"$t/gradle-$version/bin/gradle" -p "$t/base" --no-daemon wrapper --gradle-version "$version" --distribution-sha256-sum "$dist"
+"$t/gradle-$version/bin/gradle" -p "$t/base" --no-daemon wrapper --gradle-version "$version"
+properties="$t/base/gradle/wrapper/gradle-wrapper.properties"
+grep -q "gradle-$version-bin.zip" "$properties"
+test "$(grep -c '^distributionSha256Sum=' "$properties")" = 0
+printf '\ndistributionSha256Sum=%s\n' "$dist" >> "$properties"
 echo "$wrapper  $t/base/gradle/wrapper/gradle-wrapper.jar" | sha256sum -c
 mkdir "$t/tool"
 javac --release 11 -encoding UTF-8 -d "$t/tool" experimental/xnu/desktop/{NetFixMonitor,MonitorTest}.java
