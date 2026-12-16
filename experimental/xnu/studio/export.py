@@ -48,6 +48,7 @@ def export(work):
             java(source)
     for test in ('Jobs', 'DisplayState', 'Report', 'Fold', 'Viewport', 'Network'):
         java(HERE.parent / 'tests' / (test + 'Test.java'), 'test')
+    java(HERE.parent / 'tests/TestFiles.java', 'test')
     java(HERE / 'LocalTests.java', 'test')
     ET.register_namespace('android', ANDROID[1:-1])
     manifest = ET.parse(STAGE / 'app/AndroidManifest.xml')

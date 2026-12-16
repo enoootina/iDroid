@@ -16,16 +16,16 @@ public final class DisplayStateTest {
         Path file=Files.createTempFile("xnu-display",".txt");
         try {
             for (String s:new String[]{"1","1\n","01","0extra",""}) {
-                Files.writeString(file,s);
+                TestFiles.write(file,s);
                 require(!XnuDisplayState.sleeping(file.toFile()));
             }
-            Files.writeString(file,"0\n");
+            TestFiles.write(file,"0\n");
             require(XnuDisplayState.sleeping(file.toFile()));
-            Files.writeString(file,"guest text gpu: 2D only: example");
+            TestFiles.write(file,"guest text gpu: 2D only: example");
             require(!XnuDisplayState.twoDimensional(file.toFile()));
-            Files.writeString(file,"[  1.234] xnuhost I gpu: 2D only: test");
+            TestFiles.write(file,"[  1.234] xnuhost I gpu: 2D only: test");
             require(XnuDisplayState.twoDimensional(file.toFile()));
-            Files.writeString(file,"a".repeat(131072)+"xnuhost I gpu: 2D only:");
+            TestFiles.write(file,"a".repeat(131072)+"xnuhost I gpu: 2D only:");
             require(!XnuDisplayState.twoDimensional(file.toFile()));
         } finally { Files.deleteIfExists(file); }
         require(!XnuDisplayState.sleeping(file.toFile()));

@@ -223,5 +223,5 @@ jobs:
           & "$sdk/build-tools/35.0.0/apksigner.bat" verify --verbose $apk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $manifest = & "$sdk/build-tools/35.0.0/aapt2.exe" dump xmltree $apk --file AndroidManifest.xml
-          if (!($manifest | Select-String 'android:extractNativeLibs.*0xffffffff')) { throw 'Native extraction disabled' }
+          if (!($manifest | Select-String 'android:extractNativeLibs.*(0xffffffff|true)')) { throw 'Native extraction disabled' }
           & "$sdk/build-tools/35.0.0/aapt2.exe" dump badging $apk | Select-String 'package:|launchable-activity:'

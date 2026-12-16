@@ -17,7 +17,7 @@ public final class JobsTest {
         try {
             require(XnuJobs.option(tmp.toFile()).equals(XnuJobs.ORIGINAL));
             Files.createDirectories(dir);
-            Files.writeString(contract,"x".repeat(14024));
+            TestFiles.write(contract,"x".repeat(14024));
             require(XnuJobs.option(tmp.toFile()).equals(XnuJobs.ORIGINAL));
             require(XnuJobs.REQUEST.equals("boot-args-add=oneios-actuator=0 oneios-enable-jobs=com.apple.analyticsd,"
                   +"com.apple.adid,com.apple.appleidsetupd,com.apple.identityservicesd,com.apple.followupd"));
@@ -43,9 +43,9 @@ public final class JobsTest {
             observations.accept(prefix+"adid"+changed);
             require(observations.status().contains("Не удалось"));
             XnuNetwork events = new XnuNetwork();
-            Files.writeString(contract,prefix+"adid"+changed+"\n");
+            TestFiles.write(contract,prefix+"adid"+changed+"\n");
             require(events.poll(contract.toFile()).contains("1 из 4"));
-            Files.writeString(contract,"\n");
+            TestFiles.write(contract,"\n");
             require(events.poll(contract.toFile()).contains("нет отчёта"));
         } finally {
             Files.deleteIfExists(contract);

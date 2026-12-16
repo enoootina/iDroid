@@ -24,12 +24,12 @@ public final class ReportTest {
         Path log = Files.createTempFile("display-stats",".log");
         try {
             XnuNetwork n = new XnuNetwork(r);
-            Files.writeString(log,"[  0.1] xnuhost I gpu: drm2kgsl on /private\n"+
+            TestFiles.write(log,"[  0.1] xnuhost I gpu: drm2kgsl on /private\n"+
                 "Process[15] crashed: unknown-private\nProcess[9] crashed: akdSomething\n"+
                 "Process[1] crashed: ak");
             n.poll(log.toFile());
             check(r.summary().contains("Adreno") && !r.summary().contains("akd"));
-            Files.writeString(log,"d user=private\nProcess[2] crashed: akd\n",StandardOpenOption.APPEND);
+            TestFiles.write(log,"d user=private\nProcess[2] crashed: akd\n",StandardOpenOption.APPEND);
             n.poll(log.toFile());
             n.poll(log.toFile());
             check(r.summary().contains("akd × 2") && !r.summary().contains("private"));
