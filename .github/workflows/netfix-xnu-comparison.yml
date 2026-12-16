@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix Fold 7 - OnePlus host tests and guest scroll comparison
+on:
+  push:
+    branches: [netfix-xnu-fold]
+    paths:
+      - '.github/workflows/netfix-xnu-comparison.yml'
+      - 'experimental/xnu/performance/**'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reference:
+    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-fold'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: yzddmr6/onepluspad-2pro-macos
+          ref: 50d5355ed9f69f7c539806ac1d28bec8fe44ea32
+          persist-credentials: false
+      - name: Run unmodified host tests from the pinned OnePlus tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 50d5355ed9f69f7c539806ac1d28bec8fe44ea32
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import os, subprocess, tempfile, tomllib
+          spec=tomllib.loads(Path("tests/host-tests.toml").read_text())
+          tests={t["name"]:t for t in spec["test"]}
+          failed=[]
+          for name in ("image-seed-settings","wifi-en0","display-swap-timeline","gpu-display-hold",
+                       "bench-frame-trace","thermal-envelope-governor","display"):
+              with tempfile.TemporaryDirectory() as output:
+                  print("::group::"+name, flush=True)
+                  env=dict(PATH=os.environ["PATH"],HOME=output,OUT=output,LANG="C.UTF-8",PYTHONDONTWRITEBYTECODE="1")
+                  check=subprocess.run(["bash","-e","-o","pipefail","-c",tests[name]["run"]],env=env)
+                  print("::endgroup::",flush=True)
+                  print("REFERENCE",name,"failed" if check.returncode else "passed",flush=True)
+                  if check.returncode: failed.append(name)
+          if failed: raise SystemExit("Failed: "+", ".join(failed))
+          PY
+  guest:
+    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-fold'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: aa8f1b83d38f4aefaa3f81e1486b3805d0ed8fcc
+          path: build/control
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: alpersamur3/asoft-ios-android
+          ref: c6d9f02de10e47fccddaf26c2d2969dfe38102f5
+          path: build/control/build/adapter
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: 16944302168
+          run-id: 49676964261
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: build/apk
+      - name: Stage matched guest inputs from the published 0.5 APK
+        working-directory: build/control
+        run: bash ../../experimental/xnu/performance/run.sh prepare
+      - name: Verify the kernel and build the temporary image
+        working-directory: build/control
+        run: bash ../../experimental/xnu/performance/run.sh image
+      - name: Reference cover - 844 by 1976
+        id: regular
+        working-directory: build/control
+        run: bash ../../experimental/xnu/performance/run.sh regular
+      - name: Reduced cover - 720 by 1680
+        if: success() || (failure() && steps.regular.outcome == 'failure')
+        working-directory: build/control
+        run: bash ../../experimental/xnu/performance/run.sh reduced
+      - name: Discard guest, input artifacts and private console
+        if: always()
+        run: rm -rf -- build/control/build build/phone build/apk
