@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: NetFix USB - desktop frame counters
+on:
+  push:
+    branches: [netfix-xnu-fold]
+    paths:
+      - '.github/workflows/netfix-xnu-usb.yml'
+      - 'experimental/xnu/desktop/**'
+permissions:
+  contents: read
+jobs:
+  usb:
+    if: github.repository == 'enoootina/iDroid' && github.ref_name == 'netfix-xnu-fold'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash experimental/xnu/desktop/check.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NetFix-USB
+          if-no-files-found: error
+          path: build/usb/dist/
+          retention-days: 30
