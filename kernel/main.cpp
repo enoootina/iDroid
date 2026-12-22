@@ -15,6 +15,7 @@
 #include <string>
 
 #include "aks.h"
+#include "ios_aks.h"
 #include "avc.h"
 #include "battery.h"
 #include "bluetooth.h"
@@ -304,7 +305,11 @@ int main(int argc, char** argv) {
   // rootfs once before the first fork so every guest process shares the same key material.
   // Keep aks.key alongside the Data volume when migrating an installation; legacy plaintext
   // envelopes remain readable without authentication for pre-existing Data volumes.
-  if (!aks::init_master_key(path::root(), scratch)) {
+  if (identity::ios() && !scratch && !strcmp(program, "/sbin/launchd")) {
+    const auto status = aks::init_ios_store(path::root());
+    logf("ikernel: iOS AKS continuity: %s", status);
+    if (!aks::master_key_ready()) return 2;
+  } else if (!aks::init_master_key(path::root(), scratch)) {
     logf("ikernel: cannot initialize AppleKeyStore master key beside %s (errno %d)", path::root(), errno);
   }
   // Load or generate the installation's persistent device identity once before the first fork

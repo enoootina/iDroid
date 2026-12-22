@@ -36,6 +36,7 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/host/akstest.cpp -o /tmp/akstest
           /tmp/akstest
+          bash scripts/orbit-restart.sh
       - uses: actions/setup-go@v7
         with:
           go-version-file: tools/fwprep/go.mod

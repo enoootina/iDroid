@@ -277,7 +277,8 @@ inline void release_lock(int fd) {
 }
 
 inline bool ensure_key_in_dir(const std::string& dir, uint8_t out[kMasterKeySize], RandomFn rng,
-                              bool* created, DirSyncFn sync_dir = fsync_dir) {
+                              bool* created, DirSyncFn sync_dir = fsync_dir,
+                              bool allow_create = true) {
   if (created) *created = false;
   if (dir.empty() || dir == "/") return false;
   const std::string key_path = dir + "/aks.key";
@@ -325,6 +326,11 @@ inline bool ensure_key_in_dir(const std::string& dir, uint8_t out[kMasterKeySize
     return false;
   }
 
+  if (!allow_create) {
+    release_lock(lock_fd);
+    errno = ENOENT;
+    return false;
+  }
   uint8_t fresh[kMasterKeySize];
   for (int tries = 0; tries < 4; ++tries) {
     if (!rng(fresh, sizeof fresh)) {
