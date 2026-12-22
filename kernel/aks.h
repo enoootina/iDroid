@@ -149,9 +149,20 @@ inline std::string parent_dir_of(const char* path) {
   return d;
 }
 
+inline bool private_key_file(int fd) {
+  struct stat st{};
+  return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+         st.st_uid == geteuid() && (st.st_mode & 0077) == 0;
+}
+
 inline LoadResult read_key_file(const std::string& path, uint8_t out[kMasterKeySize]) {
-  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return errno == ENOENT ? LoadResult::kNotFound : LoadResult::kIoError;
+  if (!private_key_file(fd)) {
+    close(fd);
+    errno = EACCES;
+    return LoadResult::kIoError;
+  }
   uint8_t buf[kMasterKeySize + 1];
   size_t total = 0;
   for (;;) {
@@ -242,9 +253,13 @@ inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKe
 }
 
 inline int acquire_lock(const std::string& lock_path) {
-  int fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  int fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
   if (fd < 0) return -1;
-  (void)fchmod(fd, 0600);
+  if (!private_key_file(fd)) {
+    close(fd);
+    errno = EACCES;
+    return -1;
+  }
   while (flock(fd, LOCK_EX) != 0) {
     if (errno == EINTR) continue;
     int err = errno;

@@ -52,6 +52,12 @@ func main() {
 		err = tvGraphicsCmd(os.Args[2:])
 	case "dmg":
 		err = dmgCmd(os.Args[2:])
+	case "mac-local":
+		if stat, e := os.Stdin.Stat(); e != nil || stat.Mode()&os.ModeNamedPipe == 0 {
+			err = fmt.Errorf("mac-local requires a private stdin pipe")
+		} else {
+			err = macLocalCommand(os.Args[2:], os.Stdin)
+		}
 	case "mac-apps":
 		err = macAppsCmd(os.Args[2:])
 	case "cache":
@@ -89,6 +95,7 @@ func usage() {
        fwprep ota OTA.aea DEST [DEVICETREE]
        fwprep tv-graphics WATCH.bundle TV.bundle
        fwprep dmg IMAGE DEST
+       fwprep mac-local change|verify ROOT  (offline, passwords via stdin pipe)
        fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR

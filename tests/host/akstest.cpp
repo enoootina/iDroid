@@ -1073,6 +1073,25 @@ int main() {
       std::filesystem::remove_all(sync_home, sec);
     }
 
+    {
+      const auto alias = key1_path + ".alias";
+      check(link(key1_path.c_str(), alias.c_str()) == 0 && !init_master_key(root1.c_str()) &&
+                !master_key_ready(), "reject hard-linked key");
+      unlink(alias.c_str());
+      check(chmod(key1_path.c_str(), 0644) == 0 && !init_master_key(root1.c_str()) &&
+                !master_key_ready(), "reject exposed key");
+      check(chmod(key1_path.c_str(), 0600) == 0 && init_master_key(root1.c_str()), "reload private key");
+      uint8_t tmp[kMasterKeySize]{};
+      check(symlink(key1_path.c_str(), alias.c_str()) == 0 &&
+                key_store::read_key_file(alias, tmp) == key_store::LoadResult::kIoError &&
+                key_store::acquire_lock(alias) < 0, "reject symlink for key and lock");
+      unlink(alias.c_str());
+      check(mkfifo(alias.c_str(), 0600) == 0 &&
+                key_store::read_key_file(alias, tmp) == key_store::LoadResult::kIoError,
+            "reject FIFO without blocking startup");
+      unlink(alias.c_str());
+    }
+
     // Unreadable existing aks.key (chmod 0000) is preserved and refuses sealing
     if (geteuid() != 0) {
       check(chmod(key1_path.c_str(), 0000) == 0, "chmod 0000 aks.key");
