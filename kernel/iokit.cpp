@@ -6110,7 +6110,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          oscal.resize(1);
+          scalar_out = 1;  // method_reply uses this count independently of the span.
           out.ret = aks::mac_system_handle(uid, scalars, oscal[0]);
           if (!out.ret) method_reply(nullptr, 0, oscal);
           return true;
