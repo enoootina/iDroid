@@ -4453,7 +4453,7 @@ func TestMacKeepsSuhelperd(t *testing.T) {
 // Account compatibility keeps the stock listeners available without claiming
 // successful authentication or changing any device-verification behavior.
 func TestMacAccountServicesOnDemand(t *testing.T) {
-	for _, previous := range []string{"", "mac-15", "mac-account-17"} {
+	for _, previous := range []string{"", "mac-15", "mac-account-17", "mac-store-18"} {
 		upgrade := previous != ""
 		name := "fresh"
 		if upgrade {
@@ -4480,6 +4480,8 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 				"/System/Library/LaunchAgents/com.apple.commerce.plist":       "com.apple.commerce",
 				"/System/Library/LaunchAgents/com.apple.amsengagementd.plist": "com.apple.amsengagementd",
 				"/System/Library/LaunchAgents/com.apple.appstoreagent.plist":  "com.apple.appstoreagent",
+				"/System/Library/LaunchAgents/com.apple.jetpackassetd.plist":  "com.apple.jetpackassetd",
+				"/System/Library/LaunchAgents/com.apple.appstored.plist":      "com.apple.appstored",
 			}
 			const blocked = "/System/Library/LaunchDaemons/com.apple.fairplayd.plist"
 			jobs[blocked] = map[string]any{"Label": "com.apple.fairplayd"}
@@ -4522,6 +4524,13 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 			}
 			if err := refreshMacLaunchd(root); err != nil {
 				t.Fatal(err)
+			}
+			probe := filepath.Join(root, "System/Library/xpc/idroid-store-check")
+			if info, err := os.Stat(probe); err != nil || info.Mode().Perm() != 0o755 {
+				t.Fatal("missing or non-executable App Store diagnostic")
+			}
+			if b, err := os.ReadFile(probe); err != nil || string(b) != macStoreCheck {
+				t.Fatal("wrong App Store diagnostic")
 			}
 			marker, err := os.ReadFile(stamp)
 			if err != nil || string(marker) != macLaunchdPruneVersion {

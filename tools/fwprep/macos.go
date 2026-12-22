@@ -871,7 +871,45 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-store-18\n"
+const macLaunchdPruneVersion = "mac-store-19\n"
+
+const macStoreCheck = `#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Optional guest-only connectivity probes. No raw log records, cookies or bodies.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+uid=$(id -u) || exit 1
+for name in amsaccountsd amsengagementd commerce appstoreagent appstored jetpackassetd itunesstored; do
+    visible=no
+    for domain in "gui/$uid" "user/$uid" system; do
+        if launchctl print "$domain/com.apple.$name" >/dev/null 2>&1; then
+            visible=yes
+            break
+        fi
+    done
+    printf '%s visible=%s\n' "$name" "$visible"
+done
+for host in apps.apple.com amp-api.apps.apple.com bag.itunes.apple.com; do
+    code=$(curl -q -s -I --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' "https://$host/" 2>/dev/null)
+    case $? in
+        0) result="HTTP $code" ;;
+        5|6) result=DNS ;;
+        7) result=connect ;;
+        28) result=timeout ;;
+        35|51|60|77) result=TLS ;;
+        127) result=curl-unavailable ;;
+        *) result=transport-error ;;
+    esac
+    printf '%s %s\n' "$host" "$result"
+done
+(log show --last 5m --style compact --predicate 'process == "App Store" OR process == "AppStore" OR process == "appstoreagent" OR process == "amsaccountsd" OR process == "appstored" OR process == "jetpackassetd"' 2>/dev/null && printf '\n__query_complete__\n') |
+    awk '/NSURLErrorDomain/ {net++}
+         /NSCocoaErrorDomain.*409[79]|failed lookup|No such process/ {ipc++}
+         /AMSErrorDomain/ {ams++}
+         /^__query_complete__$/ {ok=1}
+         END {if (ok) printf "last-5m lines: network=%d ipc=%d ams=%d\n",net,ipc,ams
+              else print "log query unavailable"}'
+`
 
 // Invoked manually in the guest. Keep raw logs, identifiers and service
 // dictionaries on the device. Visibility alone does not establish sign-in.
@@ -947,6 +985,10 @@ func applyMacLaunchdPruning(root string) error {
 	}
 	check := filepath.Join(root, "System/Library/xpc/idroid-account-check")
 	if err := writeFileAtomicMode(check, []byte(macAccountCheck), 0o755); err != nil {
+		return err
+	}
+	storeCheck := filepath.Join(root, "System/Library/xpc/idroid-store-check")
+	if err := writeFileAtomicMode(storeCheck, []byte(macStoreCheck), 0o755); err != nil {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
