@@ -1045,12 +1045,12 @@ int main() {
           if (pid == 0) {
             close(go[1]);
             char b = 0;
-            (void)read(go[0], &b, 1);
+            if (read(go[0], &b, 1) != 0) _exit(1);  // Parent releases both children by closing the pipe.
             close(go[0]);
             uint8_t msg[33]{};
             msg[0] = init_master_key(race_root.c_str()) ? 1 : 0;
             if (msg[0]) memcpy(msg + 1, g_master_key, 32);
-            (void)write(out_fd, msg, sizeof msg);
+            if (write(out_fd, msg, sizeof msg) != sizeof msg) _exit(1);
             close(out_fd);
             _exit(0);
           }
