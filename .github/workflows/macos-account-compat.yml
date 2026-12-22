@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: macOS account compatibility tests
+on:
+  push:
+    branches: [macos-account-compat]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fwprep:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Run account migration regression tests
+        working-directory: tools/fwprep
+        run: ./with-apfs.sh test -run '^TestMacAccountServicesOnDemand$' -v .
+      - name: Run firmware preparation tests
+        working-directory: tools/fwprep
+        run: |
+          ./with-apfs.sh vet ./...
+          ./with-apfs.sh test ./...
