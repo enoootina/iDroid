@@ -4393,3 +4393,128 @@ func TestMacKeepsSuhelperd(t *testing.T) {
 		t.Fatal("com.apple.suhelperd must not be disabled: softwareupdated downloads through it")
 	}
 }
+
+// Account compatibility keeps the stock listeners available without claiming
+// successful authentication or changing any device-verification behavior.
+func TestMacAccountServicesOnDemand(t *testing.T) {
+	for _, upgrade := range []bool{false, true} {
+		name := "fresh"
+		if upgrade {
+			name = "upgrade-from-mac-15"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, rel := range []string{
+				"System/Library/xpc",
+				"System/Library/LaunchDaemons",
+				"System/Library/LaunchAgents",
+			} {
+				if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			jobs := map[string]any{}
+			want := map[string]string{
+				"/System/Library/LaunchDaemons/com.apple.apsd.plist":         "com.apple.apsd",
+				"/System/Library/LaunchDaemons/com.apple.cloudd.plist":       "com.apple.cloudd",
+				"/System/Library/LaunchAgents/com.apple.cloudd.plist":        "com.apple.cloudd",
+				"/System/Library/LaunchAgents/com.apple.appleaccountd.plist": "com.apple.appleaccountd",
+				"/System/Library/LaunchAgents/com.apple.amsaccountsd.plist":   "com.apple.amsaccountsd",
+			}
+			const blocked = "/System/Library/LaunchDaemons/com.apple.fairplayd.plist"
+			jobs[blocked] = map[string]any{"Label": "com.apple.fairplayd"}
+			for key, label := range want {
+				job := map[string]any{
+					"Label":                 label,
+					"MachServices":          map[string]any{label + ".test": true},
+					"RunAtLoad":             true,
+					"KeepAlive":             true,
+					"LaunchEvents":          map[string]any{"test": true},
+					"StartInterval":         60,
+					"StartCalendarInterval": map[string]any{"Minute": 0},
+				}
+				jobs[key] = job
+				dir := filepath.Dir(filepath.Join(root, strings.TrimPrefix(key, "/")))
+				if upgrade {
+					dir += ".orig"
+					if err := os.MkdirAll(dir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := writeXMLPlist(filepath.Join(dir, filepath.Base(key)), job); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+			stamp := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
+			if upgrade {
+				if err := writePlist(cache+".orig", map[string]any{"LaunchDaemons": jobs}); err != nil {
+					t.Fatal(err)
+				}
+				if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(stamp, []byte("mac-15\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := writePlist(cache, map[string]any{"LaunchDaemons": jobs}); err != nil {
+				t.Fatal(err)
+			}
+			if err := refreshMacLaunchd(root); err != nil {
+				t.Fatal(err)
+			}
+			marker, err := os.ReadFile(stamp)
+			if err != nil || string(marker) != macLaunchdPruneVersion {
+				t.Fatalf("prune stamp: %q, %v", marker, err)
+			}
+			raw, err := os.ReadFile(cache)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]any
+			if _, err := plist.Unmarshal(raw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			active := doc["LaunchDaemons"].(map[string]any)
+			if active[blocked] != nil {
+				t.Fatal("unrelated unsupported FairPlay job unexpectedly restored")
+			}
+			check := func(label string, job map[string]any) {
+				t.Helper()
+				if !reflect.DeepEqual(job["MachServices"], map[string]any{label + ".test": true}) {
+					t.Errorf("%s: MachServices lost: %#v", label, job)
+				}
+				for _, trigger := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"} {
+					if _, present := job[trigger]; present {
+						t.Errorf("%s: retained automatic trigger %s", label, trigger)
+					}
+				}
+			}
+			for key, label := range want {
+				job, ok := active[key].(map[string]any)
+				if !ok {
+					t.Errorf("%s missing from cache", key)
+					continue
+				}
+				check(label, job)
+				disk, err := os.ReadFile(filepath.Join(root, strings.TrimPrefix(key, "/")))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var diskJob map[string]any
+				if _, err := plist.Unmarshal(disk, &diskJob); err != nil {
+					t.Fatal(err)
+				}
+				check(label, diskJob)
+			}
+			// A repeated refresh must leave the already migrated cache unchanged.
+			if err := refreshMacLaunchd(root); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.ReadFile(cache)
+			if err != nil || !bytes.Equal(raw, after) {
+				t.Fatal("repeated refresh changed the cache")
+			}
+		})
+	}
+}

@@ -644,6 +644,9 @@ var macCoreDaemons = map[string]bool{
 // com.apple.suhelperd is kept on demand as well: softwareupdated asks it to create the
 // download folder of an update, and with the job cut every download (the Command Line
 // Tools that xcode-select and Homebrew install) fails as "could not be verified".
+// Apple Account, cloud and push jobs are retained on demand (including the user-session
+// Apple Account and media-account agents). This restores stock IPC endpoints; it does not
+// assert device attestation, provide hardware keys or alter account verification.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -660,8 +663,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
 	"com.apple.locationd":                        true,
-	"com.apple.cloudd":                           true,
-	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
 	"com.apple.homed":                            true,
 	"com.apple.spotlightknowledged":              true,
@@ -788,7 +789,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.SoftwareUpdateNotificationManager":            true,
 	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
-	"com.apple.cloudd":                                       true,
 	"com.apple.bird":                                         true,
 	"com.apple.itunescloudd":                                 true,
 	"com.apple.findmydevice-user-agent":                      true,
@@ -809,9 +809,7 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
-	"com.apple.amsaccountsd":                                 true,
 	"com.apple.amsengagementd":                               true,
-	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
 	"com.apple.ScreenTimeAgent":                              true,
@@ -871,7 +869,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-15\n"
+const macLaunchdPruneVersion = "mac-16\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -1309,6 +1307,12 @@ func pruneMacLaunchd(root string) error {
 			delete(job, "RunAtLoad")
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
+			// Restored account-related system jobs must not introduce periodic
+			// background activity before a client requests their services.
+			if label == "com.apple.apsd" || label == "com.apple.cloudd" {
+				delete(job, "StartInterval")
+				delete(job, "StartCalendarInterval")
+			}
 		}
 	}
 	pruneMacSystemLibraryTreeState(doc)
