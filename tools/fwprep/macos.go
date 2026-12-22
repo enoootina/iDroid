@@ -869,7 +869,43 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-16\n"
+const macLaunchdPruneVersion = "mac-account-17\n"
+
+// Invoked manually in the guest. Keep raw logs, identifiers and service
+// dictionaries on the device. Visibility alone does not establish sign-in.
+const macAccountCheck = `#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Read-only. Never print raw launchctl, scutil or log records.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+uid=$(id -u) || exit 1
+for name in akd accountsd appleaccountd amsaccountsd cloudd apsd adid securityd secd cdpd; do
+    seen=no
+    for domain in system "gui/$uid" "user/$uid"; do
+        if launchctl print "$domain/com.apple.$name" >/dev/null 2>&1; then
+            printf '%s %s registered\n' "$name" "${domain%%/*}"
+            seen=yes
+        fi
+    done
+    [ "$seen" = yes ] || printf '%s not-visible\n' "$name"
+done
+printf 'show State:/Network/Interface/en0/LinkQuality\n' | scutil 2>/dev/null |
+    awk '$1 == "LinkQuality" && $2 == ":" && $3 ~ /^-?[0-9]+$/ {q=$3}
+         END {print "en0 LinkQuality", (length(q) ? q : "unavailable")}'
+# Only count known error categories. Absence of entries is inconclusive.
+if command -v log >/dev/null 2>&1; then
+    (log show --last 5m --style compact --predicate 'process == "akd" OR process == "adid" OR process == "apsd" OR process == "accountsd"' 2>/dev/null && printf '\n__query_complete__\n') |
+        awk '/AKAuthenticationError/ {a++}
+             /AKAnisetteError/ {b++}
+             /no interfaces usable/ {c++}
+             /^__query_complete__$/ {ok=1}
+             END {if (ok) printf "last-5m matching lines: AuthKit=%d Anisette=%d no-usable-interface=%d\n",a,b,c
+                  else print "log query unavailable"}'
+else
+    echo "log query unavailable"
+fi
+`
+
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -905,6 +941,10 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
+		return err
+	}
+	check := filepath.Join(root, "System/Library/xpc/idroid-account-check")
+	if err := writeFileAtomicMode(check, []byte(macAccountCheck), 0o755); err != nil {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
