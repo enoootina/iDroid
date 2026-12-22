@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Undo the temporary launchctl experiment only in an iDroid macOS guest.
+# Session repair only. Never unload system jobs or prompt for credentials.
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
@@ -12,24 +12,13 @@ fi
 domain="gui/$uid"
 launchctl print "$domain" >/dev/null 2>&1 || exit 1
 for short in fairplayd fairplaydeviceidentityd; do
-    label=com.apple.$short
-    target=system/$label
-    plist="/System/Library/LaunchDaemons.orig/$label.plist"
-    if ! report=$(launchctl print "$target" 2>/dev/null); then
-        echo "$short not visible"
-        continue
-    fi
-    if ! printf '%s\n' "$report" | awk -v file="$plist" '$1=="path" && $2=="=" && $3==file {found=1} END {exit !found}'; then
-        echo "$short unexpected source, unchanged"
-        continue
-    fi
-    if sudo launchctl bootout "$target" && ! launchctl print "$target" >/dev/null 2>&1; then
-        echo "$short temporary job removed"
+    if launchctl print "system/com.apple.$short" >/dev/null 2>&1; then
+        echo "$short registered; system job left unchanged"
     else
-        echo "$short rollback not confirmed"
+        echo "$short not visible"
     fi
 done
-unset report
+failed=0
 for short in commerce amsengagementd; do
     label=com.apple.$short
     target="$domain/$label"
@@ -82,6 +71,7 @@ for file in /private/var/log/com.apple.xpc.launchd/launchd.log /private/var/log/
         else other++
     }
     END {printf "lookup misses: media=%d account=%d FairPlay=%d other=%d\n",media,auth,fp,other}'
-    exit 0
+    exit "$failed"
 done
 echo "No readable launchd log"
+exit "$failed"
