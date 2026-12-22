@@ -6102,6 +6102,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
+      if (cls == "AppleKeyStore" && identity::mac() &&
+          (selector == 14 || selector == 10 || selector == 11 || selector == 43)) {
+        const uint32_t uid = proc::cred().euid;
+        if (selector == 14) {
+          if (async || !scalar_out || !inband.empty() || inband_out || ool_out) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          oscal.resize(1);
+          out.ret = aks::mac_system_handle(uid, scalars, oscal[0]);
+          if (!out.ret) method_reply(nullptr, 0, oscal);
+          return true;
+        }
+        if (!scalars.empty() && !aks::mac_handle_allowed(uid, scalars[0])) {
+          out.ret = aks::kReturnNotFound;
+          return true;
+        }
+      }
       if (!g_nodes[cn.node].socket.empty()) {
         // A package's service: its daemon answers (iokit_package.h).
         if (async) { out.ret = kIOReturnUnsupported; return true; }

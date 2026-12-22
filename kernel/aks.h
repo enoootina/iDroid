@@ -45,6 +45,34 @@ constexpr int32_t kReturnPolicyError = static_cast<int32_t>(0xe007c008);
 constexpr int32_t kReturnPolicyInvalid = static_cast<int32_t>(0xe007c009);
 constexpr int32_t kReturnDecodeError = static_cast<int32_t>(0xe007c013);
 
+// macOS get-system ABI (selector 14), based on the interface documented by
+// yzddmr6/onepluspad-2pro-macos, drivers/common/platform/KeyStoreStandIn.cpp.
+// Return a stable handle only for the caller's own user domain. No key material
+// or lock-state change is involved. Keep previously persisted handles intact.
+inline int32_t mac_system_handle(uint32_t uid, const std::vector<uint64_t>& args, uint64_t& result) {
+  if (args.size() > 1) return kReturnBadArgument;
+  const uint64_t raw = args.empty() ? 0 : args[0];
+  const int32_t request = static_cast<int32_t>(raw);
+  if (raw != static_cast<uint32_t>(request) && raw != static_cast<uint64_t>(request))
+    return kReturnBadArgument;
+  if (request == 0 || (request == -3 && uid == 0)) {
+    result = 0;
+    return kReturnSuccess;
+  }
+  if (uid < 500 || uid > INT32_MAX || (request != -3 && request != static_cast<int32_t>(uid)))
+    return kReturnNotFound;
+  result = static_cast<uint64_t>(-static_cast<int64_t>(uid));
+  return kReturnSuccess;
+}
+
+// Check explicit user domains on use too. A handle is an identifier, not
+// authorization. The pre-existing system and session handles are unchanged.
+inline bool mac_handle_allowed(uint32_t uid, uint64_t raw) {
+  const int32_t h = static_cast<int32_t>(raw);
+  if (raw != static_cast<uint32_t>(h) && raw != static_cast<uint64_t>(h)) return false;
+  return h > -500 || (uid <= INT32_MAX && -static_cast<int64_t>(h) == uid);
+}
+
 // Protection class WhenPasscodeSetThisDeviceOnly (key_class_akpu): unavailable without a passcode.
 constexpr uint32_t kKeyClassAkpu = 12;
 

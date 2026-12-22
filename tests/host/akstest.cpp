@@ -79,6 +79,26 @@ int main() {
       0x4b, 0x45, 0x59, 0x5f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0xab, 0xcd,
   };
   set_master_key_for_test(kTestMasterKey);
+  {
+    uint64_t bag = 99;
+    check(mac_system_handle(501, {}, bag) == 0 && bag == 0, "mac system bag");
+    check(mac_system_handle(0, {0xfffffffdU}, bag) == 0 && bag == 0, "mac root default bag");
+    check(mac_system_handle(501, {501}, bag) == 0 && bag == uint64_t(-501), "mac own UID");
+    check(mac_system_handle(501, {uint64_t(-3)}, bag) == 0 && bag == uint64_t(-501), "mac session request");
+    check(mac_system_handle(501, {0xfffffffdU}, bag) == 0 && bag == uint64_t(-501), "mac narrow request");
+    check(mac_system_handle(501, {502}, bag) == kReturnNotFound, "mac deny foreign UID");
+    check(mac_system_handle(499, {499}, bag) == kReturnNotFound, "mac deny service UID");
+    check(mac_system_handle(501, {501, 502}, bag) == kReturnBadArgument, "mac reject extra args");
+    check(mac_system_handle(501, {0x1000001f5ULL}, bag) == kReturnBadArgument, "mac reject high bits");
+    check(mac_handle_allowed(501, uint64_t(-501)) && mac_handle_allowed(501, uint32_t(-501)), "mac own handle");
+    check(!mac_handle_allowed(502, uint64_t(-501)) && !mac_handle_allowed(0, uint32_t(-501)), "mac deny foreign handle");
+    check(!mac_handle_allowed(501, 0x80000000U) && !mac_handle_allowed(501, 0x1fffffe0bULL), "mac malformed handle");
+    check(mac_handle_allowed(501, uint64_t(-2)) && mac_handle_allowed(501, 0), "mac legacy handles");
+    std::vector<uint8_t> key(32, 0x2a), wrapped, plain;
+    check(wrap_key(-501, 6, key.data(), key.size(), wrapped) == 0, "mac user wrap");
+    check(unwrap_key(-502, 6, wrapped.data(), wrapped.size(), plain) != 0, "mac foreign unwrap denied");
+    check(unwrap_key(-501, 6, wrapped.data(), wrapped.size(), plain) == 0 && plain == key, "mac same user round trip");
+  }
 
   // 1. Empty-flag ACL ({"dacl": true}) create -> blob inspection -> encrypt -> decrypt -> delete
   const auto empty_acl = make_dict({{"dacl", der_bool(true)}});
