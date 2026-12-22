@@ -100,6 +100,31 @@ int main() {
     check(unwrap_key(-501, 6, wrapped.data(), wrapped.size(), plain) == 0 && plain == key, "mac same user round trip");
   }
 
+  {
+    MacBags bags{};
+    uint8_t blob[MacBags::kSize] = {};
+    constexpr uint64_t h = uint64_t(-501);
+    check(bags.begin(8, nullptr, 0) == 0, "mac create pending user bag");
+    check(!bags.lookup(1, 9) && bags.bind(9, 501) != 0, "mac staging ownership");
+    check(bags.bind(8, 499) != 0 && bags.bind(8, 501) == 0, "mac publish user bag");
+    check(bags.access(501, h) == kReturnPolicyError, "mac starts closed");
+    check(bags.change(12, 1, 8) == 0 && bags.access(501, h) == 0, "mac open published user bag");
+    check(bags.access(502, h) != 0 && bags.access(501, 1) != 0, "mac deny foreign and staging use");
+    check(bags.record(501, blob), "mac save metadata");
+    check(bags.change(4, 1, 8) == 0 && bags.access(501, h) == 0, "mac drop pending only");
+    check(bags.change(13, h, 8) == 0 && bags.access(501, uint64_t(-2)) != 0, "mac lock also covers alias");
+    check(bags.change(4, h, 8) == 0 && bags.access(501, h) != 0, "mac unload denies use");
+    MacBags restored{};
+    check(restored.begin(9, blob, sizeof blob - 1) != 0, "mac truncated metadata");
+    blob[9] ^= 1;
+    check(restored.begin(9, blob, sizeof blob) != 0, "mac reject modified metadata");
+    blob[9] ^= 1;
+    check(restored.begin(9, blob, sizeof blob) == 0, "mac load saved metadata");
+    check(restored.bind(9, 502) != 0 && restored.bind(9, 501) == 0, "mac UID binding survives reload");
+    check(restored.access(501, h) != 0, "mac restored user bag stays closed");
+    check(restored.change(12, h, 9) == 0 && restored.access(501, h) == 0, "mac reopen after reload");
+  }
+
   // 1. Empty-flag ACL ({"dacl": true}) create -> blob inspection -> encrypt -> decrypt -> delete
   const auto empty_acl = make_dict({{"dacl", der_bool(true)}});
   const auto ed_empty = make_ed_with_acl(empty_acl);

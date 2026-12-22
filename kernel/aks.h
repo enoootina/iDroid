@@ -391,6 +391,99 @@ inline const uint8_t* active_master_key(const uint8_t* explicit_key) {
   return g_master_key_ready ? g_master_key : nullptr;
 }
 
+// macOS user-bag lifecycle. ABI reference: the public selector table in
+// yzddmr6/onepluspad-2pro-macos KeyStoreStandIn.cpp. The serialized record is
+// iDroid-specific metadata, never a password verifier or a hardware credential.
+// Only applekeystored can publish user login/lock transitions. Caller holds the
+// shared lock. Keep these records POD so they survive guest process forks.
+struct MacBags {
+  struct Entry { uint32_t uid; bool registered, open; };
+  Entry users[64];
+  Entry pending;
+  int32_t owner;
+
+  static constexpr size_t kSize = 24;
+  static bool valid(uint32_t uid) { return uid >= 500 && uid <= INT32_MAX; }
+  static bool narrow(uint64_t raw) {
+    return raw == uint32_t(raw) || raw == uint64_t(int64_t(int32_t(raw)));
+  }
+  Entry* find(uint32_t uid) {
+    if (valid(uid)) for (auto& user : users) if (user.uid == uid) return &user;
+    return nullptr;
+  }
+  Entry* lookup(uint64_t raw, int32_t pid) {
+    if (!narrow(raw)) return nullptr;
+    if (raw == 1) return owner == pid && pid > 0 ? &pending : nullptr;
+    const int64_t uid = -int64_t(int32_t(raw));
+    if (uid < 500 || uid > INT32_MAX) return nullptr;
+    Entry* e = find(uint32_t(uid));
+    return e && e->registered ? e : nullptr;
+  }
+  static bool record(uint32_t uid, uint8_t* dst) {
+    const auto* key = active_master_key(nullptr);
+    if (!key || !valid(uid)) return false;
+    uint8_t msg[] = "idroid.macos.userbag.v1:0000";
+    crypto::store_le32(msg + sizeof(msg) - 5, uid);
+    uint8_t tag[32];
+    crypto::hmac_sha256(key, kMasterKeySize, msg, sizeof msg, tag);
+    memcpy(dst, "IDB1", 4);
+    crypto::store_le32(dst + 4, uid);
+    memcpy(dst + 8, tag, 16);
+    crypto::secure_zero(tag, sizeof tag);
+    return true;
+  }
+  int32_t begin(int32_t pid, const uint8_t* blob, size_t n) {
+    if (pid <= 0 || !active_master_key(nullptr)) return kReturnError;
+    uint32_t uid = 0;
+    if (blob) {
+      if (n != kSize) return kReturnBadArgument;
+      uid = crypto::load_le32(blob + 4);
+      uint8_t expected[kSize];
+      if (!record(uid, expected) || !crypto::ct_memeq(blob, expected, kSize)) return kReturnDecodeError;
+    } else if (n) return kReturnBadArgument;
+    pending = {uid, false, false};
+    owner = pid;
+    return 0;
+  }
+  int32_t bind(int32_t pid, uint64_t uid) {
+    if (!owner || pid != owner || uid > INT32_MAX || !valid(uint32_t(uid)) ||
+        (pending.uid && pending.uid != uid)) return kReturnBadArgument;
+    Entry* e = find(uint32_t(uid));
+    if (!e) for (auto& slot : users) if (!slot.uid) { e = &slot; break; }
+    if (!e) return kReturnError;
+    pending.uid = uint32_t(uid);
+    *e = {pending.uid, true, pending.open};
+    return 0;
+  }
+  int32_t change(uint32_t op, uint64_t raw, int32_t pid) {
+    Entry* e = lookup(raw, pid);
+    if (!e) return kReturnNotFound;
+    if (op == 4) {
+      if (e == &pending) { pending = {}; owner = 0; }
+      else { e->registered = false; e->open = false; }
+      return 0;
+    }
+    if (op != 12 && op != 13) return kReturnUnsupported;
+    e->open = op == 12;
+    if (e == &pending && e->uid) {
+      Entry* current = find(e->uid);
+      if (current && current->registered) current->open = e->open;
+    }
+    return 0;
+  }
+  // Old installations may still have -2 records. Preserve the existing
+  // handle for those records and enforce the same per-user lock on both.
+  int32_t access(uint32_t uid, uint64_t raw) {
+    if (!mac_handle_allowed(uid, raw) || raw == 1) return kReturnNotFound;
+    const int32_t h = int32_t(raw);
+    if (h != -2 && h > -500) return 0;
+    Entry* e = find(uid);
+    if (!e) return 0;
+    if (!e->registered) return kReturnNotFound;
+    return e->open ? 0 : kReturnPolicyError;
+  }
+};
+
 // ---- minimal canonical ASN.1 DER reader & writer -------------------------------------------
 
 struct DerView {
