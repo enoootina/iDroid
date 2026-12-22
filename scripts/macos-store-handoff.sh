@@ -9,11 +9,25 @@ if [ "$(uname -s)" != Darwin ] || [ "$(id -u)" = 0 ]; then
     echo 'Use guest macOS Terminal without sudo.'
     exit 1
 fi
-start=$(date -v-3M '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date '+%Y-%m-%d %H:%M:%S')
-echo "Start $start. Try Pages once now if idle. Do not enter credentials."
-sleep 55
-end=$(date '+%Y-%m-%d %H:%M:%S')
-echo "End $end. Reading Store and system events."
+case $# in
+    0)
+        start=$(date '+%Y-%m-%d %H:%M:%S')
+        echo "Start $start. Try Pages once now if idle. Do not enter credentials."
+        sleep 55
+        end=$(date '+%Y-%m-%d %H:%M:%S') ;;
+    3)
+        case "$1$2$3" in *[!0-9:-]*) exit 2 ;; esac
+        start="$1 $2"; end="$1 $3" ;;
+    *) exit 2 ;;
+esac
+echo "Reading $start to $end"
+for job in "gui/$(id -u)/com.apple.commerce" "gui/$(id -u)/com.apple.amsengagementd" system/com.apple.appstored; do
+    if launchctl print "$job" >/dev/null 2>&1; then
+        echo "${job##*/} registered"
+    else
+        echo "${job##*/} not visible"
+    fi
+done
 (
     /usr/bin/log show --start "$start" --end "$end" --timezone local --style ndjson --info 2>/dev/null &
     pid=$!
@@ -48,25 +62,47 @@ BEGIN {
     n=split("appstoreagent appstored amsaccountsd storekitagent commerce nsurlsessiond installd installcoordinationd storedownloadd storeassetd storeaccountd itunesstored launchd dasd mobileactivationd fairplayd",p)
     p[++n]="app store"
     for(i=1;i<=n;i++) known[p[i]]=1
+    cmd="ps -axww -o pid=,comm="
+    while((cmd | getline entry)>0) {
+        sub(/^[[:space:]]+/,"",entry)
+        pid=entry; sub(/[[:space:]].*/,"",pid)
+        sub(/^[0-9]+[[:space:]]+/,"",entry)
+        sub(/^.*\//,"",entry)
+        entry=tolower(entry)
+        if(pid~/^[0-9]+$/ && entry in known) {
+            live[entry]++; current[pid]=entry
+        }
+    }
+    close(cmd)
     m=split("dasd duetactivityscheduler nsurlsessiond installd installcoordinationd appstored storekitagent mobileassetd mobileactivationd fairplayd fairplaydeviceidentityd itunescloudd securityd commerce appstoreagent amsaccountsd",targets)
 }
 /^__done__$/ {done=1; next}
 /^__partial__$/ {partial=1; next}
 /^__failed__$/ {next}
-!/"processImagePath"/ {next}
+!/"(processImagePath|processID|eventMessage)"/ {next}
 {
     rows++
     path=tolower(field($0,"processImagePath"))
     sub(/^.*\//,"",path)
-    if(!(path in known)) next
-    proc=path
+    if(path!="") paths++
+    proc="unknown"
+    if(path in known) {proc=path; viaPath++}
+    else if(match($0,/"processID"[[:space:]]*:[[:space:]]*"?[0-9]+/)) {
+        id=substr($0,RSTART,RLENGTH)
+        sub(/^[^0-9]*/,"",id)
+        ids++
+        if((path=="" || path=="<private>" || path=="<unknown>") && id in current) {
+            proc=current[id]; viaPid++
+        }
+    }
     count[proc]++
     t=substr(field($0,"timestamp"),12,8)
     if(t!~/^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) t="?"
     line=tolower($0)
     page=(line~/com[.]apple[.]iwork[.]pages|(^|[^0-9])(409201541|361309726)([^0-9]|$)|pages[.]app/)
     store=(proc~/appstore|app store|storekit|storedownload|storeasset|commerce|amsaccount/ || line~/appstoreagent|appstored|app store|com[.]apple[.]appstore|storekit|applemediaservices/)
-    if(!store && !page) next
+    if(!store && !page && line!~/amserrordomain|asderrordomain/) next
+    if(page) pages++
     related[proc]++
     msg=line
     sub(/^.*"eventmessage"[[:space:]]*:[[:space:]]*"/,"",msg)
@@ -101,19 +137,22 @@ BEGIN {
         for(i=1;i<=m;i++) if(index(msg,"com.apple." targets[i])) {target=targets[i];break}
         condition=condition " ref=" target
     }
-    if(page || (what!="" && condition!="") || code!="") {
+    if(page || condition~/lookup/ || (what!="" && condition!="") || code!="") {
         rank=page?0:((proc~/^(appstored|nsurlsessiond|installd|installcoordinationd|dasd)$/ || condition~/lookup/)?1:2)
         remember((page?"Pages ":"") proc " " what " " condition code,rank)
     }
 }
 END {
     print "query=" (partial?"partial":(done?"complete":"failed")), "records=" rows+0
-    print "Process: Store context / total"
+    print "path fields=" paths+0,"matched=" viaPath+0,"PID guesses=" viaPid+0,"Pages=" pages+0
+    print "Process: Store context / total ; live now"
     for(i=1;i<=n;i++) {
         q=p[i]
         if(q~/^(appstored|appstoreagent|nsurlsessiond|installd|installcoordinationd|dasd)$/)
-            print q,(related[q]+0) "/" (count[q]+0)
+            print q,(related[q]+0) "/" (count[q]+0),"live=" live[q]+0
     }
+    print "Unknown sender, Store context:",related["unknown"]+0
+    if(!viaPath && !viaPid) print "No sender attribution. Zero counts inconclusive."
     for(r=0;r<3;r++) for(i=1;i<=num;i++){
         k=list[i]
         if(priority[k]==r && shown++<22) print first[k],k,"x" totals[k]
