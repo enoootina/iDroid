@@ -452,6 +452,7 @@ struct MacBags {
     if (!e) for (auto& slot : users) if (!slot.uid) { e = &slot; break; }
     if (!e) return kReturnError;
     pending.uid = uint32_t(uid);
+    pending.registered = true;
     *e = {pending.uid, true, pending.open};
     return 0;
   }
@@ -460,12 +461,17 @@ struct MacBags {
     if (!e) return kReturnNotFound;
     if (op == 4) {
       if (e == &pending) { pending = {}; owner = 0; }
-      else { e->registered = false; e->open = false; }
+      else {
+        if (pending.uid == e->uid) { pending = {}; owner = 0; }
+        e->registered = false;
+        e->open = false;
+      }
       return 0;
     }
     if (op != 12 && op != 13) return kReturnUnsupported;
     e->open = op == 12;
-    if (e == &pending && e->uid) {
+    if (e != &pending && pending.uid == e->uid && pending.registered) pending.open = e->open;
+    if (e == &pending && e->registered && e->uid) {
       Entry* current = find(e->uid);
       if (current && current->registered) current->open = e->open;
     }
@@ -662,6 +668,63 @@ inline void write_dict(std::vector<uint8_t>& out, std::vector<std::vector<uint8_
   std::vector<uint8_t> body;
   for (const auto& e : entries) body.insert(body.end(), e.begin(), e.end());
   write_tlv(out, kTagSet, body.data(), body.size());
+}
+
+// Read-only macOS bag queries. Selector and field names follow the public
+// KeyStoreStandIn interface. UUIDs identify local bags only, never devices.
+// Call under the same lock as bind/change so every field describes one state.
+inline int32_t mac_bag_query(MacBags& bags, uint32_t uid, uint32_t op,
+                             const std::vector<uint64_t>& args, uint32_t capacity,
+                             uint64_t& scalar, std::vector<uint8_t>& data) {
+  data.clear();
+  scalar = 0;
+  const bool state = op == 17 || op == 35;
+  if (!state && op != 7 && op != 23 && op != 40 && op != 160) return kReturnUnsupported;
+  if ((state && args.size() > 1) || (op == 40 && args.size() != 2) ||
+      ((op == 7 || op == 23) && args.size() != 1)) return kReturnBadArgument;
+  const uint64_t raw = args.empty() ? 0 : args[0];
+  if (!MacBags::narrow(raw)) return kReturnBadArgument;
+  const int32_t h = int32_t(raw);
+  int32_t domain = 0;
+  bool open = true;
+  if (h == -2 || h <= -500) {
+    if (!MacBags::valid(uid) || !mac_handle_allowed(uid, raw)) return kReturnNotFound;
+    auto* entry = bags.find(uid);
+    if (!entry || !entry->registered) return kReturnNotFound;
+    domain = -int32_t(uid);
+    open = entry->open;
+  } else if (h != 0 && !(h == -3 && uid == 0)) {
+    // A user-session lock cannot be inferred from the system bag.
+    return kReturnUnsupported;
+  }
+  if (op == 7) {
+    scalar = open ? 4 : 1;
+  } else if (op == 23) {
+    if (capacity < 16) return static_cast<int32_t>(0xe00002db);  // kIOReturnNoSpace
+    const auto* key = active_master_key(nullptr);
+    if (!key) return kReturnError;
+    uint8_t input[] = "idroid.macos.bag-uuid.v1:0000";
+    crypto::store_le32(input + sizeof(input) - 5, uint32_t(domain));
+    uint8_t digest[32];
+    crypto::hmac_sha256(key, kMasterKeySize, input, sizeof input, digest);
+    data.assign(digest, digest + 16);
+    crypto::secure_zero(digest, sizeof digest);
+  } else if (state) {
+    std::vector<std::vector<uint8_t>> fields;
+    auto add = [&](const char* name, int64_t value) {
+      std::vector<uint8_t> v;
+      write_int(v, value);
+      fields.push_back(make_dict_entry(name, v.data(), v.size()));
+    };
+    add("bh", domain);
+    add("ss", 4);
+    add("sls", open ? 0 : 1);
+    for (const char* k : {"sb", "sfa", "sgs", "sas", "sgpe", "srcd", "sms"}) add(k, 0);
+    write_dict(data, fields);
+    if (data.size() > capacity) { data.clear(); return static_cast<int32_t>(0xe00002db); }
+  }
+  // Generation is zero for this non-rotating store. Cache flow has no payload.
+  return kReturnSuccess;
 }
 
 // ---- ACL policy enforcement (no passcode, no biometry) -------------------------------------

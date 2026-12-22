@@ -125,6 +125,47 @@ int main() {
     check(restored.change(12, h, 9) == 0 && restored.access(501, h) == 0, "mac reopen after reload");
   }
 
+  {
+    MacBags users{};
+    uint64_t result = 0;
+    std::vector<uint8_t> data;
+    auto query = [&](uint32_t uid, uint32_t op, std::vector<uint64_t> args, uint32_t cap = 256) {
+      return mac_bag_query(users, uid, op, args, cap, result, data);
+    };
+    auto field = [&](const char* name, int64_t expected) {
+      DerView v{};
+      int64_t actual = 0;
+      return dict_find({data.data(), data.size()}, name, v) && read_int(v, actual) && actual == expected;
+    };
+    const auto alias = uint64_t(-2), user = uint64_t(-501);
+    check(query(501, 7, {alias}) == kReturnNotFound, "unknown bag not reported open");
+    check(users.begin(8, nullptr, 0) == 0 && users.bind(8, 501) == 0, "registered query fixture");
+    check(query(501, 7, {alias}) == 0 && result == 1, "session reports locked");
+    check(query(501, 17, {user}) == 0 && field("bh", -501) && field("sls", 1) &&
+          field("ss", 4) && field("sgpe", 0), "locked state dictionary");
+    const auto locked = data;
+    check(query(501, 35, {alias}) == 0 && data == locked, "extended state follows alias");
+    check(query(501, 35, {user}, 1) != 0 && data.empty(), "short state output");
+    check(query(501, 23, {alias}) == 0 && data.size() == 16, "local UUID size");
+    const auto uuid = data;
+    check(query(501, 23, {uint32_t(-501)}) == 0 && data == uuid, "stable UUID for both handles");
+    check(query(501, 23, {0}) == 0 && data != uuid, "system UUID separate");
+    check(query(501, 23, {user}, 15) != 0 && data.empty(), "short UUID buffer");
+    check(query(502, 23, {user}) == kReturnNotFound && data.empty(), "foreign UUID refused");
+    check(query(501, 40, {user, 0}) == 0 && result == 0, "software generation");
+    check(query(501, 40, {user}) == kReturnBadArgument, "generation input count");
+    check(query(501, 160, {user}) == 0 && data.empty(), "cache query no payload");
+    check(query(501, 160, {uint64_t(-502)}) != 0, "foreign cache denied");
+    check(query(501, 17, {0, 0}) == kReturnBadArgument, "extra state args");
+    check(query(501, 7, {0x1fffffe0bULL}) != 0, "malformed state handle");
+    check(users.change(12, user, 8) == 0 && query(501, 35, {alias}) == 0 && field("sls", 0),
+          "extended state after service transition");
+    check(users.change(13, user, 8) == 0 && users.bind(8, 501) == 0 &&
+          query(501, 7, {user}) == 0 && result == 1, "rebind cannot reopen stale pending state");
+    check(users.change(4, user, 8) == 0 && users.bind(8, 501) != 0 &&
+          query(501, 23, {alias}) != 0, "unload invalidates pending alias");
+  }
+
   // 1. Empty-flag ACL ({"dacl": true}) create -> blob inspection -> encrypt -> decrypt -> delete
   const auto empty_acl = make_dict({{"dacl", der_bool(true)}});
   const auto ed_empty = make_ed_with_acl(empty_acl);

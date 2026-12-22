@@ -6147,18 +6147,31 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (!out.ret) method_reply(obytes.data(), inband_out, oscal);
           return true;
         }
-        if (selector == 7 && scalars.size() == 1 && scalar_out && !async &&
-            (int32_t(scalars[0]) == -2 || int32_t(scalars[0]) <= -500)) {
-          shm::Hold guard(g_mac_bags->lock);
-          auto& bags = g_mac_bags->bags;
-          if (!aks::mac_handle_allowed(uid, scalars[0])) { out.ret = aks::kReturnNotFound; return true; }
-          if (auto* e = bags.find(uid)) {
-            if (!e->registered) { out.ret = aks::kReturnNotFound; return true; }
-            scalar_out = 1;
-            oscal[0] = e->open ? 4 : 1;
-            method_reply(nullptr, 0, oscal);
+        if (selector == 7 || selector == 17 || selector == 35 || selector == 23 ||
+            selector == 40 || selector == 160) {
+          const bool number = selector == 7 || selector == 40;
+          if (async || !inband.empty() || ool_out || (number ? !scalar_out : scalar_out != 0)) {
+            out.ret = kIOReturnBadArgument;
             return true;
           }
+          uint64_t value = 0;
+          {
+            shm::Hold guard(g_mac_bags->lock);
+            out.ret = aks::mac_bag_query(g_mac_bags->bags, uid, selector, scalars, inband_out, value, obytes);
+          }
+          if (out.ret) return true;
+          scalar_out = number ? 1 : 0;
+          if (number) oscal[0] = value;
+          method_reply(obytes.data(), static_cast<uint32_t>(obytes.size()), oscal);
+          return true;
+        }
+        // Unsupported credential changes and FileVault operations must not
+        // fall through to the generic success response of accepting().
+        if (selector == 8 || selector == 9 || selector == 15 || selector == 30 ||
+            selector == 31 || selector == 32 || (selector >= 74 && selector <= 77) ||
+            selector == 84 || selector == 85) {
+          out.ret = kIOReturnUnsupported;
+          return true;
         }
         if (selector == 14) {
           if (async || !scalar_out || !inband.empty() || inband_out || ool_out) {
