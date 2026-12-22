@@ -775,6 +775,8 @@ var macCoreAgents = map[string]bool{
 // crash-loop in the guest even when poked on demand.
 // com.apple.chronod is deliberately absent: it is required by WidgetKit and lives in
 // macCoreAgents above.
+// Leave commerce and amsengagementd available via their original MachServices.
+// These non-core jobs do not need login or periodic triggers.
 var macDisabledAgents = map[string]bool{
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
@@ -809,7 +811,7 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
-	"com.apple.amsengagementd":                               true,
+
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
 	"com.apple.ScreenTimeAgent":                              true,
@@ -833,7 +835,7 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.findmymacmessenger":                           true,
 	"com.apple.ScreenTimeSettingsAgent":                      true,
 	"com.apple.UsageTrackingAgent":                           true,
-	"com.apple.commerce":                                     true,
+
 	"com.apple.synapse.contentlinkingd":                      true,
 	"com.apple.ap.promotedcontentd":                          true,
 	"com.apple.appleseed.seedusaged":                         true,
@@ -869,7 +871,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-account-17\n"
+const macLaunchdPruneVersion = "mac-store-18\n"
 
 // Invoked manually in the guest. Keep raw logs, identifiers and service
 // dictionaries on the device. Visibility alone does not establish sign-in.
@@ -879,7 +881,7 @@ const macAccountCheck = `#!/bin/sh
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 uid=$(id -u) || exit 1
-for name in akd accountsd appleaccountd amsaccountsd cloudd apsd adid securityd secd cdpd; do
+for name in akd accountsd appleaccountd amsaccountsd cloudd apsd adid securityd secd cdpd commerce amsengagementd appstoreagent appstored storeaccountd storedownloadd storeassetd installd; do
     seen=no
     for domain in system "gui/$uid" "user/$uid"; do
         if launchctl print "$domain/com.apple.$name" >/dev/null 2>&1; then

@@ -4453,10 +4453,11 @@ func TestMacKeepsSuhelperd(t *testing.T) {
 // Account compatibility keeps the stock listeners available without claiming
 // successful authentication or changing any device-verification behavior.
 func TestMacAccountServicesOnDemand(t *testing.T) {
-	for _, upgrade := range []bool{false, true} {
+	for _, previous := range []string{"", "mac-15", "mac-account-17"} {
+		upgrade := previous != ""
 		name := "fresh"
 		if upgrade {
-			name = "upgrade-from-mac-15"
+			name = "upgrade-from-" + previous
 		}
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -4476,6 +4477,9 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 				"/System/Library/LaunchAgents/com.apple.cloudd.plist":        "com.apple.cloudd",
 				"/System/Library/LaunchAgents/com.apple.appleaccountd.plist": "com.apple.appleaccountd",
 				"/System/Library/LaunchAgents/com.apple.amsaccountsd.plist":   "com.apple.amsaccountsd",
+				"/System/Library/LaunchAgents/com.apple.commerce.plist":       "com.apple.commerce",
+				"/System/Library/LaunchAgents/com.apple.amsengagementd.plist": "com.apple.amsengagementd",
+				"/System/Library/LaunchAgents/com.apple.appstoreagent.plist":  "com.apple.appstoreagent",
 			}
 			const blocked = "/System/Library/LaunchDaemons/com.apple.fairplayd.plist"
 			jobs[blocked] = map[string]any{"Label": "com.apple.fairplayd"}
@@ -4510,7 +4514,7 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 				if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(stamp, []byte("mac-15\n"), 0o644); err != nil {
+				if err := os.WriteFile(stamp, []byte(previous+"\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			} else if err := writePlist(cache, map[string]any{"LaunchDaemons": jobs}); err != nil {
