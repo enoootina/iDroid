@@ -78,15 +78,55 @@ jobs:
                   dst.writestr(item, data)
           PY
           "$BT/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
-          keytool -genkeypair -keystore "$RUNNER_TEMP/test.jks" -storepass android -keypass android -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=iDroid local test"
-          "$BT/apksigner" sign --ks "$RUNNER_TEMP/test.jks" --ks-pass pass:android --out macos-account-test.apk aligned.apk
-          "$BT/apksigner" verify macos-account-test.apk
+          for name in lib/arm64-v8a/lib{ikernel,fwprep}.so assets/revision.txt; do
+            unzip -p aligned.apk "$name" | cmp - "$name"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-aligned-unsigned
+          path: aligned.apk
+          if-no-files-found: error
+          retention-days: 1
+  sign:
+    needs: [fwprep, keystore]
+    if: github.repository == 'enoootina/iDroid' && github.ref == 'refs/heads/macos-account-compat'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-aligned-unsigned
+      - name: Sign only with the persistent private key
+        env:
+          SIGNING: ${{ secrets.IDROID_MACOS_SIGNING }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$SIGNING" ]]; then
+            echo "::warning::Signing not configured. No installable APK published. Run scripts/setup-macos-signing.sh locally."
+            exit 0
+          fi
+          key="$RUNNER_TEMP/idroid.p12"
+          trap 'rm -f "$key"' EXIT
+          export PASS="${SIGNING%%$'\n'*}"
+          printf '%s' "${SIGNING#*$'\n'}" | base64 --decode > "$key"
+          unset SIGNING
+          BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          cert=$(keytool -exportcert -alias idroid -keystore "$key" -storepass:env PASS | sha256sum | cut -d' ' -f1)
+          "$BT/apksigner" sign --ks "$key" --ks-key-alias idroid --ks-pass env:PASS --key-pass env:PASS --out macos-account-test.apk aligned.apk
+          unset PASS
+          "$BT/apksigner" verify --print-certs macos-account-test.apk | grep -Fx "Signer #1 certificate SHA-256 digest: $cert"
           "$BT/zipalign" -c -P 16 4 macos-account-test.apk
           for name in lib/arm64-v8a/lib{ikernel,fwprep}.so assets/revision.txt; do
-            unzip -p macos-account-test.apk "$name" | cmp - "$name"
+            cmp <(unzip -p aligned.apk "$name") <(unzip -p macos-account-test.apk "$name")
           done
+          test "$(unzip -p macos-account-test.apk assets/revision.txt)" = "$GITHUB_SHA"
+          printf '%s\n' "$cert" > macos-account-test.apk.cert-sha256
           sha256sum macos-account-test.apk > macos-account-test.apk.sha256
+          echo "signed=yes" >> "$GITHUB_OUTPUT"
+        id: signing
       - uses: actions/upload-artifact@v7
+        if: steps.signing.outputs.signed == 'yes'
         with:
           name: macos-account-test
           path: macos-account-test.apk*
