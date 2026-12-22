@@ -25,45 +25,50 @@ for name in commerce amsengagementd; do
         exit 1
     }
 done
-# Probe only unauthenticated HTTPS root paths. A 4xx still establishes HTTP reachability.
-for host in apps.apple.com buy.itunes.apple.com osxapps.itunes.apple.com; do
-    rc=0
-    code=$(curl -q -sI --connect-timeout 4 --max-time 7 -o /dev/null -w '%{http_code}' "https://$host/" 2>/dev/null) || rc=$?
-    case "$code" in [0-9][0-9][0-9]) ;; *) code=unknown ;; esac
-    echo "$host curl=$rc HTTP=$code"
-done
-check_closed
-# Only target jobs in this user's GUI domain. Never kill system jobs or account services.
-for name in appstoreagent appstored; do
-    target="$domain/com.apple.$name"
-    getpid() {
-        launchctl print "$target" 2>/dev/null | awk '$1=="pid" && $2=="=" && $3~/^[0-9]+$/ {print $3;exit}'
+# Use the actual process owner and Apple executable, independent of job labels.
+store_pid() {
+    ps -axww -o uid=,pid=,comm= | awk -v u="$uid" -v n="$1" '
+    $1==u && $2~/^[0-9]+$/ && $2>1 {
+        pid=$2
+        sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "")
+        if ($0 == "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/" n ||
+             $0 == "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Versions/A/Support/" n) {
+            found=pid; count++
+        }
     }
-    old=$(getpid)
-    if [ -z "$old" ]; then echo "$name no active GUI job"; continue; fi
-    owner=$(ps -p "$old" -o uid= 2>/dev/null | awk 'NR==1 {print $1}')
-    if [ "$owner" != "$uid" ]; then echo "$name owner mismatch or unknown, skipped"; continue; fi
-    if ! launchctl kill SIGTERM "$target" 2>/dev/null; then
-        echo "$name termination refused"
-        continue
-    fi
+    END {if(count==1) print found; else if(count>1) print "multiple"}'
+}
+agent=$(store_pid appstoreagent)
+daemon=$(store_pid appstored)
+case "$agent" in ''|multiple) echo "No unique user appstoreagent. No changes."; exit 1 ;; esac
+stop_user_job() {
+    case "$2" in ''|multiple) echo "$1 no unique user process, skipped"; return ;; esac
+    check_closed
+    if [ "$(store_pid "$1")" != "$2" ]; then echo "$1 changed before refresh, skipped"; return; fi
+    if ! kill -TERM "$2" 2>/dev/null; then echo "$1 TERM refused"; return; fi
     for tick in 1 2 3 4 5; do
         sleep 1
-        [ "$(getpid)" = "$old" ] || break
+        if [ "$(store_pid "$1")" != "$2" ]; then return; fi
     done
-    if [ "$(getpid)" = "$old" ]; then
-        echo "$name still active, no forced termination"
-    elif launchctl kickstart "$target" 2>/dev/null; then
-        new=$(getpid)
-        if [ -n "$new" ] && [ "$new" != "$old" ]; then
-            echo "$name restarted"
-        else
-            echo "$name restart unconfirmed"
-        fi
-    else
-        echo "$name waiting for on-demand launch"
-    fi
-done
+    echo "$1 still active, no forced termination"
+}
+stop_user_job appstoreagent "$agent"
+stop_user_job appstored "$daemon"
+# Normal GUI demand restarts the jobs. Only a different, validated PID counts.
 open -a 'App Store'
-sleep 4
-ps -axo comm= | awk -F/ '$NF~/^(appstored|appstoreagent|commerce|App Store|storekitagent)$/ {a[$NF]=1} END {printf "Visible:";for(n in a) printf " %s",n;print ""}'
+for tick in 1 2 3 4 5 6 7 8; do
+    sleep 1
+    now=$(store_pid appstoreagent)
+    other=$(store_pid appstored)
+    if [ -n "$now" ] && [ "$now" != "$agent" ] && [ -n "$other" ]; then break; fi
+done
+report() {
+    case "$2" in ''|multiple) echo "$1 not targeted"; return ;; esac
+    case "$3" in ''|multiple) echo "$1 restart unconfirmed"; return 1 ;; esac
+    if [ "$2" = "$3" ]; then echo "$1 unchanged PID=$2"; return 1; fi
+    echo "$1 restarted PID=$2 -> $3"
+}
+rc=0
+report appstoreagent "$agent" "$now" || rc=1
+report appstored "$daemon" "$other" || rc=1
+exit "$rc"
