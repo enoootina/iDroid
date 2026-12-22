@@ -20,6 +20,10 @@ p.write_text(s)
 for p in Path("app/src").rglob("*.java"):
     s=p.read_text()
     n=re.sub(r'"dev\.idroid\.panel(?="|\.(?:files|logs|privilege|shizuku)\b)', '"dev.idroid.orbit', s)
+    if p.name=='UpdateCheck.java':
+        # Upstream APKs are a different app and must never be offered as Orbit updates.
+        n=n.replace('static void onLaunch(Activity a) {','static void onLaunch(Activity a) { if ("dev.idroid.orbit".equals(a.getPackageName())) return;')
+        n=n.replace('static void check(Context c, Result result) {','static void check(Context c, Result result) { if ("dev.idroid.orbit".equals(c.getPackageName())) { result.done(null, "Install the next signed Orbit APK manually."); return; }')
     if n!=s: p.write_text(n)
 p=Path('scripts/build-apk.sh')
 s=p.read_text().split('# Hardware rendering, where it is built')[0].replace('link --debug-mode','link --custom-package dev.idroid.panel')
@@ -55,5 +59,10 @@ grep -F "package: name='dev.idroid.orbit' versionCode='$VERSION_CODE'" badging.t
 grep -F "launchable-activity: name='dev.idroid.panel." badging.txt
 unzip -p orbit.apk lib/arm64-v8a/libfwprep.so | cmp - build/android/fwprep
 unzip -p orbit.apk lib/arm64-v8a/libikernel.so | cmp - build/android/ikernel
+"$BT/aapt2" dump xmltree orbit.apk --file AndroidManifest.xml > manifest.txt
+for provider in logs files privilege shizuku; do
+  grep -F "dev.idroid.orbit.$provider" manifest.txt >/dev/null
+done
+if grep -F 'dev.idroid.panel.logs' manifest.txt; then exit 1; fi
 cp "$BT/lib/apksigner.jar" .
 sha256sum orbit.apk apksigner.jar

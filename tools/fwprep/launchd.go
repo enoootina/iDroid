@@ -784,11 +784,11 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) { pruneLaunchdDocWith(do
 // Keep only firmware-provided one-shot sign-in starts. Never add a
 // KeepAlive loop to services that cannot run on the host.
 func accountBootJob(label string) bool {
- switch label {
- case "com.apple.accountsd", "com.apple.akd", "com.apple.appleaccountd", "com.apple.amsaccountsd", "com.apple.apsd":
-  return true
- }
- return false
+	switch label {
+	case "com.apple.accountsd", "com.apple.akd", "com.apple.appleaccountd", "com.apple.amsaccountsd", "com.apple.apsd":
+		return true
+	}
+	return false
 }
 
 func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {

@@ -1364,7 +1364,9 @@ func pruneMacLaunchd(root string) error {
 				if macCoreAgents[label] || macCoreAgents[baseLabel] {
 					continue
 				}
-				if !accountBootJob(label) { delete(job, "RunAtLoad") }
+				if !accountBootJob(label) {
+					delete(job, "RunAtLoad")
+				}
 				delete(job, "KeepAlive")
 				delete(job, "LaunchEvents")
 				delete(job, "StartInterval")
@@ -1388,7 +1390,9 @@ func pruneMacLaunchd(root string) error {
 				}
 				continue
 			}
-			if !accountBootJob(label) { delete(job, "RunAtLoad") }
+			if !accountBootJob(label) {
+				delete(job, "RunAtLoad")
+			}
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
 			// Restored account-related system jobs must not introduce periodic
@@ -1535,7 +1539,9 @@ func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabl
 			}
 			continue
 		}
-		if !accountBootJob(label) { delete(job, "RunAtLoad") }
+		if !accountBootJob(label) {
+			delete(job, "RunAtLoad")
+		}
 		delete(job, "KeepAlive")
 		delete(job, "LaunchEvents")
 		delete(job, "StartInterval")

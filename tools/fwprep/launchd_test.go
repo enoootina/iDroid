@@ -261,7 +261,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
 	onDemand := []string{
- "com.apple.amsengagementd", "com.apple.commerce", "com.apple.accountsd",
+		"com.apple.amsengagementd", "com.apple.commerce", "com.apple.accountsd",
 		"com.apple.corespeechd",
 		"com.apple.sirittsd",
 		"com.apple.photoanalysisd", "com.apple.siriactionsd", "com.apple.linkd",
@@ -400,10 +400,10 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	for _, label := range onDemand {
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
 		switch label {
-case "com.apple.accountsd", "com.apple.akd", "com.apple.appleaccountd", "com.apple.amsaccountsd", "com.apple.apsd":
- want["RunAtLoad"] = true
-}
-if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
+		case "com.apple.accountsd", "com.apple.akd", "com.apple.appleaccountd", "com.apple.amsaccountsd", "com.apple.apsd":
+			want["RunAtLoad"] = true
+		}
+		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s job = %#v, want its Mach services only on demand", label, got)
 		}
 	}
@@ -4477,12 +4477,12 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 			}
 			jobs := map[string]any{}
 			want := map[string]string{
- "/System/Library/LaunchAgents/com.apple.akd.plist":"com.apple.akd",
- "/System/Library/LaunchAgents/com.apple.accountsd.plist":"com.apple.accountsd",
- "/System/Library/LaunchAgents/com.apple.ctkd.plist":"com.apple.ctkd",
- "/System/Library/LaunchAgents/com.apple.askpermissiond.plist":"com.apple.askpermissiond",
- "/System/Library/LaunchAgents/com.apple.AskPermissionUI.plist":"com.apple.AskPermissionUI",
- "/System/Library/LaunchDaemons/com.apple.dasd-OSX.plist":"com.apple.dasd",
+				"/System/Library/LaunchAgents/com.apple.akd.plist":          "com.apple.akd",
+				"/System/Library/LaunchAgents/com.apple.accountsd.plist":    "com.apple.accountsd",
+				"/System/Library/LaunchAgents/com.apple.ctkd.plist":         "com.apple.ctkd",
+				"/System/Library/LaunchAgents/com.apple.askpermissiond.plist":"com.apple.askpermissiond",
+				"/System/Library/LaunchAgents/com.apple.AskPermissionUI.plist":"com.apple.AskPermissionUI",
+				"/System/Library/LaunchDaemons/com.apple.dasd-OSX.plist":    "com.apple.dasd",
 
 				"/System/Library/LaunchDaemons/com.apple.apsd.plist":         "com.apple.apsd",
 				"/System/Library/LaunchDaemons/com.apple.cloudd.plist":       "com.apple.cloudd",
@@ -4567,13 +4567,15 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 				}
 				for _, trigger := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"} {
 					if trigger == "RunAtLoad" {
- switch label {
- case "com.apple.accountsd", "com.apple.akd", "com.apple.appleaccountd", "com.apple.amsaccountsd", "com.apple.apsd":
- if job[trigger]!=true { t.Errorf("%s lost firmware startup",label) }
- continue
- }
-}
-if _, present := job[trigger]; present {
+						switch label {
+						case "com.apple.accountsd", "com.apple.akd", "com.apple.appleaccountd", "com.apple.amsaccountsd", "com.apple.apsd":
+							if job[trigger] != true {
+								t.Errorf("%s lost firmware startup", label)
+							}
+							continue
+						}
+					}
+					if _, present := job[trigger]; present {
 						t.Errorf("%s: retained automatic trigger %s", label, trigger)
 					}
 				}
