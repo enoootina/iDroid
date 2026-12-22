@@ -101,6 +101,10 @@ int main() {
   }
 
   {
+    for (auto op : {8, 9, 15, 30, 31, 32, 74, 75, 76, 77, 78, 84, 85})
+      check(mac_requires_credential_backend(op), "mac credential operation must not fall through");
+    for (auto op : {7, 10, 11, 12, 13, 14, 17, 23, 35, 40, 43, 160})
+      check(!mac_requires_credential_backend(op), "mac existing operation stays reachable");
     MacBags bags{};
     uint8_t blob[MacBags::kSize] = {};
     constexpr uint64_t h = uint64_t(-501);

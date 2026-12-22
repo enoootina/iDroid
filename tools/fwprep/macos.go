@@ -5,7 +5,7 @@ package main
 import (
 	"bytes"
 	"crypto/hmac"
-	"crypto/sha256"
+	"crypto/rand"
 	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/binary"
@@ -1692,52 +1692,48 @@ func refreshMacSetuidModes(root string) error {
 	return ensureMacSetuidModes(root)
 }
 
-// macUserMatchesPassword reports whether an OpenDirectory local user plist's
-// SALTED-SHA512-PBKDF2 ShadowHashData matches password.
-func macUserMatchesPassword(userRec map[string]any, password string) bool {
-	var blobs [][]byte
+// Check only a single unambiguous verifier. Unknown formats must never
+// trigger rewriting a user's directory record.
+func macPasswordStatus(userRec map[string]any, password string) (matches, known bool) {
+	var blob []byte
 	switch raw := userRec["ShadowHashData"].(type) {
 	case [][]byte:
-		blobs = raw
+		if len(raw) == 1 {
+			blob = raw[0]
+		}
 	case []any:
-		for _, item := range raw {
-			if b, ok := item.([]byte); ok {
-				blobs = append(blobs, b)
-			}
+		if len(raw) == 1 {
+			blob, _ = raw[0].([]byte)
 		}
 	}
-	for _, blob := range blobs {
-		var shadow map[string]any
-		if _, err := plist.Unmarshal(blob, &shadow); err != nil || shadow == nil {
-			continue
-		}
-		pbkdf, _ := shadow["SALTED-SHA512-PBKDF2"].(map[string]any)
-		if pbkdf == nil {
-			continue
-		}
-		salt, _ := pbkdf["salt"].([]byte)
-		entropy, _ := pbkdf["entropy"].([]byte)
-		iter, ok := plistInt(pbkdf["iterations"])
-		if !ok || iter <= 0 || iter > 1_000_000 || len(salt) == 0 || len(entropy) == 0 || len(entropy) > 256 {
-			continue
-		}
-		got := pbkdf2SHA512([]byte(password), salt, iter, len(entropy))
-		if subtle.ConstantTimeCompare(got, entropy) == 1 {
-			return true
-		}
+	var shadow map[string]any
+	if len(blob) == 0 || len(blob) > 65536 {
+		return false, false
 	}
-	return false
+	if _, err := plist.Unmarshal(blob, &shadow); err != nil {
+		return false, false
+	}
+	pbkdf, _ := shadow["SALTED-SHA512-PBKDF2"].(map[string]any)
+	salt, _ := pbkdf["salt"].([]byte)
+	entropy, _ := pbkdf["entropy"].([]byte)
+	iter, ok := plistInt(pbkdf["iterations"])
+	if !ok || iter <= 0 || iter > 1_000_000 || len(salt) == 0 || len(salt) > 256 || len(entropy) != 128 {
+		return false, false
+	}
+	got := pbkdf2SHA512([]byte(password), salt, iter, len(entropy))
+	return subtle.ConstantTimeCompare(got, entropy) == 1, true
 }
 
-// applyMacLoginHint sets a visible LoginWindow banner (LoginwindowText) and an
-// OpenDirectory password hint for the seeded "darwin" account once per root. It verifies
-// that darwin's password is still "darwin" before touching either file and stamps
-// login-hint.version so changing or clearing the banner later is respected.
+func macUserMatchesPassword(userRec map[string]any, password string) bool {
+	matches, _ := macPasswordStatus(userRec, password)
+	return matches
+}
+
+// Seed once. After a password change retire only the exact generated hints.
 func applyMacLoginHint(root string) error {
 	stampPath := filepath.Join(root, macLoginHintStamp)
-	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLoginHintVersion {
-		return nil
-	}
+	stamp, err := os.ReadFile(stampPath)
+	seeded := err == nil && string(stamp) == macLoginHintVersion
 
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
@@ -1755,7 +1751,11 @@ func applyMacLoginHint(root string) error {
 		return fmt.Errorf("decode darwin.plist: %w", err)
 	}
 
-	if macUserMatchesPassword(userRec, macDefaultPassword) {
+	matches, known := macPasswordStatus(userRec, macDefaultPassword)
+	if !known || (seeded && matches) {
+		return nil
+	}
+	if matches || seeded {
 		lwPath := filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")
 		lwDict := map[string]any{}
 		if rawLW, err := os.ReadFile(lwPath); err != nil {
@@ -1772,8 +1772,14 @@ func applyMacLoginHint(root string) error {
 			}
 		}
 
-		if !plistNonEmptyStringSlice(userRec["hint"]) {
-			userRec["hint"] = []string{macPasswordHint}
+		hint := userRec["hint"]
+		generated := reflect.DeepEqual(hint, []any{macPasswordHint}) || reflect.DeepEqual(hint, []string{macPasswordHint})
+		if (matches && !plistNonEmptyStringSlice(hint)) || (!matches && generated) {
+			if matches {
+				userRec["hint"] = []string{macPasswordHint}
+			} else {
+				delete(userRec, "hint")
+			}
 			b, err := plist.Marshal(userRec, plist.BinaryFormat)
 			if err != nil {
 				return err
@@ -1783,8 +1789,13 @@ func applyMacLoginHint(root string) error {
 			}
 		}
 
-		if _, hasText := lwDict["LoginwindowText"]; !hasText {
-			lwDict["LoginwindowText"] = macPasswordHint
+		banner, hasText := lwDict["LoginwindowText"]
+		if (matches && !hasText) || (!matches && banner == macPasswordHint) {
+			if matches {
+				lwDict["LoginwindowText"] = macPasswordHint
+			} else {
+				delete(lwDict, "LoginwindowText")
+			}
 			if err := os.MkdirAll(filepath.Dir(lwPath), 0o755); err != nil {
 				return err
 			}
@@ -1798,6 +1809,9 @@ func applyMacLoginHint(root string) error {
 		}
 	}
 
+	if seeded {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
 		return err
 	}
@@ -2477,9 +2491,12 @@ func prepareMacOSData(root string) error {
 		}
 	}
 
-	salt := sha256.Sum256([]byte("idroid-macos-darwin-501"))
+	var salt [32]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return fmt.Errorf("generate local account salt: %w", err)
+	}
 	const iterations = 40000
-	entropy := pbkdf2SHA512([]byte("darwin"), salt[:], iterations, 128)
+	entropy := pbkdf2SHA512([]byte(macDefaultPassword), salt[:], iterations, 128)
 	shadowBytes, err := plist.Marshal(map[string]any{
 		"SALTED-SHA512-PBKDF2": map[string]any{
 			"entropy":    entropy,

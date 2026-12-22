@@ -391,6 +391,13 @@ inline const uint8_t* active_master_key(const uint8_t* explicit_key) {
   return g_master_key_ready ? g_master_key : nullptr;
 }
 
+// These selectors require a credential or volume backend. Never acknowledge
+// them via the generic IOKit success fallback, including size probes (78).
+constexpr bool mac_requires_credential_backend(uint32_t op) {
+  return op == 8 || op == 9 || op == 15 || (op >= 30 && op <= 32) ||
+         (op >= 74 && op <= 78) || op == 84 || op == 85;
+}
+
 // macOS user-bag lifecycle. ABI reference: the public selector table in
 // yzddmr6/onepluspad-2pro-macos KeyStoreStandIn.cpp. The serialized record is
 // iDroid-specific metadata, never a password verifier or a hardware credential.

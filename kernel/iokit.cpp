@@ -6101,6 +6101,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         method_reply(so.data(), inband_out, oscal);
         return true;
       }
+      if (cls == "AppleKeyStore" && identity::mac() && aks::mac_requires_credential_backend(selector)) {
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "AppleKeyStore" && identity::mac() && g_mac_bags) {
@@ -6163,14 +6167,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           scalar_out = number ? 1 : 0;
           if (number) oscal[0] = value;
           method_reply(obytes.data(), static_cast<uint32_t>(obytes.size()), oscal);
-          return true;
-        }
-        // Unsupported credential changes and FileVault operations must not
-        // fall through to the generic success response of accepting().
-        if (selector == 8 || selector == 9 || selector == 15 || selector == 30 ||
-            selector == 31 || selector == 32 || (selector >= 74 && selector <= 77) ||
-            selector == 84 || selector == 85) {
-          out.ret = kIOReturnUnsupported;
           return true;
         }
         if (selector == 14) {

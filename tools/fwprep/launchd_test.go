@@ -2883,6 +2883,62 @@ func TestRefreshMacLoginHint(t *testing.T) {
 		}
 	})
 
+	t.Run("password rotation retires generated hints only", func(t *testing.T) {
+		root := mkMacRoot(t)
+		salt := []byte("rotation-salt-01")
+		path := writeDarwinUser(t, root, macDefaultPassword, salt, 1024, false)
+		if err := refreshMacLoginHint(root); err != nil {
+			t.Fatal(err)
+		}
+		read := func(p string) map[string]any {
+			t.Helper()
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rec map[string]any
+			if _, err := plist.Unmarshal(raw, &rec); err != nil {
+				t.Fatal(err)
+			}
+			return rec
+		}
+		user := read(path)
+		writeDarwinUser(t, root, "changed", salt, 1024, false)
+		user["ShadowHashData"] = read(path)["ShadowHashData"]
+		if err := writePlist(path, user); err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshMacLoginHint(root); err != nil {
+			t.Fatal(err)
+		}
+		after := read(path)
+		if _, ok := after["hint"]; ok || !reflect.DeepEqual(after["ShadowHashData"], user["ShadowHashData"]) {
+			t.Fatal("stale hint or modified verifier")
+		}
+		if !macUserMatchesPassword(after, "changed") || macUserMatchesPassword(after, macDefaultPassword) {
+			t.Fatal("incorrect password verification after rotation")
+		}
+		lw := filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")
+		if _, ok := read(lw)["LoginwindowText"]; ok {
+			t.Fatal("stale banner")
+		}
+		writeDarwinUser(t, root, "changed", salt, 1024, true)
+		if err := writePlist(lw, map[string]any{"LoginwindowText": "Personal"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshMacLoginHint(root); err != nil {
+			t.Fatal(err)
+		}
+		if !plistNonEmptyStringSlice(read(path)["hint"]) || read(lw)["LoginwindowText"] != "Personal" {
+			t.Fatal("custom hint or banner removed")
+		}
+		for _, bad := range []any{nil, [][]byte{{1}}, []any{1, 2}} {
+			if match, known := macPasswordStatus(map[string]any{"ShadowHashData": bad}, "changed"); match || known {
+				t.Fatal("accepted malformed verifier")
+			}
+		}
+	})
+
 	// 2. Changed password is left untouched and stamped.
 	t.Run("skips custom password", func(t *testing.T) {
 		root := mkMacRoot(t)
