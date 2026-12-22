@@ -17,6 +17,12 @@ import re
 p=Path('app/AndroidManifest.xml')
 s=p.read_text().replace('dev.idroid.panel','dev.idroid.orbit').replace('android:name=".','android:name="dev.idroid.panel.').replace('android:label="iDroid"','android:label="Orbit"')
 p.write_text(s)
+# Launcher shortcuts use the application ID for the owner and the original
+# Java namespace for the class. Mixing them up opens a different install.
+p=Path("app/res/xml/shortcuts.xml")
+s=p.read_text().replace('android:targetPackage="dev.idroid.panel"', 'android:targetPackage="dev.idroid.orbit"')
+assert 'android:targetClass="dev.idroid.panel.SettingsActivity"' in s
+p.write_text(s)
 for p in Path("app/src").rglob("*.java"):
     s=p.read_text()
     n=re.sub(r'"dev\.idroid\.panel(?="|\.(?:files|logs|privilege|shizuku)\b)', '"dev.idroid.orbit', s)
@@ -64,5 +70,10 @@ for provider in logs files privilege shizuku; do
   grep -F "dev.idroid.orbit.$provider" manifest.txt >/dev/null
 done
 if grep -F 'dev.idroid.panel.logs' manifest.txt; then exit 1; fi
+"$BT/aapt2" dump xmltree orbit.apk --file res/xml/shortcuts.xml > shortcuts.txt
+grep -F 'targetPackage' shortcuts.txt | grep -F '"dev.idroid.orbit"'
+grep -F 'targetClass' shortcuts.txt | grep -F '"dev.idroid.panel.SettingsActivity"'
+grep -F '"dev.idroid.panel.SettingsActivity"' manifest.txt
+if grep -F '"dev.idroid.panel"' shortcuts.txt; then exit 1; fi
 cp "$BT/lib/apksigner.jar" .
 sha256sum orbit.apk apksigner.jar
