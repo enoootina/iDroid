@@ -171,7 +171,7 @@ func TestDNSJob(t *testing.T) {
 // v29 still removed corespeechd and disabled its Mach services. v30 still disabled gamepolicyd.
 // v36 disabled the DeviceConfiguration services. v37 disabled sirittsd (#3461).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", "p1-2-v38\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -261,6 +261,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
 	onDemand := []string{
+ "com.apple.amsengagementd", "com.apple.commerce", "com.apple.accountsd",
 		"com.apple.corespeechd",
 		"com.apple.sirittsd",
 		"com.apple.photoanalysisd", "com.apple.siriactionsd", "com.apple.linkd",
@@ -398,7 +399,11 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	for _, label := range onDemand {
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
-		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
+		switch label {
+case "com.apple.accountsd", "com.apple.akd", "com.apple.appleaccountd", "com.apple.amsaccountsd", "com.apple.apsd":
+ want["RunAtLoad"] = true
+}
+if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s job = %#v, want its Mach services only on demand", label, got)
 		}
 	}
@@ -4453,7 +4458,7 @@ func TestMacKeepsSuhelperd(t *testing.T) {
 // Account compatibility keeps the stock listeners available without claiming
 // successful authentication or changing any device-verification behavior.
 func TestMacAccountServicesOnDemand(t *testing.T) {
-	for _, previous := range []string{"", "mac-15", "mac-account-17", "mac-store-18"} {
+	for _, previous := range []string{"", "mac-15", "mac-account-17", "mac-store-18", "mac-store-19"} {
 		upgrade := previous != ""
 		name := "fresh"
 		if upgrade {
@@ -4472,6 +4477,13 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 			}
 			jobs := map[string]any{}
 			want := map[string]string{
+ "/System/Library/LaunchAgents/com.apple.akd.plist":"com.apple.akd",
+ "/System/Library/LaunchAgents/com.apple.accountsd.plist":"com.apple.accountsd",
+ "/System/Library/LaunchAgents/com.apple.ctkd.plist":"com.apple.ctkd",
+ "/System/Library/LaunchAgents/com.apple.askpermissiond.plist":"com.apple.askpermissiond",
+ "/System/Library/LaunchAgents/com.apple.AskPermissionUI.plist":"com.apple.AskPermissionUI",
+ "/System/Library/LaunchDaemons/com.apple.dasd-OSX.plist":"com.apple.dasd",
+
 				"/System/Library/LaunchDaemons/com.apple.apsd.plist":         "com.apple.apsd",
 				"/System/Library/LaunchDaemons/com.apple.cloudd.plist":       "com.apple.cloudd",
 				"/System/Library/LaunchAgents/com.apple.cloudd.plist":        "com.apple.cloudd",
@@ -4554,7 +4566,14 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 					t.Errorf("%s: MachServices lost: %#v", label, job)
 				}
 				for _, trigger := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"} {
-					if _, present := job[trigger]; present {
+					if trigger == "RunAtLoad" {
+ switch label {
+ case "com.apple.accountsd", "com.apple.akd", "com.apple.appleaccountd", "com.apple.amsaccountsd", "com.apple.apsd":
+ if job[trigger]!=true { t.Errorf("%s lost firmware startup",label) }
+ continue
+ }
+}
+if _, present := job[trigger]; present {
 						t.Errorf("%s: retained automatic trigger %s", label, trigger)
 					}
 				}

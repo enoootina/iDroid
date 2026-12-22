@@ -708,7 +708,7 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.cmio.uvcassistantextension":       true,
 	"com.apple.cmio.videodriverkithostextension": true,
 	"com.apple.CryptoTokenKit.ahp":               true,
-	"com.apple.ctkd":                             true,
+
 	"com.apple.PerfPowerServices":                true,
 	"com.apple.PerfPowerServicesExtended":        true,
 	"com.apple.powerexperienced":                 true,
@@ -717,7 +717,7 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.symptomsd-diag":                   true,
 	"com.apple.spindump":                         true,
 	"com.apple.SubmitDiagInfo":                   true,
-	"com.apple.dasd":                             true,
+
 	"com.apple.coreduetd":                        true,
 	"com.apple.biomed":                           true,
 	"com.apple.ospredictiond":                    true,
@@ -819,8 +819,8 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.photoanalysisd":                               true,
 	"com.apple.mediaanalysisd":                               true,
 	"com.apple.photolibraryd":                                true,
-	"com.apple.askpermissiond":                               true,
-	"com.apple.AskPermissionUI":                              true,
+
+
 	"com.apple.assistant_cdmd":                               true,
 	"com.apple.siriappintentsd":                              true,
 	"com.apple.siriinferenced":                               true,
@@ -852,7 +852,7 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.ManagedSettingsAgent":                         true,
 	"com.apple.cmio.ContinuityCaptureAgent":                  true,
 	"com.apple.CryptoTokenKit.ahp.agent":                     true,
-	"com.apple.ctkd":                                         true,
+
 	"com.apple.GameController.gamecontrolleragentd":          true,
 	"com.apple.spindump_agent":                               true,
 	"com.apple.symptomsd-diag.agent":                         true,
@@ -871,7 +871,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-store-19\n"
+const macLaunchdPruneVersion = "mac-store-20\n"
 
 const macStoreCheck = `#!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -1364,7 +1364,7 @@ func pruneMacLaunchd(root string) error {
 				if macCoreAgents[label] || macCoreAgents[baseLabel] {
 					continue
 				}
-				delete(job, "RunAtLoad")
+				if !accountBootJob(label) { delete(job, "RunAtLoad") }
 				delete(job, "KeepAlive")
 				delete(job, "LaunchEvents")
 				delete(job, "StartInterval")
@@ -1388,12 +1388,12 @@ func pruneMacLaunchd(root string) error {
 				}
 				continue
 			}
-			delete(job, "RunAtLoad")
+			if !accountBootJob(label) { delete(job, "RunAtLoad") }
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
 			// Restored account-related system jobs must not introduce periodic
 			// background activity before a client requests their services.
-			if label == "com.apple.apsd" || label == "com.apple.cloudd" {
+			if accountBootJob(label) || label == "com.apple.cloudd" || label == "com.apple.dasd" || label == "com.apple.ctkd" {
 				delete(job, "StartInterval")
 				delete(job, "StartCalendarInterval")
 			}
@@ -1535,7 +1535,7 @@ func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabl
 			}
 			continue
 		}
-		delete(job, "RunAtLoad")
+		if !accountBootJob(label) { delete(job, "RunAtLoad") }
 		delete(job, "KeepAlive")
 		delete(job, "LaunchEvents")
 		delete(job, "StartInterval")

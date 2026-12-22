@@ -1,0 +1,59 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
+export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
+sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+if [ ! -d "$ANDROID_NDK" ]; then yes | "$sdk" "ndk;29.0.14206865" >/dev/null || test -d "$ANDROID_NDK"; fi
+if [ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ] && [ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
+  yes | "$sdk" 'platforms;android-37.0' >/dev/null || test -f "$ANDROID_HOME/platforms/android-37.0/android.jar"
+fi
+scripts/build.sh
+scripts/build-fwprep.sh android
+# Keep Java and native class paths intact. Give the app and its providers a private namespace.
+python3 - <<'PY'
+from pathlib import Path
+import re
+p=Path('app/AndroidManifest.xml')
+s=p.read_text().replace('dev.idroid.panel','dev.idroid.orbit').replace('android:name=".','android:name="dev.idroid.panel.').replace('android:label="iDroid"','android:label="Orbit"')
+p.write_text(s)
+for p in Path("app/src").rglob("*.java"):
+    s=p.read_text()
+    n=re.sub(r'"dev\.idroid\.panel(?="|\.(?:files|logs|privilege|shizuku)\b)', '"dev.idroid.orbit', s)
+    if n!=s: p.write_text(n)
+p=Path('scripts/build-apk.sh')
+s=p.read_text().split('# Hardware rendering, where it is built')[0].replace('link --debug-mode','link --custom-package dev.idroid.panel')
+assert 'libidroidrelay.so' in s and 'genkeypair' not in s
+Path('scripts/orbit-ui.sh').write_text(s)
+PY
+sh scripts/orbit-ui.sh
+BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+if [ -f aligned.apk ]; then
+  echo '0a6bcdeda95c489224ae1e3b7a287c3b06e77154ac6aa6bc95838ccf900f0057  aligned.apk' | sha256sum -c -
+else
+  curl -fsSL --retry 3 https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk -o aligned.apk
+  echo '0e632a9bbe62bbdfd4267ddd5304713addc631668100523ff44f75895b31c841  aligned.apk' | sha256sum -c -
+  "$BT/apksigner" verify aligned.apk
+fi
+python3 - <<'PY'
+import os,zipfile,pathlib
+with zipfile.ZipFile('aligned.apk') as old,zipfile.ZipFile('build/apk/base.apk') as ui,zipfile.ZipFile('unsigned.apk','w') as dst:
+    for x in ui.infolist():
+        dst.writestr(x,ui.read(x))
+    for x in old.infolist():
+        if not x.filename.startswith(('lib/','assets/')) or x.filename in ui.namelist():continue
+        buf=old.read(x)
+        if x.filename=='lib/arm64-v8a/libfwprep.so':buf=pathlib.Path('build/android/fwprep').read_bytes()
+        if x.filename=='assets/revision.txt':buf=(os.environ['GITHUB_SHA']+'\n').encode()
+        dst.writestr(x,buf)
+    assert len(set(dst.namelist()))==len(dst.namelist())
+PY
+"$BT/zipalign" -P 16 -f 4 unsigned.apk orbit.apk
+"$BT/zipalign" -c -P 16 4 orbit.apk
+"$BT/aapt2" dump badging orbit.apk > badging.txt
+grep -F "package: name='dev.idroid.orbit' versionCode='$VERSION_CODE'" badging.txt
+grep -F "launchable-activity: name='dev.idroid.panel." badging.txt
+unzip -p orbit.apk lib/arm64-v8a/libfwprep.so | cmp - build/android/fwprep
+unzip -p orbit.apk lib/arm64-v8a/libikernel.so | cmp - build/android/ikernel
+cp "$BT/lib/apksigner.jar" .
+sha256sum orbit.apk apksigner.jar

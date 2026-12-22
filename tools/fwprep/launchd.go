@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v38\n"
+const launchdPruneVersion = "p1-2-v39\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -191,7 +191,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ind",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
-	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
 	"com.apple.itunescloudd",
@@ -257,6 +256,8 @@ var launchdDisabledLabels = []string{
 
 // iOS 和 iPadOS 按需启动账户相关服务，手表仍沿用原有的禁用策略。
 var accountServiceLabels = []string{
+	"com.apple.amsengagementd",
+	"com.apple.commerce",
 	"com.apple.cloudd",
 	"com.apple.apsd",
 	"com.apple.appleaccountd",
@@ -405,6 +406,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.linkd",
 	"com.apple.intelligentroutingd",
 	"com.apple.generativeexperiencesd",
+	"com.apple.accountsd",
 	"com.apple.amsaccountsd",
 	"com.apple.appstored",
 	"com.apple.itunesstored",
@@ -779,6 +781,16 @@ func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWith(doc, false, true,
 
 func pruneLaunchdDocFor(doc map[string]any, watch bool) { pruneLaunchdDocWith(doc, watch, true, false) }
 
+// Keep only firmware-provided one-shot sign-in starts. Never add a
+// KeepAlive loop to services that cannot run on the host.
+func accountBootJob(label string) bool {
+ switch label {
+ case "com.apple.accountsd", "com.apple.akd", "com.apple.appleaccountd", "com.apple.amsaccountsd", "com.apple.apsd":
+  return true
+ }
+ return false
+}
+
 func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
@@ -799,7 +811,7 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 				continue
 			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
-			if watch || !launchdStartupLabels[label] {
+			if watch || (!launchdStartupLabels[label] && (tv || !accountBootJob(label))) {
 				delete(job, "RunAtLoad")
 			}
 			delete(job, "KeepAlive")

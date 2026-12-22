@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Orbit compatibility
+on:
+  push:
+    branches: [orbit-account]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fwprep:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Run account migration regression tests
+        working-directory: tools/fwprep
+        run: ./with-apfs.sh test -run '^TestMacAccountServicesOnDemand$' -v .
+      - name: Run firmware preparation tests
+        working-directory: tools/fwprep
+        run: |
+          ./with-apfs.sh vet ./...
+          ./with-apfs.sh test ./...
+  keystore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test AppleKeyStore on host
+        run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/host/akstest.cpp -o /tmp/akstest
+          /tmp/akstest
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51193725653
+          name: macos-aligned-unsigned
+      - run: bash scripts/orbit.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: orbit-unsigned
+          path: |
+            orbit.apk
+            badging.txt
+            apksigner.jar
+          if-no-files-found: error
