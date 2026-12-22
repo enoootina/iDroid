@@ -192,6 +192,16 @@ func macLocalCommand(args []string, input io.Reader) error {
 	if err != nil {
 		return err
 	}
+	// Verify the serialized record before replacing the only copy.
+	var check map[string]any
+	if _, err := plist.Unmarshal(encoded, &check); err != nil || !macUserMatchesPassword(check, string(next)) {
+		return errLocalAccount
+	}
+	testKey, err := localKEK(check, next)
+	if err != nil {
+		return err
+	}
+	clear(testKey)
 	// A single rename publishes both the verifier and the rewrapped key.
 	tmp := ".account-" + rand.Text()
 	f, err := dir.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)

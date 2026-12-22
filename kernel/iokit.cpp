@@ -6102,6 +6102,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       if (cls == "AppleKeyStore" && identity::mac() && aks::mac_requires_credential_backend(selector)) {
+        // Record only the operation number, never credentials, buffers or pointers.
+        if (!said_before(0x414b530000000000ULL | (uint64_t(selector) << 1)))
+          ILOG(kMissing, "AppleKeyStore macOS selector %u unsupported", selector);
         out.ret = kIOReturnUnsupported;
         return true;
       }
