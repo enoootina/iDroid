@@ -71,25 +71,36 @@ function words(x,arr,len,j,out,v) {
     for(i=1;i<=np;i++) if(index(substr(l,1,165),p[i])) {src=p[i];break}
     if(page) note("Pages " src words(l))
     rem=$0
-    while(match(rem,/(AMSErrorDomain|ASDErrorDomain|AMSStatusErrorDomain|ASDServerErrorDomain|AMSServerErrorDomain|NSURLErrorDomain|NSOSStatusErrorDomain|NSCocoaErrorDomain|SKErrorDomain|AKAuthenticationErrorDomain|NSPOSIXErrorDomain|kCFErrorDomainCFNetwork) Code=-?[0-9]+/)) {
+    while(match(rem,/(AMSErrorDomain|ASDErrorDomain|AMSStatusErrorDomain|ASDServerErrorDomain|AMSServerErrorDomain|NSURLErrorDomain|NSOSStatusErrorDomain|NSCocoaErrorDomain|SKErrorDomain|AKAuthenticationErrorDomain|NSPOSIXErrorDomain|kCFErrorDomainCFNetwork)[ ,:]+[Cc]ode[ =:]+-?[0-9]+/)) {
         code=substr(rem,RSTART,RLENGTH)
         rem=substr(rem,RSTART+RLENGTH)
+        sub(/[ ,:]+[Cc]ode[ =:]+/," Code=",code)
         if(code!~/^AMS|^ASD/ && !page && l!~/appstore|app store|storekit|amserrordomain/) continue
         if(match(code,/-?[0-9]+$/) && RLENGTH>7) continue
-        desc=rem
+        # Keep nested error reasons separate.
+        segment=rem
+        sub(/NSUnderlyingError[ :=].*/,"",segment)
+        desc=segment
         sub(/UserInfo=.*|NSUnderlyingError=.*/,"",desc)
         sub(/NSLocalizedDescription=.*/,"",desc)
-        reason=rem
+        if(desc~/^[[:space:][:punct:]]*$/ && match(segment,/NSLocalizedDescription[=:][ ]*/)) {
+            desc=substr(segment,RSTART+RLENGTH)
+            sub(/[,}<].*/,"",desc)
+        }
+        reason=segment
         if(match(reason,/NSLocalizedFailureReason[=:][ ]*/)) {
             reason=substr(reason,RSTART+RLENGTH)
             sub(/[,}<].*/,"",reason)
         } else reason=""
         if(code=="AMSErrorDomain Code=204") {
-            if(tolower(rem)~/tfosamplingpercentage/) reason="TFOSamplingPercentage"
-            else if(tolower(rem)~/sampling|metrics|analytics/) reason="metrics"
-            else if(tolower(rem)~/bag value missing/) reason="missing"
+            if(tolower(segment)~/tfosamplingpercentage/) reason="TFOSamplingPercentage"
+            else if(tolower(segment)~/sampling|metrics|analytics/) reason="metrics"
+            else if(tolower(segment)~/bag value missing/) reason="missing"
         }
-        note(src " " code words(substr(desc,1,125)) " /" words(reason))
+        shortDesc=words(substr(desc,1,125))
+        shortReason=words(reason)
+        if(shortDesc=="" || shortDesc==" null") shortDesc=" [no recognized description]"
+        note(src " " code shortDesc (shortReason==""?"":" /" shortReason))
     }
     if(src!="?" && l~/download|purchase|transaction/ && l~/failed|blocked|denied|waiting|cancelled|timed out/ && l!~/errordomain/) note("flow " src words(l))
 }
