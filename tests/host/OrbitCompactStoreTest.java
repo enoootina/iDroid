@@ -11,10 +11,17 @@ public final class OrbitCompactStoreTest {
         final Map<UUID,KeyPair> keys = new HashMap<>();
         final List<KeyPair> queue = new ArrayList<>();
         int creates, removes;
-        boolean failLoad, failRemove;
+        boolean failLoad, failRemove, failSync;
+        Path competingRecord;
+        public void syncDirectory(Path home) throws Exception {
+            if (failSync) throw new java.io.IOException("Simulated directory sync failure");
+            OrbitCompactStore.Backend.super.syncDirectory(home);
+        }
         KeyPair replace;
         public PublicKey generate(UUID id) throws Exception {
             creates++;
+            if (competingRecord != null)
+                Files.write(competingRecord, new byte[]{9}, StandardOpenOption.CREATE_NEW);
             if (queue.isEmpty()) throw new KeyStoreException();
             KeyPair pair = queue.remove(0);
             assert keys.put(id,pair) == null;
@@ -83,6 +90,21 @@ public final class OrbitCompactStoreTest {
             Files.createSymbolicLink(path,home.resolve("absent"));
             fails(java.io.IOException.class, () -> store.persistent(home,true));
             assert Files.isSymbolicLink(path) && db.creates==1 && db.removes==0;
+            Files.delete(path);
+            db.competingRecord=path;
+            db.queue.add(good);
+            fails(FileAlreadyExistsException.class, () -> store.persistent(home,true));
+            assert Arrays.equals(Files.readAllBytes(path),new byte[]{9});
+            assert db.keys.isEmpty() && db.removes==1;
+            Files.delete(path);
+            db.competingRecord=null;
+            db.failSync=true;
+            db.queue.add(good);
+            fails(java.io.IOException.class, () -> store.persistent(home,true));
+            assert Files.size(path)==52 && db.keys.size()==1 && db.removes==1;
+            db.failSync=false;
+            assert !new OrbitCompactStore(db).persistent(home,true).created;
+            System.out.println("Collision and post-publication sync failure checks passed");
             System.out.println("Record, read-only, missing, changed, damaged and symlink checks passed");
         } finally {
             Files.deleteIfExists(path);

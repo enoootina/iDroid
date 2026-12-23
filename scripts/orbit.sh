@@ -12,9 +12,11 @@ fi
 probe_classes="$(mktemp -d)"
 javac --release 8 -Xlint:-options -d "$probe_classes" app/src/dev/idroid/panel/OrbitP256.java app/src/dev/idroid/panel/OrbitCompactStore.java tests/host/OrbitP256Test.java tests/host/OrbitCompactStoreTest.java tests/host/OrbitRestartTest.java
 java -ea -cp "$probe_classes" dev.idroid.panel.OrbitP256Test
-java -ea -cp "$probe_classes" dev.idroid.panel.OrbitCompactStoreTest
+cc -fPIC -shared -Wall -Wextra -Werror tests/host/orbit_no_link.c -o "$probe_classes/no-link.so"
 (
   set -eu
+  export LD_PRELOAD="$probe_classes/no-link.so"
+  java -ea -cp "$probe_classes" dev.idroid.panel.OrbitCompactStoreTest
   umask 077
   home=$(mktemp -d)
   trap 'rm -rf "$home"' EXIT

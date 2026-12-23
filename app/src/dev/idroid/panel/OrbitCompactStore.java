@@ -22,6 +22,11 @@ final class OrbitCompactStore {
         PublicKey generate(UUID id) throws Exception;
         KeyPair load(UUID id) throws Exception;
         void remove(UUID id, PublicKey expected) throws Exception;
+        default void syncDirectory(Path home) throws Exception {
+            try (FileChannel dir = FileChannel.open(home, StandardOpenOption.READ)) {
+                dir.force(true);
+            }
+        }
     }
 
     static final class Ref {
@@ -99,13 +104,12 @@ final class OrbitCompactStore {
                     if (out.write(data) <= 0) throw new IOException("Stalled write");
                 out.force(true);
             }
-            // Publish without ever replacing a record, even on a writer race.
-            Files.createLink(record, tmp);
+            // Android's untrusted_app policy denies hard links. All Orbit writers
+            // hold the same lock. Move within this directory without REPLACE_EXISTING.
+            Files.move(tmp, record);
             published = true;
-            Files.delete(tmp);
-            try (FileChannel dir = FileChannel.open(home, StandardOpenOption.READ)) {
-                dir.force(true);
-            }
+            // Do not roll back a live key after the record becomes visible.
+            backend.syncDirectory(home);
             return ref;
         } finally {
             if (!published) {

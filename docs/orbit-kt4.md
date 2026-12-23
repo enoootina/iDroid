@@ -38,7 +38,12 @@ The restart fixture runs two enrollment processes and a read-only process
 using disposable software keys in a private temporary directory. Hardware
 behavior on an Android filesystem still requires device verification.
 
- There is no guest API, no
+Orbit 1.35 publishes a synced temporary file with a same-directory move
+under the existing lock. The 1.34 hard link is forbidden by Android
+app policy. CI denies link and linkat for this test. If directory sync
+fails after publication, keep the key and its record together.
+
+There is no guest API, no
 persistent guest handle mapping, and no change to AppleKeyStore selector 43
 or to attestation. Type 4 remains unsupported for guest calls.
 

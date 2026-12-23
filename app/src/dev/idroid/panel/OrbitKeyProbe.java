@@ -97,7 +97,8 @@ final class OrbitKeyProbe {
                 throw new java.security.SignatureException();
             result = ref.created ? "created-verified" : "reopened-verified";
         } catch (Exception | LinkageError failure) {
-            result = "failed-at-" + step;
+            // No exception messages, paths, alias names or public key bytes.
+            result = "failed-at-" + step + " class=" + failure.getClass().getSimpleName();
         }
         return result;
     }

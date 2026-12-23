@@ -28,6 +28,18 @@ final class OrbitStrongBox implements OrbitCompactStore.Backend {
         return store;
     }
 
+    @Override public void syncDirectory(java.nio.file.Path home) throws Exception {
+        java.io.FileDescriptor fd = android.system.Os.open(home.toString(),
+            android.system.OsConstants.O_RDONLY |
+            android.system.OsConstants.O_NOFOLLOW | android.system.OsConstants.O_CLOEXEC, 0);
+        try {
+            if (!android.system.OsConstants.S_ISDIR(android.system.Os.fstat(fd).st_mode))
+                throw new java.io.IOException("Not a directory");
+            android.system.Os.fsync(fd);
+        }
+        finally { android.system.Os.close(fd); }
+    }
+
     @Override public PublicKey generate(UUID id) throws Exception {
         String name = alias(id);
         if (open().containsAlias(name)) throw new KeyStoreException("Alias collision");
