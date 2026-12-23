@@ -170,21 +170,39 @@ class Plist17 {
         if (records[k].at == r.info) return records[k].cause;
       return size_t(0);
     };
+    // Follow explicit links only. Precompute them once and bound all walks.
+    int child[48];
+    bool linked[48]{};
+    for (size_t j = 0; j < nr; ++j) {
+      child[j] = -1;
+      if (!records[j].domain || !records[j].has_code) continue;
+      const auto next = cause_of(records[j]);
+      if (!next) continue;
+      for (size_t k = 0; k < nr; ++k) {
+        if (records[k].at == next && records[k].domain && records[k].has_code) {
+          child[j] = static_cast<int>(k);
+          linked[k] = true;
+          break;
+        }
+      }
+    }
+    for (size_t j = 0; j < nr; ++j) {
+      int pos = static_cast<int>(j);
+      for (size_t step = 0; pos >= 0; ++step) {
+        if (step >= nr) { consumed = 0; return 5; }
+        pos = child[pos];
+      }
+    }
     unsigned total = 0;
     for (size_t j = 0; j < nr; ++j) {
       const auto& r = records[j];
       if (!r.domain || !r.has_code) continue;
-      bool linked = false;
-      for (size_t k = 0; k < nr; ++k)
-        if (records[k].domain && records[k].has_code && cause_of(records[k]) == r.at) linked = true;
-      if (linked) continue;
+      if (linked[j]) continue;
       ++total;
       visit(r.domain,r.code,1u);
-      const auto cause = cause_of(r);
-      if (cause) for (size_t k = 0; k < nr; ++k) {
-        const auto& x = records[k];
-        if (x.at == cause && x.domain && x.has_code) visit(x.domain,x.code,2u);
-      }
+      unsigned level = 2;
+      for (int k = child[j]; k >= 0; k = child[k])
+        visit(records[k].domain,records[k].code,level++);
     }
     return total ? 4 : 1;
   }

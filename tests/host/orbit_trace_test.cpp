@@ -38,6 +38,25 @@ int main() {
     auto n17 = read(nested17);
     assert(n17.primary && n17.plist17 == 4 && n17.code == -7005);
     assert(n17.cause_domain == 8 && n17.cause_code == -1009);
+    // Synthetic diagnostic tuples, including two distinct device statuses.
+    const std::vector<uint8_t> repeat17{98,112,108,105,115,116,49,55,160,82,0,0,0,0,0,0,0,208,61,0,0,0,0,0,0,0,119,78,83,67,111,100,101,0,18,163,228,121,78,83,68,111,109,97,105,110,0,126,65,75,69,114,114,111,114,68,111,109,97,105,110,0,208,82,0,0,0,0,0,0,0,130,26,0,18,163,228,130,37,0,130,47,0};
+    const std::vector<uint8_t> device17{98,112,108,105,115,116,49,55,160,86,0,0,0,0,0,0,0,208,65,0,0,0,0,0,0,0,119,78,83,67,111,100,101,0,24,253,79,255,255,255,255,255,255,121,78,83,68,111,109,97,105,110,0,124,79,116,104,101,114,68,111,109,97,105,110,0,208,86,0,0,0,0,0,0,0,130,26,0,18,92,153,130,43,0,130,53,0};
+    const std::vector<uint8_t> chain17{98,112,108,105,115,116,49,55,208,118,0,0,0,0,0,0,0,119,78,83,67,111,100,101,0,18,163,228,121,78,83,68,111,109,97,105,110,0,126,65,75,69,114,114,111,114,68,111,109,97,105,110,0,127,17,18,78,83,85,110,100,101,114,108,121,105,110,103,69,114,114,111,114,0,208,118,0,0,0,0,0,0,0,130,17,0,18,23,252,130,28,0,130,38,0,130,53,0,208,118,0,0,0,0,0,0,0,130,17,0,18,15,252,130,28,0,130,38,0};
+    const std::vector<uint8_t> filtered17{98,112,108,105,115,116,49,55,160,88,0,0,0,0,0,0,0,208,61,0,0,0,0,0,0,0,119,78,83,67,111,100,101,0,18,163,228,121,78,83,68,111,109,97,105,110,0,126,65,75,69,114,114,111,114,68,111,109,97,105,110,0,208,88,0,0,0,0,0,0,0,130,26,0,24,6,18,15,0,0,0,0,0,130,37,0,130,47,0};
+    const std::vector<uint8_t> different17{98,112,108,105,115,116,49,55,160,114,0,0,0,0,0,0,0,208,61,0,0,0,0,0,0,0,119,78,83,67,111,100,101,0,18,163,228,121,78,83,68,111,109,97,105,110,0,126,65,75,69,114,114,111,114,68,111,109,97,105,110,0,208,114,0,0,0,0,0,0,0,130,26,0,18,163,228,130,37,0,111,17,16,78,0,83,0,85,0,82,0,76,0,69,0,114,0,114,0,111,0,114,0,68,0,111,0,109,0,97,0,105,0,110,0};
+    auto duplicate = read(repeat17);
+    assert(duplicate.code == -7005 && !duplicate.ambiguous && duplicate.used == 1);
+    assert(duplicate.details[0].repeats == 2);
+    auto device = read(device17);
+    assert(device.ambiguous && !device.code && device.used == 2);
+    assert(device.details[0].code == -45059 && device.details[1].code == -26276);
+    auto chain = read(chain17);
+    assert(chain.primary && chain.cause_code == -1001 && chain.used == 3);
+    assert(chain.details[2].level == 3 && chain.details[2].code == -1009);
+    auto safe = read(filtered17);
+    assert(safe.used == 2 && safe.details[0].code == -7005 && !safe.details[1].code);
+    assert(read(different17).ambiguous && read(different17).used == 2);
+    assert(read(mixed17).details[0].code == -7005 && read(mixed17).details[1].code == -7006);
     assert(read(mixed17).ambiguous && !read(mixed17).code);
     assert(read(private17).filtered && !read(private17).code);
     assert(!read(text17).domains && read(text17).plist17 == 1);
@@ -89,7 +108,7 @@ int main() {
     assert(read(wide).code == -7003);
     auto multiple = framed;
     multiple.insert(multiple.end(),framed.begin(),framed.end());
-    assert(read(multiple).ambiguous && !read(multiple).code);
+    assert(!read(multiple).ambiguous && read(multiple).code == -7003 && read(multiple).details[0].repeats == 2);
     framed[15] = 255;
     assert(!read(framed).code);
   }
@@ -191,7 +210,7 @@ int main() {
     assert(hint(64).code == -25308);
     memcpy(bytes.data()+8, &type, 4);
     msg.ndesc = 2;
-    assert(classify().event() == MixedCode && !classify().code);
+    assert(classify().code == -25308 && classify().details[0].repeats == 2);
     msg.descs[0].size = SIZE_MAX;
     assert(!classify().domains && coverage == ReplyPartial);
     msg.descs[0].type = 2;
@@ -210,6 +229,12 @@ int main() {
     assert(!hint(64).code && hint(64).event() == HiddenCode);
     enabled = true;
     program("securityd");
+    output.clear();
+    emit(ErrorDetail, -45059, 65536u | (1u << 17) | (2u << 23));
+    assert(output.find("depth=1 domains=65536 repeats=2 rc=-45059") != std::string::npos);
+    output.clear();
+    emit(ErrorDetail, 0, 8u | (2u << 17) | (1u << 23));
+    assert(output.find("depth=2 domains=8 repeats=1 code=filtered") != std::string::npos);
     output.clear();
     emit(KeyMiss, -25300, 2);
     assert(output.find("op=copy-matching rc=-25300") != std::string::npos);

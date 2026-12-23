@@ -17,6 +17,30 @@ struct ErrorHint {
   int cause_code = 0;
   bool primary = false;
   unsigned plist17 = 0;
+  // Only allowlisted codes cross the IPC lock. Group identical diagnostic
+  // tuples, never infer that two unlisted domains represent the same service.
+  struct Detail { unsigned domain; int code; unsigned level; unsigned repeats; };
+  Detail details[8]{};
+  unsigned used = 0;
+  bool overflow = false;
+  void add(unsigned domain, int value, unsigned level, unsigned repeats = 1) {
+    for (unsigned j = 0; j < used; ++j) {
+      auto& row = details[j];
+      if (row.domain == domain && row.code == value && row.level == level) {
+        row.repeats += repeats;
+        return;
+      }
+    }
+    if (used == 8) { overflow = true; return; }
+    details[used++] = {domain,value,level,repeats};
+  }
+  void include(const ErrorHint& other) {
+    for (unsigned j = 0; j < other.used; ++j) {
+      const auto& d = other.details[j];
+      add(d.domain,d.code,d.level,d.repeats);
+    }
+    overflow |= other.overflow;
+  }
   Event event() const {
     if (ambiguous) return MixedCode;
     if (filtered) return HiddenCode;
@@ -78,7 +102,8 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
   auto accept = [](ErrorHint& h, int64_t value) {
     switch (value) {
       case -50: case -25291: case -25293: case -25300: case -25308:
-      case -26275: case -34018: case -1001: case -1003: case -1004:
+      // Diagnostic statuses reported in upstream iDroid issue #1454.
+      case -45059: case -26276: case -26275: case -34018: case -1001: case -1003: case -1004:
       case -999: case -1000: case -1002: case -1006: case -1007: case -1008:
       case -1011: case -1012: case -1013: case -1015: case -1016: case -1017:
       case -1201: case -1203: case -1204: case -1205: case -1206:
@@ -92,10 +117,14 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
     }
   };
   if (archive) {
-    ErrorHint main{}, nested{}, other{};
+    ErrorHint main{}, nested{}, other{}, records{};
     auto visit = [&](unsigned domain, int64_t value, unsigned depth) {
       auto& record = depth == 1 ? main : depth == 2 ? nested : other;
-      if (record.domains) record.ambiguous = true;
+      ErrorHint safe{};
+      accept(safe,value);
+      records.add(domain,safe.code,depth);
+      if (record.domains && (record.domains != domain || !safe.code ||
+          record.code != safe.code || domain == (1u << 16))) record.ambiguous = true;
       record.domains |= domain;
       accept(record, value);
     };
@@ -124,6 +153,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
         main.cause_domain = nested.domains;
         main.cause_code = nested.filtered ? 0 : nested.code;
       }
+      main.include(records);
       return main;
     }
     // XPC frames can include more than one length-prefixed plist. Limit
@@ -155,6 +185,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
         record.cause_domain = nested.domains;
         record.cause_code = nested.filtered ? 0 : nested.code;
       }
+      record.include(records);
       return record;
     }
   }
@@ -176,6 +207,9 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
     if (type != 0x3000 && type != 0x4000) continue;
     memcpy(&value, bytes+off+4, 8);
     accept(h,value);
+    ErrorHint single{};
+    accept(single,value);
+    h.add(h.domains,single.code,0);
   }
   if ((h.domains & (h.domains - 1)) || (h.filtered && h.code)) h.ambiguous = true;
   if (h.ambiguous || h.filtered) h.code = 0;
@@ -203,7 +237,20 @@ inline ErrorHint message_hint(const char* from, unsigned to, const Message& msg,
       continue;
     }
     if (!h.domains) h = part;
-    else { if (part.plist17 || h.plist17) h.plist17 = 5; h.domains |= part.domains; h.ambiguous = true; h.code = 0; h.primary = false; h.cause_domain = 0; h.cause_code = 0; }
+    else {
+      h.include(part);
+      const bool same = h.code && h.code == part.code && h.domains == part.domains &&
+          h.domains != (1u << 16) && h.primary == part.primary &&
+          h.cause_domain == part.cause_domain && h.cause_code == part.cause_code;
+      if (same) continue;
+      if (part.plist17 || h.plist17) h.plist17 = 5;
+      h.domains |= part.domains;
+      h.ambiguous = true;
+      h.code = 0;
+      h.primary = false;
+      h.cause_domain = 0;
+      h.cause_code = 0;
+    }
   }
   // Never attribute an inline code if a second segment could contradict it.
   return coverage == ReplyPartial ? ErrorHint{} : h;

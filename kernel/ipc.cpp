@@ -4378,6 +4378,15 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         orbit_trace::emit(coverage, 0, account_peer);
       if (!send_err && hint.plist17 && account_event != orbit_trace::Count)
         orbit_trace::emit(orbit_trace::PlistStatus, static_cast<int>(hint.plist17), account_peer);
+      if (!send_err && account_event != orbit_trace::Count) {
+        for (unsigned j = 0; j < hint.used; ++j) {
+          const auto& row = hint.details[j];
+          const auto count = row.repeats > 511 ? 511u : row.repeats;
+          const unsigned meta = row.domain | (row.level << 17) | (count << 23);
+          orbit_trace::emit(orbit_trace::ErrorDetail,row.code,meta);
+        }
+        if (hint.overflow) orbit_trace::emit(orbit_trace::ErrorDetail,0);
+      }
       if (!send_err && hint.primary && account_event != orbit_trace::Count) {
         orbit_trace::emit(orbit_trace::ArchiveRoot, hint.code, hint.domains);
         if (hint.cause_domain)
