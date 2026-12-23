@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "orbit_ref_trace.h"
+#include "orbit_error_hint.h"
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -18,6 +19,28 @@ void logf(const char* fmt, ...) {
 int main() {
   using namespace idroid;
   using namespace idroid::orbit_trace;
+  {
+    std::vector<uint8_t> bytes(64);
+    memcpy(bytes.data(), "NSCode", 7);
+    uint32_t type = 0x3000;
+    int64_t value = -25308;
+    memcpy(bytes.data()+8, &type, 4);
+    memcpy(bytes.data()+12, &value, 8);
+    memcpy(bytes.data()+20, "NSOSStatusErrorDomain", 22);
+    auto hint = [&](size_t n) { return error_hint("akd", peer("Preferences"), bytes.data(), n); };
+    assert(hint(64).domains == 4 && hint(64).code == -25308);
+    for (size_t n = 0; n < 41; ++n) assert(!hint(n).domains);
+    assert(!hint(32769).domains);
+    assert(!error_hint("akd", peer("ctkd"), bytes.data(), 64).domains);
+    assert(!error_hint("Preferences", peer("akd"), bytes.data(), 64).domains);
+    int64_t unrelated = 123456;
+    memcpy(bytes.data()+12, &unrelated, 8);
+    assert(!hint(64).code);
+    memcpy(bytes.data()+12, &value, 8);
+    memcpy(bytes.data()+44, "AKErrorDomain", 14);
+    assert(hint(64).domains == 6 && !hint(64).code);
+    assert(!error_hint(nullptr, 0, nullptr, 0).domains);
+  }
   auto family = [](const char* op) {
     std::vector<uint8_t> body, item, req;
     aks::write_tlv(item, aks::kTagUtf8, reinterpret_cast<const uint8_t*>("o"), 1);

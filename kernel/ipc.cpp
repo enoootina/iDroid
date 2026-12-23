@@ -22,6 +22,7 @@
 #include "lock.h"
 #include "log.h"
 #include "orbit_trace.h"
+#include "orbit_error_hint.h"
 #include "memobj.h"
 #include "proc.h"
 #include "shm.h"
@@ -1087,7 +1088,7 @@ void enqueue(uint32_t id, Msg* m) {
   }
   ILOG(kTrap, "  enqueue id %u -> port %u (recv task %d, hook task %d, in %u sets, queued %u)", m->id, id,
        p.recv_task, p.hook_task, p.nsets, p.count);
-  if (log_on(Log::kTrap)) log_message_strings(m);
+  if (log_on(Log::kTrap) && !orbit_trace::role) log_message_strings(m);
   if (log_on(Log::kLoad)) {
     for (uint32_t i = 0; i < m->ndesc; ++i)
       if ((m->descs[i].type == 0 || m->descs[i].type == 4) && m->descs[i].right == R_RECEIVE)
@@ -1897,7 +1898,7 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
     static constexpr uint8_t kEmptyAux[8] = {};
     if (idroid_guest_write(reinterpret_cast<void*>(aux), kEmptyAux, sizeof kEmptyAux) != 0) return fail();
   }
-  if (log_on(Log::kTrap)) {
+  if (log_on(Log::kTrap) && !orbit_trace::role) {
     char hex[3 * 96 + 1] = {};
     uint32_t nshow = meta.size < 96 ? meta.size : 96;
     for (uint32_t i = 0; i < nshow; ++i) snprintf(hex + 3 * i, 4, "%02x ", out[i]);
@@ -4209,6 +4210,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     uint64_t kdata = 0;
     int32_t kpid = -1;
     unsigned account_peer = 0;
+    orbit_trace::ErrorHint hint{};
     uint64_t send_err = MACH_MSG_SUCCESS;
     uint32_t waited_port = 0, waited_gen = 0;
     while (true) {
@@ -4282,6 +4284,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                   const auto receiver = g->ports[dest_id].recv_task;
                   if (receiver >= 0 && receiver < static_cast<int>(kMaxTasks) && g->tasks[receiver].used)
                     account_peer = orbit_trace::peer(g->tasks[receiver].comm);
+                  hint = orbit_trace::error_hint(orbit_trace::role, account_peer, m->body, m->body_len);
                 }
                 enqueue(dest_id, m);
               } else {
@@ -4338,6 +4341,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         continue;
       }
       deallocs.run();
+      if (hint.domains && !send_err)
+        orbit_trace::emit(orbit_trace::ErrorDomainHint, hint.code, hint.domains);
       if (account_peer || send_err)
         orbit_trace::emit(orbit_trace::Ipc, static_cast<int>(send_err), account_peer);
       if (send_err) return send_err;

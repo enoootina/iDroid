@@ -4,6 +4,8 @@ set -euo pipefail
 umask 077
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
+c++ -std=c++20 -Wall -Wextra -Werror -O2 -Ikernel tests/host/orbit_trace_test.cpp -o "$d/trace"
+"$d/trace"
 mkdir -p "$d"/{ios,pad}/root "$d/ios/root/private/var/Keychains"
 c++ -std=c++20 -Wall -Wextra -Werror -O2 -Ikernel tests/host/ios_aks_restart.cpp -o "$d/boot"
 "$d/boot" write "$d/ios/root" "$d/item"
