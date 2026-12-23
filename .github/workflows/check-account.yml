@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: macOS account preparation tests
+on:
+  push:
+    branches: [check-mac-account-aks]
+permissions:
+  contents: read
+jobs:
+  fwprep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Test migration and on-demand policy
+        working-directory: tools/fwprep
+        run: |
+          gofmt -d macos.go launchd_test.go | head -80
+          ./with-apfs.sh test -v -run '^TestMacAccountServicesOnDemand$' .
+      - name: Vet and test
+        working-directory: tools/fwprep
+        run: |
+          ./with-apfs.sh vet ./...
+          ./with-apfs.sh test ./...
+  kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          g++ -std=c++20 -O1 -Wall -Wextra tests/host/akstest.cpp -o /tmp/akstest
+          /tmp/akstest
+      - run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          if [ ! -d "$ANDROID_NDK" ]; then yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null || test -d "$ANDROID_NDK"; fi
+          scripts/build.sh
