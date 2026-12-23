@@ -68,16 +68,17 @@ final class OrbitCompactStore {
     Ref persistent(Path home, boolean enroll) throws Exception {
         synchronized (gate) {
             Path record = home.resolve("orbit-compact-v1.ref");
+            Path copy = home.resolve("orbit-compact-v1.copy");
             if (!enroll) {
-                Ref ref = read(record);
-                reopen(ref);
-                return ref;
+                Ref old = readIfPresent(record);
+                Ref saved = readIfPresent(copy);
+                if (old == null && saved == null) throw new NoSuchFileException(record.toString());
+                return verified(old, saved);
             }
             try (FileChannel channel = FileChannel.open(home.resolve("orbit-compact-v1.lock"),
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
                     FileLock lock = channel.lock()) {
                 if (!lock.isValid()) throw new IOException("Lock lost");
-                Path copy = home.resolve("orbit-compact-v1.copy");
                 Ref old = readIfPresent(record);
                 Ref saved = readIfPresent(copy);
                 if (old == null && saved == null) {
@@ -90,16 +91,21 @@ final class OrbitCompactStore {
                     publish(home, copy, fresh, false);
                     return fresh;
                 }
-                if (old != null && saved != null && (!old.id.equals(saved.id) ||
-                        !MessageDigest.isEqual(old.compact,saved.compact)))
-                    throw new InvalidKeyException("Conflicting compact records");
-                Ref ref = old != null ? old : saved;
-                reopen(ref);
+                Ref ref = verified(old, saved);
                 if (old == null) publish(home, record, ref, false);
                 if (saved == null) publish(home, copy, ref, false);
                 return ref;
             }
         }
+    }
+
+    private Ref verified(Ref old, Ref saved) throws Exception {
+        if (old != null && saved != null && (!old.id.equals(saved.id) ||
+                !MessageDigest.isEqual(old.compact,saved.compact)))
+            throw new InvalidKeyException("Conflicting compact records");
+        Ref ref = old != null ? old : saved;
+        reopen(ref);
+        return ref;
     }
 
     private static Ref readIfPresent(Path path) throws Exception {

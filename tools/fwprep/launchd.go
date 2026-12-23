@@ -622,6 +622,7 @@ func repairAccountJobs(live, stock map[string]any) bool {
 		"com.apple.accountsd": true, "com.apple.amsaccountsd": true,
 		"com.apple.mobileactivationd": true, "com.apple.securityd": true,
 		"com.apple.mobile.keybagd": true,
+		"com.apple.trustd": true, "com.apple.nsurlsessiond": true,
 		"com.apple.AuthenticationServicesCore.AuthenticationServicesAgent": true,
 	}
 	for _, label := range accountServiceLabels {
@@ -681,7 +682,7 @@ func checkAccountCache(root, path, original string, app bool, raw []byte, live m
 	if err != nil {
 		return err
 	}
-	stamp := filepath.Join(filepath.Dir(path), ".orbit-account-v1")
+	stamp := filepath.Join(filepath.Dir(path), ".orbit-account-v2")
 	key := func(data []byte) string {
 		return fmt.Sprintf("%t %s%s", app, ownJobsStamp(root, st), launchdChecksum(data))
 	}

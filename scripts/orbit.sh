@@ -1,6 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
+if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-native-138 ]]; then GITHUB_RUN_NUMBER=38; fi
 export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
 export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -33,6 +34,12 @@ cc -fPIC -shared -Wall -Wextra -Werror tests/host/orbit_no_link.c -o "$probe_cla
 )
 scripts/build.sh
 scripts/build-fwprep.sh android
+for unit in iokit.cpp ipc.cpp; do
+  ninja -C build/android -t deps > build/android/orbit-deps
+  grep -F "kernel/$unit" build/android/orbit-deps >/dev/null
+done
+grep -F 'kernel/aks.h' build/android/orbit-deps >/dev/null
+sha256sum build/android/ikernel build/android/fwprep
 # Keep Java and native class paths intact. Give the app and its providers a private namespace.
 python3 - <<'PY'
 from pathlib import Path

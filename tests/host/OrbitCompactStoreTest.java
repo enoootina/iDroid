@@ -15,7 +15,9 @@ public final class OrbitCompactStoreTest {
         Path competingRecord;
         public void syncDirectory(Path home) throws Exception {
             if (failSync) throw new java.io.IOException("Simulated directory sync failure");
-            OrbitCompactStore.Backend.super.syncDirectory(home);
+            // Windows FileChannel cannot open directories. Exercise injected
+            // failures there and retain real directory sync on POSIX hosts.
+            if (java.io.File.separatorChar == '/') OrbitCompactStore.Backend.super.syncDirectory(home);
         }
         public boolean hasStoredKey() throws Exception { return !keys.isEmpty(); }
         KeyPair replace;
@@ -88,10 +90,20 @@ public final class OrbitCompactStoreTest {
             fails(InvalidKeyException.class, () -> store.persistent(home,true));
             assert Arrays.equals(Files.readAllBytes(path),written);
             Files.delete(path);
-            Files.createSymbolicLink(path,home.resolve("absent"));
-            fails(java.io.IOException.class, () -> store.persistent(home,true));
-            assert Files.isSymbolicLink(path) && db.creates==1 && db.removes==0;
-            Files.delete(path);
+            boolean linked = false;
+            try {
+                Files.createSymbolicLink(path,home.resolve("absent"));
+                linked = true;
+            } catch (FileSystemException e) {
+                if (java.io.File.separatorChar == '/') throw e;
+                System.out.println("Skipped symlink check: Windows cannot create link");
+            }
+            if (linked) {
+                fails(java.io.IOException.class, () -> store.persistent(home,true));
+                assert Files.isSymbolicLink(path) && db.creates==1 && db.removes==0;
+                Files.delete(path);
+                System.out.println("Symlink check passed");
+            }
             Files.delete(home.resolve("orbit-compact-v1.copy"));
             db.competingRecord=path;
             db.queue.add(good);
@@ -107,7 +119,7 @@ public final class OrbitCompactStoreTest {
             db.failSync=false;
             assert !new OrbitCompactStore(db).persistent(home,true).created;
             System.out.println("Collision and post-publication sync failure checks passed");
-            System.out.println("Record, read-only, missing, changed, damaged and symlink checks passed");
+            System.out.println("Record, read-only, missing, changed and damaged checks passed");
         } finally {
             Files.deleteIfExists(path);
             Files.deleteIfExists(home.resolve("orbit-compact-v1.copy"));
@@ -159,6 +171,44 @@ public final class OrbitCompactStoreTest {
         }
     }
 
+    private static void readOnly(KeyPair good) throws Exception {
+        Path home = Files.createTempDirectory("orbit-readonly");
+        Path primary = home.resolve("orbit-compact-v1.ref");
+        Path backup = home.resolve("orbit-compact-v1.copy");
+        TestStore db = new TestStore();
+        UUID id = UUID.randomUUID();
+        db.keys.put(id, good);
+        OrbitCompactStore store = new OrbitCompactStore(db);
+        byte[] point = OrbitP256.compactPublicKey(good.getPublic());
+        byte[] record = java.nio.ByteBuffer.allocate(52).putInt(0x4f434b01)
+            .putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits())
+            .put(point).array();
+        try {
+            Files.write(primary, record);
+            assert Arrays.equals(point, store.persistent(home,false).publicBytes());
+            assert Files.notExists(backup);
+            byte[] changed = record.clone();
+            changed[4] ^= 1;
+            Files.write(backup, changed);
+            fails(InvalidKeyException.class, () -> store.persistent(home,false));
+            Files.write(backup, new byte[1]);
+            fails(java.io.IOException.class, () -> store.persistent(home,false));
+            Files.write(backup, record);
+            Files.delete(primary);
+            assert Arrays.equals(point, store.persistent(home,false).publicBytes());
+            assert Files.notExists(primary);
+            db.keys.clear();
+            fails(InvalidKeyException.class, () -> store.persistent(home,false));
+            assert db.creates==0 && db.removes==0;
+            assert Arrays.equals(record, Files.readAllBytes(backup));
+            System.out.println("Read-only continuity checks passed");
+        } finally {
+            Files.deleteIfExists(primary);
+            Files.deleteIfExists(backup);
+            Files.delete(home);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         KeyPairGenerator gen = KeyPairGenerator.getInstance("EC");
         gen.initialize(new ECGenParameterSpec("secp256r1"));
@@ -176,6 +226,7 @@ public final class OrbitCompactStoreTest {
         OrbitCompactStore store = new OrbitCompactStore(db);
         UUID keep = UUID.randomUUID();
         db.keys.put(keep, other);
+        readOnly(good);
         continuity(good,other);
         checkRecord(good, other);
         db.queue.add(high);
