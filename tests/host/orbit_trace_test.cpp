@@ -74,6 +74,16 @@ int main() {
   assert(output.find("stage=rx") != std::string::npos && output.find("stage=tx") != std::string::npos);
   transfer_event(3, true, 0, false);
   assert(output.size() == size);
+  output.clear();
+  transfer_event(3, false, 0, false);
+  transfer_event(3, false, 0, false);
+  transfer_event(3, true, 0, false);
+  assert(output.find("stage=tx method=1 rc=0") != std::string::npos);
+  assert(output.find("stage=rx method=1 rc=0") != std::string::npos);
+  assert(output.find("stage=tx") == output.rfind("stage=tx"));
+  assert(active(3) == first);
+  for (int i = 0; i < 32; ++i) emit(RefType, -536870201, 4);
+  assert(output.find("stage=ref-type-limit method=4") != std::string::npos);
   transfer_event(3, true, 54, false);
   assert(output.find("rc=54") != std::string::npos);
   assert(forget(3) == first && !active(3));

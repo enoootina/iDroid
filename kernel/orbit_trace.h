@@ -23,14 +23,16 @@ inline void emit(Event event, int code, unsigned method = 0) {
     auto& slot = budgets[event == Ipc && method && method <= 20 ? Count * 2 + (method - 1) * 2 + (code != 0) : event * 2 + (code != 0)];
     const uint64_t window = static_cast<uint64_t>(ts.tv_sec / 15) << 8;
     auto old = slot.load(std::memory_order_relaxed);
-    // Record the first dropped IPC event once per bucket without its payload.
-    while (old < window + (event == Ipc ? 9 : 8)) {
+    // Record the first dropped event once per bucket without its payload.
+    const bool mark = event == Ipc || event == RefType || event == Rx || event == Tx;
+    while (old < window + (mark ? 9 : 8)) {
       auto next = old < window ? window + 1 : old + 1;
       if (!slot.compare_exchange_weak(old, next, std::memory_order_relaxed)) continue;
       if (next == window + 9) {
-        logf("OrbitIOS t=%lld.%03ld role=%s stage=ipc-limit method=%u rc=%d",
+        const char* label = event == Ipc ? "ipc" : event == RefType ? "ref-type" : event == Rx ? "rx" : "tx";
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=%s-limit method=%u rc=%d",
              static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
-             role, method, code);
+             role, label, method, code);
         break;
       }
       constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type"};
@@ -59,6 +61,8 @@ inline void program(const char* base) {
 
 // No socket addresses or file descriptors are emitted. A process-local
 // ordinal relates initial non-blocking connect to subsequent data or errors.
+// Upper bit is private to the tracer. Keep detach's original ticket/flags layout.
+constexpr unsigned last_rx = 1u << 31;
 inline std::atomic<unsigned> sockets[1024]{};
 inline std::atomic<unsigned> sequence{0};
 inline unsigned begin(int fd) {
@@ -68,10 +72,10 @@ inline unsigned begin(int fd) {
   return id;
 }
 inline unsigned active(int fd) {
-  return role && static_cast<unsigned>(fd) < 1024 ? sockets[fd].load(std::memory_order_relaxed) >> 3 : 0;
+  return role && static_cast<unsigned>(fd) < 1024 ? (sockets[fd].load(std::memory_order_relaxed) & ~last_rx) >> 3 : 0;
 }
 inline unsigned detach(int fd) {
-  return role && static_cast<unsigned>(fd) < 1024 ? sockets[fd].exchange(0, std::memory_order_relaxed) : 0;
+  return role && static_cast<unsigned>(fd) < 1024 ? (sockets[fd].exchange(0, std::memory_order_relaxed) & ~last_rx) : 0;
 }
 inline unsigned forget(int fd) { return detach(fd) >> 3; }
 inline void transfer_event(int fd, bool read, int code, bool empty) {
@@ -79,9 +83,18 @@ inline void transfer_event(int fd, bool read, int code, bool empty) {
   auto kind = read ? (!code && empty ? End : Rx) : Tx;
   const unsigned bit = kind == End ? 4 : read ? 2 : 1;
   auto state = sockets[fd].load(std::memory_order_relaxed);
-  if (!(state >> 3)) return;
-  if (!code && ((state & bit) || !sockets[fd].compare_exchange_strong(state, state | bit))) return;
-  emit(kind, code, state >> 3);
+  const unsigned ticket = (state & ~last_rx) >> 3;
+  if (!ticket) return;
+  if (!code) {
+    // Only akd needs direction changes on reused connections. A change
+    // indicates traffic, never a request boundary or authentication result.
+    const bool track = kind != End && !strcmp(role, "akd");
+    if ((state & bit) && (!track || bool(state & last_rx) == read)) return;
+    unsigned next = state | bit;
+    if (track) next = read ? next | last_rx : next & ~last_rx;
+    if (!sockets[fd].compare_exchange_strong(state, next, std::memory_order_relaxed)) return;
+  }
+  emit(kind, code, ticket);
 }
 inline unsigned peer(const char* comm) {
   constexpr const char* names[] = {"launchd","akd","adid","accountsd","appleaccountd",
