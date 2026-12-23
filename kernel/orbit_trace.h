@@ -11,7 +11,7 @@ namespace idroid::orbit_trace {
 // key data, file names, network peers, identifiers or request parameters.
 inline bool enabled = false;
 inline const char* role = nullptr;
-enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, Count };
+enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, ReplyInline, ReplyExternal, ReplyPartial, Count };
 inline std::atomic<uint64_t> budgets[Count * 2 + 40]{};
 
 inline void emit(Event event, int code, unsigned method = 0) {
@@ -25,17 +25,29 @@ inline void emit(Event event, int code, unsigned method = 0) {
     auto old = slot.load(std::memory_order_relaxed);
     // Record the first dropped event once per bucket without its payload.
     const bool mark = event == Ipc || event == RefType || event == Rx || event == Tx;
-    while (old < window + (mark ? 9 : 8)) {
+    // Short bursts at sign-in exhaust the normal budget before the UI reply.
+    const bool burst = (role && (!strcmp(role, "akd") || !strcmp(role, "ctkd"))) &&
+        (event == Tx || event == Rx || event == RefType || event == RefCreate || event == AKS ||
+         (event == Ipc && (method == 2 || method == 13 || method == 17)));
+    const unsigned limit = burst || event >= ErrorDomainHint ? 32 : 8;
+    while (old < window + limit + unsigned(mark)) {
       auto next = old < window ? window + 1 : old + 1;
       if (!slot.compare_exchange_weak(old, next, std::memory_order_relaxed)) continue;
-      if (next == window + 9) {
+      if (next == window + limit + 1) {
         const char* label = event == Ipc ? "ipc" : event == RefType ? "ref-type" : event == Rx ? "rx" : "tx";
         logf("OrbitIOS t=%lld.%03ld role=%s stage=%s-limit method=%u rc=%d",
              static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
              role, label, method, code);
         break;
       }
-      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous"};
+      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","reply-inline","reply-external","reply-partial"};
+      static_assert(sizeof(names) / sizeof(*names) == Count);
+      if (event >= ReplyInline) {
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=%s peer=%u",
+             static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
+             role, names[event], method);
+        break;
+      }
       if (event == MissingCode || event == HiddenCode || event == MixedCode) {
         logf("OrbitIOS t=%lld.%03ld role=%s stage=%s domains=%u",
              static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),

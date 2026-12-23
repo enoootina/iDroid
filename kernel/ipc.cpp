@@ -4211,6 +4211,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     int32_t kpid = -1;
     unsigned account_peer = 0;
     orbit_trace::ErrorHint hint{};
+    auto coverage = orbit_trace::Count;
     uint64_t send_err = MACH_MSG_SUCCESS;
     uint32_t waited_port = 0, waited_gen = 0;
     while (true) {
@@ -4284,7 +4285,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                   const auto receiver = g->ports[dest_id].recv_task;
                   if (receiver >= 0 && receiver < static_cast<int>(kMaxTasks) && g->tasks[receiver].used)
                     account_peer = orbit_trace::peer(g->tasks[receiver].comm);
-                  hint = orbit_trace::error_hint(orbit_trace::role, account_peer, m->body, m->body_len);
+                  hint = orbit_trace::message_hint(orbit_trace::role, account_peer, *m, coverage);
                 }
                 enqueue(dest_id, m);
               } else {
@@ -4341,6 +4342,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         continue;
       }
       deallocs.run();
+      if (coverage != orbit_trace::Count && !send_err)
+        orbit_trace::emit(coverage, 0, account_peer);
       if (hint.domains && !send_err)
         orbit_trace::emit(hint.event(), hint.code, hint.domains);
       if (account_peer || send_err)

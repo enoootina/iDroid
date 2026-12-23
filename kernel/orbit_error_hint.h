@@ -4,8 +4,8 @@
 #include <string_view>
 
 namespace idroid::orbit_trace {
-// A hint about an inline message, never proof of a server response. Ignore
-// out-of-line data. Never retain a body pointer or print strings/unknown codes.
+// A local hint only. Use bounded copies already owned by IPC, never guest
+// addresses. Never retain a body pointer or print strings/unknown codes.
 struct ErrorHint {
   unsigned domains = 0;
   int code = 0;
@@ -23,11 +23,14 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
   if (!((!strcmp(from, "akd") && (to == peer("Preferences") || to == peer("accountsd") || to == peer("appleaccountd"))) ||
         (!strcmp(from, "ctkd") && to == peer("akd")) ||
         (!strcmp(from, "securityd") && to == peer("akd")) ||
-        (!strcmp(from, "adid") && to == peer("akd")))) return h;
+        (!strcmp(from, "adid") && to == peer("akd")) ||
+        (!strcmp(from, "cdpd") && to == peer("akd")) ||
+        (!strcmp(from, "mobileactivationd") && to == peer("cdpd")))) return h;
   const std::string_view body(reinterpret_cast<const char*>(bytes), len);
   constexpr std::string_view domains[] = {"AKAuthenticationErrorDomain", "AKErrorDomain",
       "NSOSStatusErrorDomain", "NSURLErrorDomain", "TKErrorDomain", "NSCocoaErrorDomain",
-      "AAErrorDomain", "ACErrorDomain", "AKAppleIDAuthenticationErrorDomain"};
+      "AAErrorDomain", "ACErrorDomain", "AKAppleIDAuthenticationErrorDomain",
+      "CDPErrorDomain", "MobileActivationErrorDomain", "NSPOSIXErrorDomain"};
   unsigned bit = 1;
   for (auto domain : domains) {
     if (body.find(domain) != std::string_view::npos) h.domains |= bit;
@@ -61,6 +64,32 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
   }
   if ((h.domains & (h.domains - 1)) || (h.filtered && h.code)) h.ambiguous = true;
   if (h.ambiguous || h.filtered) h.code = 0;
+  return h;
+}
+// Do not associate a code in one segment with a domain in another.
+template<class Message>
+inline ErrorHint message_hint(const char* from, unsigned to, const Message& msg, Event& coverage) {
+  coverage = Count;
+  ErrorHint h = error_hint(from, to, msg.body, msg.body_len);
+  if (!from || !((!strcmp(from, "akd") && to == peer("Preferences")) ||
+                 (!strcmp(from, "ctkd") && to == peer("akd")) ||
+                 (!strcmp(from, "cdpd") && to == peer("akd")) ||
+                 (!strcmp(from, "mobileactivationd") && to == peer("cdpd")))) return h;
+  size_t left = 32768;
+  coverage = msg.body_len > left || msg.ndesc > 8 ? ReplyPartial : ReplyInline;
+  if (coverage == ReplyPartial) return h;
+  left -= msg.body_len;
+  for (uint32_t i = 0; i < msg.ndesc; ++i) {
+    const auto& d = msg.descs[i];
+    if ((d.type != 1 && d.type != 3) || !d.size) continue;
+    if (!d.data || d.size > left) { coverage = ReplyPartial; break; }
+    coverage = ReplyExternal;
+    left -= d.size;
+    auto part = error_hint(from, to, d.data, d.size);
+    if (!part.domains) continue;
+    if (!h.domains) h = part;
+    else { h.domains |= part.domains; h.ambiguous = true; h.code = 0; }
+  }
   return h;
 }
 }  // namespace idroid::orbit_trace
