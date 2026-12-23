@@ -36,7 +36,7 @@ final class OrbitKeyProbe {
             new Thread(() -> {
                 String result;
                 try {
-                    result = check(app);
+                    result = check(app, true);
                 } catch (Exception | LinkageError failure) {
                     result = "unavailable";
                 }
@@ -50,22 +50,32 @@ final class OrbitKeyProbe {
     }
 
     static String run(Context c) {
-        return "Android P-256 local continuity only\n" + status + "\n";
+        // A reattached panel did not start a new guest. Never turn a later
+        // read in the same process into evidence of a second guest boot.
+        String boot = status;
+        String read;
+        try {
+            read = "pending".equals(boot) ? "busy" : check(c, false);
+        } catch (Exception | LinkageError failure) {
+            read = "unavailable";
+        }
+        return "Android P-256 local continuity only\n[guest-start]\n" + boot
+            + "\n[export-read-only]\n" + read + "\n";
     }
 
     private static final Object workerLock = new Object();
-    private static String check(Context c) throws Exception {
-        synchronized (workerLock) { return checkLocked(c); }
+    private static String check(Context c, boolean enroll) throws Exception {
+        synchronized (workerLock) { return checkLocked(c, enroll); }
     }
 
-    private static String checkLocked(Context c) throws Exception {
+    private static String checkLocked(Context c, boolean enroll) throws Exception {
         boolean strong = Build.VERSION.SDK_INT >= 28 &&
             c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE);
-        String normal = test(c, false);
-        return "default=" + normal + "\nstrongbox=" + (strong ? test(c, true) : "not-advertised");
+        String normal = test(c, false, enroll);
+        return "default=" + normal + "\nstrongbox=" + (strong ? test(c, true, enroll) : "not-advertised");
     }
 
-    private static String test(Context c, boolean strong) {
+    private static String test(Context c, boolean strong, boolean enroll) {
         String alias = "orbit.selftest.v1." + (strong ? "strong" : "default");
         String step = "open";
         try {
@@ -76,6 +86,7 @@ final class OrbitKeyProbe {
             boolean pinned = Files.exists(marker.toPath());
             if (!pinned && !Files.notExists(marker.toPath())) return "marker-inaccessible";
             if (!exists && pinned) return "key-missing-preserved";
+            if (!pinned && !enroll) return exists ? "marker-missing" : "not-enrolled";
             if (!exists) {
                 step = "generate";
                 KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(alias,
