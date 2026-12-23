@@ -4855,14 +4855,15 @@ uint32_t net_guest_ifindex_to_host(uint32_t gif) { return guest_ifindex_to_host(
 uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(hif); }
 
 void net_fd_closed(int fd) {
-  if (unsigned ticket = orbit_trace::forget(fd)) {
+  if (unsigned state = orbit_trace::detach(fd); state >> 3) {
+    const unsigned ticket = state >> 3;
     const int saved = errno;
     tcp_info t{};
     socklen_t len = sizeof t;
     // Read-only, unlike a second SO_ERROR which consumes a pending error.
     if (!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &t, &len)) {
-      if (t.tcpi_data_segs_out) orbit_trace::emit(orbit_trace::Tx, 0, ticket);
-      if (t.tcpi_data_segs_in) orbit_trace::emit(orbit_trace::Rx, 0, ticket);
+      if (!(state & 1) && t.tcpi_data_segs_out) orbit_trace::emit(orbit_trace::Tx, 0, ticket);
+      if (!(state & 2) && t.tcpi_data_segs_in) orbit_trace::emit(orbit_trace::Rx, 0, ticket);
       orbit_trace::emit(orbit_trace::TcpClose, 0, ticket);
     }
     errno = saved;

@@ -51,7 +51,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
-#include "orbit_trace.h"
+#include "orbit_ref_trace.h"
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
@@ -6631,6 +6631,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
         // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.
         if (async) {
+          orbit_trace::emit(orbit_trace::RefAsync, aks::kReturnUnsupported);
           out.ret = kIOReturnUnsupported;
           return true;
         }
@@ -6641,6 +6642,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::vector<uint8_t> resp;
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
+        if (r == aks::kReturnUnsupported && orbit_trace::role)
+          orbit_trace::emit(orbit_trace::unsupported_family({reinterpret_cast<const uint8_t*>(inband.data()), inband.size()}), r);
         if (r) {
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;

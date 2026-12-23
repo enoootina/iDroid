@@ -11,7 +11,7 @@ namespace idroid::orbit_trace {
 // key data, file names, network peers, identifiers or request parameters.
 inline bool enabled = false;
 inline const char* role = nullptr;
-enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, Count };
+enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, Count };
 inline std::atomic<uint64_t> budgets[Count * 2 + 20]{};
 
 inline void emit(Event event, int code, unsigned method = 0) {
@@ -26,7 +26,7 @@ inline void emit(Event event, int code, unsigned method = 0) {
     while (old < window + 8) {
       auto next = old < window ? window + 1 : old + 1;
       if (!slot.compare_exchange_weak(old, next, std::memory_order_relaxed)) continue;
-      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error"};
+      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure"};
       logf("OrbitIOS t=%lld.%03ld role=%s stage=%s method=%u rc=%d",
            static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
            role, names[event], method, code);
@@ -63,9 +63,10 @@ inline unsigned begin(int fd) {
 inline unsigned active(int fd) {
   return role && static_cast<unsigned>(fd) < 1024 ? sockets[fd].load(std::memory_order_relaxed) >> 3 : 0;
 }
-inline unsigned forget(int fd) {
-  return role && static_cast<unsigned>(fd) < 1024 ? sockets[fd].exchange(0, std::memory_order_relaxed) >> 3 : 0;
+inline unsigned detach(int fd) {
+  return role && static_cast<unsigned>(fd) < 1024 ? sockets[fd].exchange(0, std::memory_order_relaxed) : 0;
 }
+inline unsigned forget(int fd) { return detach(fd) >> 3; }
 inline void transfer_event(int fd, bool read, int code, bool empty) {
   if (!active(fd) || code == 35 || code == 4) return; // Darwin EAGAIN/EINTR
   auto kind = read ? (!code && empty ? End : Rx) : Tx;

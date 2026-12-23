@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "orbit_trace.h"
+#include "orbit_ref_trace.h"
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -18,6 +18,16 @@ void logf(const char* fmt, ...) {
 int main() {
   using namespace idroid;
   using namespace idroid::orbit_trace;
+  auto family = [](const char* op) {
+    std::vector<uint8_t> body, item, req;
+    aks::write_tlv(item, aks::kTagUtf8, reinterpret_cast<const uint8_t*>("o"), 1);
+    aks::write_tlv(item, aks::kTagUtf8, reinterpret_cast<const uint8_t*>(op), strlen(op));
+    aks::write_tlv(body, aks::kTagSeq, item.data(), item.size());
+    aks::write_tlv(req, aks::kTagSet, body.data(), body.size());
+    return unsupported_family({req.data(), req.size()});
+  };
+  assert(family("oc") == RefCreate && family("ocwe") == RefCombined);
+  assert(family("od") == RefBlob && family("unknown-private") == RefOther);
   program("akd");
   assert(output.empty());
   enabled = true;

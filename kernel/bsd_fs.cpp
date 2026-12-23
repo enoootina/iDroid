@@ -34,6 +34,7 @@
 #include "download.h"
 #include "loader.h"
 #include "log.h"
+#include "orbit_trace.h"
 #include "memobj.h"
 #include "path.h"
 #include "sandbox.h"
@@ -2653,19 +2654,26 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
       return true;
     case B_unlink: case B_unlinkat: {
+      // Only a fixed failure site, never the path or file name.
+      auto note = [](unsigned site, int error) {
+        if (error == d::EPERM_ || error == d::EACCES_ || error == d::EISDIR_)
+          orbit_trace::emit(orbit_trace::UnlinkFailure, error, site);
+      };
       bool isat = n == B_unlinkat;
       const bool no_links = isat && (a[2] & d::AT_SYMLINK_NOFOLLOW_ANY_);
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp, nullptr, no_links))) {
+        note(1, e);
         *out = Sys::fail(e);
         return true;
       }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+      if (sandbox::host_path_denied(hp, true)) { note(2, d::EPERM_); *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
+      if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { note(3, e); *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
+      note(4, out->err);
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
       return true;
