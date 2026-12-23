@@ -53,6 +53,9 @@ public final class OrbitCompactStoreTest {
             assert !Files.exists(lock) && db.creates==0;
             db.queue.add(good);
             OrbitCompactStore.Ref initial = store.persistent(home,true);
+            assert initial.created;
+            assert !new OrbitCompactStore(db).persistent(home,true).created;
+            assert !store.persistent(home,false).created;
             byte[] written = Files.readAllBytes(path);
             assert written.length==52;
             assert Arrays.equals(initial.publicBytes(), Arrays.copyOfRange(written,20,52));

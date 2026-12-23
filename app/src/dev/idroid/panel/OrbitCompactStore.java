@@ -27,7 +27,9 @@ final class OrbitCompactStore {
     static final class Ref {
         private final UUID id;
         private final byte[] compact;
-        private Ref(UUID id, byte[] compact) {
+        final boolean created;
+        private Ref(UUID id, byte[] compact, boolean created) {
+            this.created = created;
             this.id = id;
             this.compact = compact.clone();
         }
@@ -54,7 +56,7 @@ final class OrbitCompactStore {
         byte[] point = new byte[32];
         data.get(point);
         OrbitP256.expandCompactPublicKey(point);
-        return new Ref(id, point);
+        return new Ref(id, point, false);
     }
 
     Ref persistent(Path home, boolean enroll) throws Exception {
@@ -131,7 +133,7 @@ final class OrbitCompactStore {
                 } catch (OrbitP256.NonCompactPoint e) {
                     continue;
                 }
-                Ref ref = new Ref(id, compact);
+                Ref ref = new Ref(id, compact, true);
                 reopen(ref);
                 retained = true;
                 return ref;

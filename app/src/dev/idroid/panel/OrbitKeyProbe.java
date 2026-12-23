@@ -95,7 +95,7 @@ final class OrbitKeyProbe {
             step = "signature";
             if (!OrbitP256.localSignature(pair.getPrivate(), restored))
                 throw new java.security.SignatureException();
-            result = "verified";
+            result = ref.created ? "created-verified" : "reopened-verified";
         } catch (Exception | LinkageError failure) {
             result = "failed-at-" + step;
         }
