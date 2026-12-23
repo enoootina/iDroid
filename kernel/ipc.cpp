@@ -549,9 +549,10 @@ uint32_t port_for_key(uint64_t key) {
 static uint8_t key_ops[kMaxNames]{};
 // All lookups run under the IPC lock. A reused slot is invalidated even if
 // a send-once right is destroyed without a reply. Tickets are local counters.
-struct OrbitWindow { uint32_t ticket, snapshot, aks; };
+struct OrbitWindow { uint32_t ticket, snapshot, aks, adi; };
 static OrbitWindow orbit_windows[kMaxNames]{};
 static uint32_t orbit_ticket;
+static std::atomic<unsigned> orbit_adid_calls{0};
 static unsigned orbit_sample() {
   return (!strcmp(orbit_trace::role,"ctkd") ? orbit_trace::kt4_failures : orbit_trace::token_calls)
       .load(std::memory_order_relaxed);
@@ -1793,14 +1794,16 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
         orbit_ticket = orbit_ticket % 0x7ffffffu + 1;
         meta.key_request = (peer << 6) | key_ops[slot];
         meta.key_ticket = orbit_ticket;
-        orbit_windows[slot] = {(orbit_ticket << 5) | peer,0,0};
+        orbit_windows[slot] = {(orbit_ticket << 5) | peer,0,0,0};
       }
-      if ((!strcmp(orbit_trace::role,"ctkd") && peer == 2) ||
+      if (((!strcmp(orbit_trace::role,"ctkd") || !strcmp(orbit_trace::role,"adid") ||
+            !strcmp(orbit_trace::role,"nsurlsessiond")) && peer == 2) ||
           (!strcmp(orbit_trace::role,"akd") && (peer == 17 || (peer >= 19 && peer <= 21)))) {
         orbit_ticket = orbit_ticket % 0x7ffffffu + 1;
         meta.orbit_begin = (orbit_ticket << 5) | peer;
         orbit_windows[slot] = {meta.orbit_begin, orbit_sample(),
-            orbit_trace::aks_calls.load(std::memory_order_relaxed)};
+            orbit_trace::aks_calls.load(std::memory_order_relaxed),
+            orbit_adid_calls.load(std::memory_order_relaxed)};
       }
     }
   }
@@ -4340,10 +4343,13 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                   hint = orbit_trace::message_hint(orbit_trace::role, account_peer, *m, coverage);
                   if (key_op && !strcmp(orbit_trace::role,"securityd"))
                     key_status_hint = orbit_trace::message_status(*m,coverage);
+                  if (account_peer == 3 && !strcmp(orbit_trace::role,"akd"))
+                    orbit_adid_calls.fetch_add(1,std::memory_order_relaxed);
                   if (account_peer == 13 && !strcmp(orbit_trace::role,"akd"))
                     orbit_trace::token_calls.fetch_add(1,std::memory_order_relaxed);
                   if (coverage != orbit_trace::Count &&
                       (!strcmp(orbit_trace::role, "akd") || !strcmp(orbit_trace::role, "accountsd") ||
+                       !strcmp(orbit_trace::role, "adid") || !strcmp(orbit_trace::role, "nsurlsessiond") ||
                        !strcmp(orbit_trace::role, "ctkd") || !strcmp(orbit_trace::role, "mobileactivationd") ||
                        !strcmp(orbit_trace::role, "appleaccountd"))) {
                     account_event = right == R_SEND_ONCE ? orbit_trace::AccountResponse : orbit_trace::AccountRequest;
@@ -4410,7 +4416,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       if (!send_err && ticket && orbit_trace::role && strcmp(orbit_trace::role,"securityd")) {
         const unsigned delta = orbit_sample() - flow.snapshot;
         orbit_trace::emit(orbit_trace::FlowEnd, static_cast<int>(delta > 255 ? 255 : delta), flow.ticket,
-            orbit_trace::aks_calls.load(std::memory_order_relaxed) - flow.aks);
+            orbit_trace::aks_calls.load(std::memory_order_relaxed) - flow.aks,
+            orbit_adid_calls.load(std::memory_order_relaxed) - flow.adi);
       }
       if (!send_err && ticket && coverage != orbit_trace::Count && orbit_trace::role && !strcmp(orbit_trace::role, "securityd")) {
         const unsigned status = coverage == orbit_trace::ReplyPartial ? 8u :
@@ -4421,7 +4428,13 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         orbit_trace::emit(result, result == orbit_trace::KeyUnknown ? 0 : hint.code, key_op);
       }
       if (account_event != orbit_trace::Count && !send_err)
-        orbit_trace::emit(account_event, account_format, account_peer);
+        orbit_trace::emit(account_event, account_format, account_peer,0,0,ticket);
+      if (!send_err && account_event != orbit_trace::Count && coverage != orbit_trace::ReplyPartial) {
+        const auto& f = hint.fields;
+        if (f.http || f.phases || f.adi_error)
+          orbit_trace::emit(orbit_trace::AccountFieldsEvent,static_cast<int>(f.http),account_peer,
+              f.phases | (f.adi_error ? 4u : 0u),0,ticket);
+      }
       if (coverage != orbit_trace::Count && !send_err)
         orbit_trace::emit(coverage, 0, account_peer);
       if (!send_err && hint.plist17 && account_event != orbit_trace::Count)

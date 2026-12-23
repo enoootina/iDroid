@@ -8,6 +8,21 @@ namespace idroid::orbit_trace {
 // Wire conventions: https://github.com/seemoo-lab/plist17lib (format notes).
 // Narrow structural reader for NSError fields. No object instantiation,
 // heap allocation, guest addresses, or copying of strings into the log.
+// Evidence from explicitly typed fields only. Never infer an HTTP result
+// from an NSError code or infer a provisioning phase from ticket order.
+struct AccountFields {
+  unsigned http = 0, phases = 0;
+  bool adi_error = false;
+  void status(uint64_t n) {
+    if (n < 100 || n > 599 || (http && http != n)) http = 600;
+    else http = static_cast<unsigned>(n);
+  }
+  void include(const AccountFields& other) {
+    if (other.http) status(other.http);
+    phases |= other.phases;
+    adi_error |= other.adi_error;
+  }
+};
 class Plist17 {
   const uint8_t* b;
   struct Token {
@@ -103,7 +118,8 @@ class Plist17 {
   // Result 1: valid, 2: unsupported/truncated, 3: resource limit,
   // 4: recognized error, 5: ambiguous fields. consumed excludes XPC padding.
   template<class Domains, class Visit>
-  unsigned inspect(size_t len, size_t& consumed, const Domains& domains, Visit visit) {
+  unsigned inspect(size_t len, size_t& consumed, const Domains& domains, Visit visit, AccountFields* fields = nullptr) {
+    AccountFields parsed{};
     consumed = 0;
     used = 0;
     Token root;
@@ -133,7 +149,19 @@ class Plist17 {
           else if (matches(item,"NSCode") || matches(item,"errorCode")) f.field = 2;
           else if (matches(item,"NSUnderlyingError") || matches(item,"NSUnderlyingErrorKey")) f.field = 3;
           else if (matches(item,"NSUserInfo")) f.field = 4;
+          else if (matches(item,"HTTPStatusCode") || matches(item,"httpStatusCode") ||
+                   matches(item,"NSHTTPStatusCode") || matches(item,"HTTPResponseStatusCode")) f.field = 5;
+          else if (matches(item,"operation") || matches(item,"selector") || matches(item,"method")) f.field = 6;
+          else if (matches(item,"ADIErrorCode") || matches(item,"adiErrorCode")) f.field = 7;
           else f.field = 0;
+        } else if (f.field == 5) {
+          parsed.status(item.kind == 1 ? le(item.data,item.size) : 0);
+        } else if (f.field == 6) {
+          if (matches(item,"ADIProvisioningStart") || matches(item,"startProvisioning")) parsed.phases |= 1;
+          if (matches(item,"ADIProvisioningEnd") || matches(item,"endProvisioning")) parsed.phases |= 2;
+        } else if (f.field == 7 && item.kind == 1 && (item.size == 4 || item.size == 8)) {
+          const uint64_t expected = item.size == 4 ? uint64_t(uint32_t(-43004)) : uint64_t(-43004);
+          if (le(item.data,item.size) == expected) parsed.adi_error = true;
         } else if (f.field == 1 && (item.kind == 6 || item.kind == 7) && item.size) {
           if (r.domain) return 5;
           r.domainPos = static_cast<uint16_t>(item.data);
@@ -212,6 +240,7 @@ class Plist17 {
       for (int k = child[j]; k >= 0; k = child[k])
         report(records[k],level++);
     }
+    if (fields) fields->include(parsed);
     return total ? 4 : 1;
   }
 };

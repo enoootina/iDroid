@@ -140,6 +140,19 @@ inline constexpr const char* domain_labels[] = {
     "kCLErrorDomain",
     "NSXMLParserErrorDomain",
     "NSFileProviderErrorDomain",
+    "AKAnisetteError",
+    "AKAnisetteProvisioningError",
+    "AKADIError",
+    "AKADIErrorDomain",
+    "ADIError",
+    "ADIErrorDomain",
+    "CoreADIErrorDomain",
+    "com.apple.CoreADI",
+    "com.apple.adid",
+    "com.apple.ADID",
+    "com.apple.AuthKit.Anisette",
+    "com.apple.MobileActivation.ErrorDomain",
+    "com.apple.tk.error",
 };
 inline constexpr unsigned label_count = sizeof(domain_labels)/sizeof(domain_labels[0]);
 inline std::atomic<unsigned> aks_calls{0};
@@ -147,7 +160,7 @@ inline bool enabled = false;
 inline std::atomic<unsigned> kt4_failures{0};
 inline std::atomic<unsigned> token_calls{0};
 inline const char* role = nullptr;
-enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, NetworkAction, ArchiveRoot, ArchiveCause, PlistStatus, ErrorDetail, FlowBegin, FlowEnd, KeyRequest, KeyOutcome, ReplyInline, ReplyExternal, ReplyPartial, AccountRequest, AccountResponse, KeyMiss, KeyError, KeyUnknown, Count };
+enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, NetworkAction, ArchiveRoot, ArchiveCause, PlistStatus, ErrorDetail, FlowBegin, FlowEnd, AccountFieldsEvent, KeyRequest, KeyOutcome, ReplyInline, ReplyExternal, ReplyPartial, AccountRequest, AccountResponse, KeyMiss, KeyError, KeyUnknown, Count };
 inline std::atomic<uint64_t> budgets[Count * 2 + 128]{};
 
 inline void emit(Event event, int code, unsigned method = 0, unsigned tag = 0, unsigned label_id = 0, unsigned ticket = 0) {
@@ -176,7 +189,9 @@ inline void emit(Event event, int code, unsigned method = 0, unsigned tag = 0, u
     const bool burst = (role && (!strcmp(role, "akd") || !strcmp(role, "ctkd"))) &&
         (event == Tx || event == Rx || event == RefType || event == RefCreate || event == AKS ||
          (event == Ipc && (method == 2 || method == 13 || method == 17)));
-    const unsigned limit = event == KeyMiss || event == KeyUnknown || event == KeyRequest || event == KeyOutcome ? 192 : burst || event >= ErrorDomainHint ? 32 : 8;
+    const bool account_burst = (event == FlowBegin || event == FlowEnd || event == AccountRequest ||
+        event == AccountResponse || event == AccountFieldsEvent || event == ErrorDetail || event == PlistStatus);
+    const unsigned limit = account_burst ? 128 : event == KeyMiss || event == KeyUnknown || event == KeyRequest || event == KeyOutcome ? 192 : burst || event >= ErrorDomainHint ? 32 : 8;
     while (old < window + limit + unsigned(mark)) {
       auto next = old < window ? window + 1 : old + 1;
       if (!slot.compare_exchange_weak(old, next, std::memory_order_relaxed)) continue;
@@ -187,12 +202,20 @@ inline void emit(Event event, int code, unsigned method = 0, unsigned tag = 0, u
              role, label, method, code);
         break;
       }
-      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","kt4-profile","necp-action","archive-root","archive-cause","plist17","error-record","flow-begin","flow-end","keychain-request","keychain-outcome","reply-inline","reply-external","reply-partial","account-send","account-send-once","keychain-miss","keychain-error","keychain-unresolved"};
+      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","kt4-profile","necp-action","archive-root","archive-cause","plist17","error-record","flow-begin","flow-end","account-fields","keychain-request","keychain-outcome","reply-inline","reply-external","reply-partial","account-send","account-send-once","keychain-miss","keychain-error","keychain-unresolved"};
       static_assert(sizeof(names) / sizeof(*names) == Count);
+      if (event == AccountFieldsEvent) {
+        constexpr const char* phases[] = {"unknown","start","end","multiple"};
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=account-fields peer=%u ticket=%u phase=%s http=%d http-conflict=%u adi-43004=%u",
+             static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000), role,
+             method, ticket, phases[tag & 3], code >= 100 && code <= 599 ? code : 0,
+             unsigned(code == 600), unsigned((tag & 4) != 0));
+        break;
+      }
       if (event == FlowBegin || event == FlowEnd) {
-        logf("OrbitIOS t=%lld.%03ld role=%s stage=%s ticket=%u peer=%u window=%d aks-calls=%u",
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=%s ticket=%u peer=%u window=%d aks-calls=%u adid-sends=%u",
              static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
-             role, names[event], method >> 5, method & 31u, code, tag);
+             role, names[event], method >> 5, method & 31u, code, tag, label_id);
         break;
       }
       if (event == KeyOutcome || event == KeyRequest) {
@@ -244,9 +267,9 @@ inline void emit(Event event, int code, unsigned method = 0, unsigned tag = 0, u
         break;
       }
       if (event == AccountRequest || event == AccountResponse) {
-        logf("OrbitIOS t=%lld.%03ld role=%s stage=%s peer=%u format=%d",
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=%s peer=%u format=%d ticket=%u",
              static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
-             role, names[event], method, code);
+             role, names[event], method, code, ticket);
         break;
       }
       if (event >= KeyMiss) {

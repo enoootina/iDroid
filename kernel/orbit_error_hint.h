@@ -36,6 +36,7 @@ struct ErrorHint {
   int cause_code = 0;
   bool primary = false;
   unsigned plist17 = 0;
+  AccountFields fields{};
   // Only bounded diagnostic codes cross the IPC lock. Group identical diagnostic
   // tuples, never infer that two unlisted domains represent the same service.
   struct Detail { unsigned domain; int code; unsigned level; unsigned repeats; unsigned group; unsigned tag; unsigned label; };
@@ -75,7 +76,8 @@ inline bool reply_route(const char* from, unsigned to) {
   if (!strcmp(from, "AuthKitUIService") || !strcmp(from, "AuthenticationServicesAgent") ||
       !strcmp(from, "AppleAccountUIService")) return ui || to == peer("akd");
   if (!strcmp(from, "nsurlsessiond")) return to == peer("akd") || to == peer("accountsd");
-  if (!strcmp(from, "akd")) return ui || to == peer("accountsd") || to == peer("appleaccountd");
+  if (!strcmp(from, "akd")) return ui || to == peer("accountsd") || to == peer("appleaccountd") ||
+      to == peer("adid") || to == peer("nsurlsessiond");
   if (!strcmp(from, "accountsd")) return ui || to == peer("akd") || to == peer("appleaccountd");
   if (!strcmp(from, "appleaccountd")) return ui || to == peer("akd") || to == peer("accountsd");
   if (!strcmp(from, "securityd")) return to == peer("akd") || to == peer("accountsd") ||
@@ -134,6 +136,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
       case -1011: case -1012: case -1013: case -1015: case -1016: case -1017:
       case -1201: case -1203: case -1204: case -1205: case -1206:
       case -1005: case -1009: case -1200: case -1202: case -536870201:
+      case -43004: case -7018: case -8001: case -8004: case -8007:
       case -7001: case -7003: case -7005: case -7006: case -7026:
       case -7091: case -7092: case -7101: case -7114:
         if (h.code && h.code != value) h.ambiguous = true;
@@ -197,7 +200,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
       size_t pos = body.find("bplist17",cursor17);
       if (pos == body.npos) break;
       size_t consumed = 0;
-      const auto status = Plist17(bytes+pos).inspect(len-pos,consumed,domains,visit);
+      const auto status = Plist17(bytes+pos).inspect(len-pos,consumed,domains,visit,&main.fields);
       h.plist17 = status;
       if (!consumed) {
         h.domains = 0;
@@ -254,6 +257,27 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
   if (!h.domains && body.find("NSDomain") != body.npos &&
       (body.find("NSCode") != body.npos || body.find("errorCode") != body.npos))
     h.domains = 1u << 16;
+  // A non-archive XPC payload may carry a status without an NSError.
+  // Read only exact aligned, zero-terminated field names and typed integers.
+  if (!archive && strcmp(from,"securityd")) {
+    for (size_t j=0; j+24<=len; j+=4) {
+      size_t skip = 0;
+      bool adi = false;
+      if (!memcmp(bytes+j,"HTTPStatusCode",15) || !memcmp(bytes+j,"httpStatusCode",15)) skip = 16;
+      else if (!memcmp(bytes+j,"ADIErrorCode",13) || !memcmp(bytes+j,"adiErrorCode",13)) {
+        skip = 16;
+        adi = true;
+      }
+      if (!skip || len-j < skip+12) continue;
+      uint32_t type;
+      uint64_t n;
+      memcpy(&type,bytes+j+skip,4);
+      memcpy(&n,bytes+j+skip+4,8);
+      if (type != 0x3000 && type != 0x4000) continue;
+      if (!adi) h.fields.status(n);
+      else if (type == 0x3000 && n == uint64_t(-43004)) h.fields.adi_error = true;
+    }
+  }
   if (!h.domains) return h;
   // Same aligned XPC 64-bit integer encoding as ipc.cpp. Only classify
   // explicit code fields, never adjacent arbitrary integers or userInfo.
@@ -294,11 +318,15 @@ inline ErrorHint message_hint(const char* from, unsigned to, const Message& msg,
     coverage = ReplyExternal;
     left -= d.size;
     auto part = error_hint(from, to, d.data, d.size);
+    h.fields.include(part.fields);
     if (!part.domains) {
       if (!h.plist17) h.plist17 = part.plist17;
       continue;
     }
-    if (!h.domains) h = part;
+    if (!h.domains) {
+      part.fields = h.fields;
+      h = part;
+    }
     else {
       h.include(part);
       const bool same = h.code && h.code == part.code && h.domains == part.domains &&
