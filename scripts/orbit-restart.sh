@@ -38,3 +38,36 @@ done
 for pid in "${jobs[@]}"; do wait "$pid"; done
 for i in 1 2 3 4; do "$d/boot" reload "$d/race/root" "$d/race/item$i"; done
 echo 'Restart tests passed'
+# Interrupt the first directory or key sync, and simulate a stalled write.
+cat > "$d/io.cpp" <<'CPP'
+#include "ios_aks.h"
+#include <cassert>
+extern "C" int __real_fsync(int);
+extern "C" ssize_t __real_write(int, const void*, size_t);
+static bool stall, interrupt;
+extern "C" int __wrap_fsync(int fd) {
+  if (interrupt) { interrupt = false; errno = EINTR; return -1; }
+  return __real_fsync(fd);
+}
+extern "C" ssize_t __wrap_write(int fd, const void* p, size_t n) {
+  return stall ? 0 : __real_write(fd, p, n);
+}
+int main(int argc, char** argv) {
+  using namespace idroid::aks;
+  assert(argc == 2);
+  interrupt = true;
+  assert(!strcmp(init_ios_store(argv[1]), "created") && !interrupt);
+  interrupt = true;
+  assert(!strcmp(init_ios_store(argv[1]), "verified") && !interrupt);
+  const auto dst = key_store::parent_dir_of(argv[1]) + "/aks.key";
+  uint8_t sample[kMasterKeySize] = {1};
+  stall = true;
+  assert(!key_store::write_key_atomic(dst, sample) && errno == EIO);
+  stall = false;
+  assert(!strcmp(init_ios_store(argv[1]), "verified"));
+}
+CPP
+mkdir -p "$d/io/root"
+c++ -std=c++20 -Wall -Wextra -Werror -O2 -Ikernel "$d/io.cpp" -Wl,--wrap=fsync,--wrap=write -o "$d/io-test"
+timeout 10 "$d/io-test" "$d/io/root"
+echo 'Interrupted sync and stalled-write tests passed'

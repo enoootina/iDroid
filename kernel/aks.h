@@ -149,14 +149,22 @@ inline std::string parent_dir_of(const char* path) {
   return d;
 }
 
+// Only retry calls that cannot have completed on EINTR. Never retry close.
+template<class Call>
+inline int retry_io(Call call) {
+  int rc;
+  do { rc = call(); } while (rc < 0 && errno == EINTR);
+  return rc;
+}
+
 inline bool private_key_file(int fd) {
   struct stat st{};
-  return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+  return retry_io([&] { return fstat(fd, &st); }) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
          st.st_uid == geteuid() && (st.st_mode & 0077) == 0;
 }
 
 inline LoadResult read_key_file(const std::string& path, uint8_t out[kMasterKeySize]) {
-  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  int fd = retry_io([&] { return open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); });
   if (fd < 0) return errno == ENOENT ? LoadResult::kNotFound : LoadResult::kIoError;
   if (!private_key_file(fd)) {
     close(fd);
@@ -197,9 +205,9 @@ inline LoadResult read_key_file(const std::string& path, uint8_t out[kMasterKeyS
 using DirSyncFn = bool (*)(const std::string& dir);
 
 inline bool fsync_dir(const std::string& dir) {
-  int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  int dfd = retry_io([&] { return open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); });
   if (dfd < 0) return false;
-  int rc = fsync(dfd);
+  int rc = retry_io([&] { return fsync(dfd); });
   int err = rc == 0 ? 0 : errno;
   if (close(dfd) != 0 && rc == 0) {
     rc = -1;
@@ -220,9 +228,9 @@ inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKe
   size_t off = 0;
   while (off < kMasterKeySize) {
     const ssize_t w = write(fd, key + off, kMasterKeySize - off);
-    if (w < 0) {
-      if (errno == EINTR) continue;
-      int err = errno;
+    if (w <= 0) {
+      if (w < 0 && errno == EINTR) continue;
+      int err = w == 0 ? EIO : errno;
       close(fd);
       unlink(tmp.data());
       errno = err;
@@ -230,7 +238,7 @@ inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKe
     }
     off += static_cast<size_t>(w);
   }
-  const bool synced = (fsync(fd) == 0);
+  const bool synced = (retry_io([&] { return fsync(fd); }) == 0);
   const int sync_err = synced ? 0 : errno;
   const bool closed = (close(fd) == 0);
   const int close_err = closed ? 0 : errno;
@@ -253,7 +261,7 @@ inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKe
 }
 
 inline int acquire_lock(const std::string& lock_path) {
-  int fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+  int fd = retry_io([&] { return open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600); });
   if (fd < 0) return -1;
   if (!private_key_file(fd)) {
     close(fd);

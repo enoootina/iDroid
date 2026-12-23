@@ -35,6 +35,18 @@ int main() {
     Event coverage = Count;
     auto classify = [&] { return message_hint("akd", peer("Preferences"), msg, coverage); };
     assert(classify().code == -25308 && coverage == ReplyExternal);
+    for (auto sender : {"accountsd", "appleaccountd"}) {
+      assert(message_hint(sender, peer("Preferences"), msg, coverage).code == -25308);
+      assert(coverage == ReplyExternal);
+    }
+    assert(message_hint("securityd", peer("akd"), msg, coverage).code == -25308);
+    Message partial{bytes.data(), 64, 1, {{1, 32768, nullptr}, {}}};
+    assert(!message_hint("akd", peer("Preferences"), partial, coverage).domains);
+    assert(coverage == ReplyPartial);
+    uint32_t unsignedType = 0x4000;
+    memcpy(bytes.data()+8, &unsignedType, 4);
+    assert(hint(64).code == -25308);
+    memcpy(bytes.data()+8, &type, 4);
     msg.ndesc = 2;
     assert(classify().event() == MixedCode && !classify().code);
     msg.descs[0].size = SIZE_MAX;

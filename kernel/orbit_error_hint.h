@@ -17,15 +17,19 @@ struct ErrorHint {
     return code ? ErrorDomainHint : MissingCode;
   }
 };
+inline bool reply_route(const char* from, unsigned to) {
+  if (!from || !to) return false;
+  const bool ui = to == peer("Preferences");
+  if (!strcmp(from, "akd")) return ui || to == peer("accountsd") || to == peer("appleaccountd");
+  if (!strcmp(from, "accountsd") || !strcmp(from, "appleaccountd"))
+    return ui || to == peer("akd");
+  if (!strcmp(from, "mobileactivationd")) return to == peer("cdpd") || to == peer("akd");
+  return to == peer("akd") && (!strcmp(from, "ctkd") || !strcmp(from, "securityd") ||
+         !strcmp(from, "adid") || !strcmp(from, "cdpd") || !strcmp(from, "trustd"));
+}
 inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes, size_t len) {
   ErrorHint h{};
-  if (!from || !bytes || !len || len > 32768) return h;
-  if (!((!strcmp(from, "akd") && (to == peer("Preferences") || to == peer("accountsd") || to == peer("appleaccountd"))) ||
-        (!strcmp(from, "ctkd") && to == peer("akd")) ||
-        (!strcmp(from, "securityd") && to == peer("akd")) ||
-        (!strcmp(from, "adid") && to == peer("akd")) ||
-        (!strcmp(from, "cdpd") && to == peer("akd")) ||
-        (!strcmp(from, "mobileactivationd") && to == peer("cdpd")))) return h;
+  if (!bytes || !len || len > 32768 || !reply_route(from, to)) return h;
   const std::string_view body(reinterpret_cast<const char*>(bytes), len);
   constexpr std::string_view domains[] = {"AKAuthenticationErrorDomain", "AKErrorDomain",
       "NSOSStatusErrorDomain", "NSURLErrorDomain", "TKErrorDomain", "NSCocoaErrorDomain",
@@ -37,7 +41,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
     bit <<= 1;
   }
   if (!h.domains) return h;
-  // Same aligned XPC signed integer encoding as ipc.cpp. Only classify
+  // Same aligned XPC 64-bit integer encoding as ipc.cpp. Only classify
   // explicit code fields, never adjacent arbitrary integers or userInfo.
   for (size_t i = 0; i + 20 <= len; i += 4) {
     size_t off = 0;
@@ -48,7 +52,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
     uint32_t type;
     int64_t value;
     memcpy(&type, bytes+off, 4);
-    if (type != 0x3000) continue;
+    if (type != 0x3000 && type != 0x4000) continue;
     memcpy(&value, bytes+off+4, 8);
     switch (value) {
       case -50: case -25291: case -25293: case -25300: case -25308:
@@ -71,13 +75,10 @@ template<class Message>
 inline ErrorHint message_hint(const char* from, unsigned to, const Message& msg, Event& coverage) {
   coverage = Count;
   ErrorHint h = error_hint(from, to, msg.body, msg.body_len);
-  if (!from || !((!strcmp(from, "akd") && to == peer("Preferences")) ||
-                 (!strcmp(from, "ctkd") && to == peer("akd")) ||
-                 (!strcmp(from, "cdpd") && to == peer("akd")) ||
-                 (!strcmp(from, "mobileactivationd") && to == peer("cdpd")))) return h;
+  if (!reply_route(from, to)) return h;
   size_t left = 32768;
   coverage = msg.body_len > left || msg.ndesc > 8 ? ReplyPartial : ReplyInline;
-  if (coverage == ReplyPartial) return h;
+  if (coverage == ReplyPartial) return {};
   left -= msg.body_len;
   for (uint32_t i = 0; i < msg.ndesc; ++i) {
     const auto& d = msg.descs[i];
@@ -90,6 +91,7 @@ inline ErrorHint message_hint(const char* from, unsigned to, const Message& msg,
     if (!h.domains) h = part;
     else { h.domains |= part.domains; h.ambiguous = true; h.code = 0; }
   }
-  return h;
+  // Never attribute an inline code if a second segment could contradict it.
+  return coverage == ReplyPartial ? ErrorHint{} : h;
 }
 }  // namespace idroid::orbit_trace
