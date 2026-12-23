@@ -43,8 +43,8 @@ static Sys flush_hint(int fd, int cmd) {
     default: return Sys::fail(EINVAL);
   }
 }
-static Sys mapped(int op, void* addr, size_t n) {
-  const uint64_t a[]={reinterpret_cast<uintptr_t>(addr),n};
+static Sys mapped(int op, void* addr, size_t n, unsigned flags=0x10) {
+  const uint64_t a[]={reinterpret_cast<uintptr_t>(addr),n,flags};
   switch(op) {
 #include "orbit_mapped.inc"
     default: return Sys::fail(ENOSYS);
@@ -96,8 +96,13 @@ int main(int argc,char** argv) {
     mem[0]=static_cast<char>(op);
     if (mapped(op,mem,page).error) ++bad;
     if (mapped(op,mem+1,1).error!=EINVAL) ++bad;
+    if (mapped(op,mem,0).error!=EINVAL) ++bad;
+    if (mapped(op,mem,page,0x11).error!=EINVAL) ++bad;
+    if (mapped(op,mem,page,0x13).error!=EINVAL) ++bad;
+    if (mapped(op,mem,page,0x01).error) ++bad;
+    if (mapped(op,mem,page,0).error) ++bad;
   }
   assert(munmap(mem,page)==0);
-  printf("flush: %d failures in 46 cases\n",bad);
+  printf("flush: %d failures in 56 cases\n",bad);
   return bad!=0;
 }
