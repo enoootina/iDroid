@@ -79,6 +79,98 @@ int main() {
       0x4b, 0x45, 0x59, 0x5f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0xab, 0xcd,
   };
   set_master_key_for_test(kTestMasterKey);
+  {
+    uint64_t bag = 99;
+    check(mac_system_handle(501, {}, bag) == 0 && bag == 0, "mac system bag");
+    check(mac_system_handle(0, {0xfffffffdU}, bag) == 0 && bag == 0, "mac root default bag");
+    check(mac_system_handle(501, {501}, bag) == 0 && bag == uint64_t(-501), "mac own UID");
+    check(mac_system_handle(501, {uint64_t(-3)}, bag) == 0 && bag == uint64_t(-501), "mac session request");
+    check(mac_system_handle(501, {0xfffffffdU}, bag) == 0 && bag == uint64_t(-501), "mac narrow request");
+    check(mac_system_handle(501, {502}, bag) == kReturnNotFound, "mac deny foreign UID");
+    check(mac_system_handle(499, {499}, bag) == kReturnNotFound, "mac deny service UID");
+    check(mac_system_handle(501, {501, 502}, bag) == kReturnBadArgument, "mac reject extra args");
+    check(mac_system_handle(501, {0x1000001f5ULL}, bag) == kReturnBadArgument, "mac reject high bits");
+    check(mac_handle_allowed(501, uint64_t(-501)) && mac_handle_allowed(501, uint32_t(-501)), "mac own handle");
+    check(!mac_handle_allowed(502, uint64_t(-501)) && !mac_handle_allowed(0, uint32_t(-501)), "mac deny foreign handle");
+    check(!mac_handle_allowed(501, 0x80000000U) && !mac_handle_allowed(501, 0x1fffffe0bULL), "mac malformed handle");
+    check(mac_handle_allowed(501, uint64_t(-2)) && mac_handle_allowed(501, 0), "mac legacy handles");
+    std::vector<uint8_t> key(32, 0x2a), wrapped, plain;
+    check(wrap_key(-501, 6, key.data(), key.size(), wrapped) == 0, "mac user wrap");
+    check(unwrap_key(-502, 6, wrapped.data(), wrapped.size(), plain) != 0, "mac foreign unwrap denied");
+    check(unwrap_key(-501, 6, wrapped.data(), wrapped.size(), plain) == 0 && plain == key, "mac same user round trip");
+  }
+
+  {
+    for (auto op : {8, 9, 15, 30, 31, 32, 74, 75, 76, 77, 78, 84, 85})
+      check(mac_requires_credential_backend(op), "mac credential operation must not fall through");
+    for (auto op : {7, 10, 11, 12, 13, 14, 17, 23, 35, 40, 43, 160})
+      check(!mac_requires_credential_backend(op), "mac existing operation stays reachable");
+    MacBags bags{};
+    uint8_t blob[MacBags::kSize] = {};
+    constexpr uint64_t h = uint64_t(-501);
+    check(bags.access(501, h) != 0 && bags.access(501, uint64_t(-2)) != 0, "mac missing bag denied");
+    check(bags.begin(8, nullptr, 0) == 0, "mac create pending user bag");
+    check(bags.change(12, 1, 8) != 0, "mac unbound bag stays closed");
+    check(!bags.lookup(1, 9) && bags.bind(9, 501) != 0, "mac staging ownership");
+    check(bags.bind(8, 499) != 0 && bags.bind(8, 501) == 0, "mac publish user bag");
+    check(bags.access(501, h) == kReturnPolicyError, "mac starts closed");
+    check(bags.change(12, 1, 8) == 0 && bags.access(501, h) == 0, "mac open published user bag");
+    check(bags.access(502, h) != 0 && bags.access(501, 1) != 0, "mac deny foreign and staging use");
+    check(bags.record(501, blob), "mac save metadata");
+    check(bags.change(4, 1, 8) == 0 && bags.access(501, h) == 0, "mac drop pending only");
+    check(bags.change(13, h, 8) == 0 && bags.access(501, uint64_t(-2)) != 0, "mac lock also covers alias");
+    check(bags.change(4, h, 8) == 0 && bags.access(501, h) != 0, "mac unload denies use");
+    MacBags restored{};
+    check(restored.begin(9, blob, sizeof blob - 1) != 0, "mac truncated metadata");
+    blob[9] ^= 1;
+    check(restored.begin(9, blob, sizeof blob) != 0, "mac reject modified metadata");
+    blob[9] ^= 1;
+    check(restored.begin(9, blob, sizeof blob) == 0, "mac load saved metadata");
+    check(restored.bind(9, 502) != 0 && restored.bind(9, 501) == 0, "mac UID binding survives reload");
+    check(restored.access(501, h) != 0, "mac restored user bag stays closed");
+    check(restored.change(12, h, 9) == 0 && restored.access(501, h) == 0, "mac reopen after reload");
+  }
+
+  {
+    MacBags users{};
+    uint64_t result = 0;
+    std::vector<uint8_t> data;
+    auto query = [&](uint32_t uid, uint32_t op, std::vector<uint64_t> args, uint32_t cap = 256) {
+      return mac_bag_query(users, uid, op, args, cap, result, data);
+    };
+    auto field = [&](const char* name, int64_t expected) {
+      DerView v{};
+      int64_t actual = 0;
+      return dict_find({data.data(), data.size()}, name, v) && read_int(v, actual) && actual == expected;
+    };
+    const auto alias = uint64_t(-2), user = uint64_t(-501);
+    check(query(501, 7, {alias}) == kReturnNotFound, "unknown bag not reported open");
+    check(users.begin(8, nullptr, 0) == 0 && users.bind(8, 501) == 0, "registered query fixture");
+    check(query(501, 7, {alias}) == 0 && result == 1, "session reports locked");
+    check(query(501, 17, {user}) == 0 && field("bh", -501) && field("sls", 1) &&
+          field("ss", 4) && field("sgpe", 0), "locked state dictionary");
+    const auto locked = data;
+    check(query(501, 35, {alias}) == 0 && data == locked, "extended state follows alias");
+    check(query(501, 35, {user}, 1) != 0 && data.empty(), "short state output");
+    check(query(501, 23, {alias}) == 0 && data.size() == 16, "local UUID size");
+    const auto uuid = data;
+    check(query(501, 23, {uint32_t(-501)}) == 0 && data == uuid, "stable UUID for both handles");
+    check(query(501, 23, {0}) == 0 && data != uuid, "system UUID separate");
+    check(query(501, 23, {user}, 15) != 0 && data.empty(), "short UUID buffer");
+    check(query(502, 23, {user}) == kReturnNotFound && data.empty(), "foreign UUID refused");
+    check(query(501, 40, {user, 0}) == 0 && result == 0, "software generation");
+    check(query(501, 40, {user}) == kReturnBadArgument, "generation input count");
+    check(query(501, 160, {user}) == 0 && data.empty(), "cache query no payload");
+    check(query(501, 160, {uint64_t(-502)}) != 0, "foreign cache denied");
+    check(query(501, 17, {0, 0}) == kReturnBadArgument, "extra state args");
+    check(query(501, 7, {0x1fffffe0bULL}) != 0, "malformed state handle");
+    check(users.change(12, user, 8) == 0 && query(501, 35, {alias}) == 0 && field("sls", 0),
+          "extended state after service transition");
+    check(users.change(13, user, 8) == 0 && users.bind(8, 501) == 0 &&
+          query(501, 7, {user}) == 0 && result == 1, "rebind cannot reopen stale pending state");
+    check(users.change(4, user, 8) == 0 && users.bind(8, 501) != 0 &&
+          query(501, 23, {alias}) != 0, "unload invalidates pending alias");
+  }
 
   // 1. Empty-flag ACL ({"dacl": true}) create -> blob inspection -> encrypt -> decrypt -> delete
   const auto empty_acl = make_dict({{"dacl", der_bool(true)}});
@@ -983,6 +1075,25 @@ int main() {
       std::filesystem::remove_all(sync_home, sec);
     }
 
+    {
+      const auto alias = key1_path + ".alias";
+      check(link(key1_path.c_str(), alias.c_str()) == 0 && !init_master_key(root1.c_str()) &&
+                !master_key_ready(), "reject hard-linked key");
+      unlink(alias.c_str());
+      check(chmod(key1_path.c_str(), 0644) == 0 && !init_master_key(root1.c_str()) &&
+                !master_key_ready(), "reject exposed key");
+      check(chmod(key1_path.c_str(), 0600) == 0 && init_master_key(root1.c_str()), "reload private key");
+      uint8_t tmp[kMasterKeySize]{};
+      check(symlink(key1_path.c_str(), alias.c_str()) == 0 &&
+                key_store::read_key_file(alias, tmp) == key_store::LoadResult::kIoError &&
+                key_store::acquire_lock(alias) < 0, "reject symlink for key and lock");
+      unlink(alias.c_str());
+      check(mkfifo(alias.c_str(), 0600) == 0 &&
+                key_store::read_key_file(alias, tmp) == key_store::LoadResult::kIoError,
+            "reject FIFO without blocking startup");
+      unlink(alias.c_str());
+    }
+
     // Unreadable existing aks.key (chmod 0000) is preserved and refuses sealing
     if (geteuid() != 0) {
       check(chmod(key1_path.c_str(), 0000) == 0, "chmod 0000 aks.key");
@@ -1025,12 +1136,12 @@ int main() {
           if (pid == 0) {
             close(go[1]);
             char b = 0;
-            (void)read(go[0], &b, 1);
+            if (read(go[0], &b, 1) != 0) _exit(1);  // Parent releases both children by closing the pipe.
             close(go[0]);
             uint8_t msg[33]{};
             msg[0] = init_master_key(race_root.c_str()) ? 1 : 0;
             if (msg[0]) memcpy(msg + 1, g_master_key, 32);
-            (void)write(out_fd, msg, sizeof msg);
+            if (write(out_fd, msg, sizeof msg) != sizeof msg) _exit(1);
             close(out_fd);
             _exit(0);
           }

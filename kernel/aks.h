@@ -45,6 +45,34 @@ constexpr int32_t kReturnPolicyError = static_cast<int32_t>(0xe007c008);
 constexpr int32_t kReturnPolicyInvalid = static_cast<int32_t>(0xe007c009);
 constexpr int32_t kReturnDecodeError = static_cast<int32_t>(0xe007c013);
 
+// macOS get-system ABI (selector 14), based on the interface documented by
+// yzddmr6/onepluspad-2pro-macos, drivers/common/platform/KeyStoreStandIn.cpp.
+// Return a stable handle only for the caller's own user domain. No key material
+// or lock-state change is involved. Keep previously persisted handles intact.
+inline int32_t mac_system_handle(uint32_t uid, const std::vector<uint64_t>& args, uint64_t& result) {
+  if (args.size() > 1) return kReturnBadArgument;
+  const uint64_t raw = args.empty() ? 0 : args[0];
+  const int32_t request = static_cast<int32_t>(raw);
+  if (raw != static_cast<uint32_t>(request) && raw != static_cast<uint64_t>(request))
+    return kReturnBadArgument;
+  if (request == 0 || (request == -3 && uid == 0)) {
+    result = 0;
+    return kReturnSuccess;
+  }
+  if (uid < 500 || uid > INT32_MAX || (request != -3 && request != static_cast<int32_t>(uid)))
+    return kReturnNotFound;
+  result = static_cast<uint64_t>(-static_cast<int64_t>(uid));
+  return kReturnSuccess;
+}
+
+// Check explicit user domains on use too. A handle is an identifier, not
+// authorization. The pre-existing system and session handles are unchanged.
+inline bool mac_handle_allowed(uint32_t uid, uint64_t raw) {
+  const int32_t h = static_cast<int32_t>(raw);
+  if (raw != static_cast<uint32_t>(h) && raw != static_cast<uint64_t>(h)) return false;
+  return h > -500 || (uid <= INT32_MAX && -static_cast<int64_t>(h) == uid);
+}
+
 // Protection class WhenPasscodeSetThisDeviceOnly (key_class_akpu): unavailable without a passcode.
 constexpr uint32_t kKeyClassAkpu = 12;
 
@@ -121,9 +149,20 @@ inline std::string parent_dir_of(const char* path) {
   return d;
 }
 
+inline bool private_key_file(int fd) {
+  struct stat st{};
+  return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+         st.st_uid == geteuid() && (st.st_mode & 0077) == 0;
+}
+
 inline LoadResult read_key_file(const std::string& path, uint8_t out[kMasterKeySize]) {
-  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return errno == ENOENT ? LoadResult::kNotFound : LoadResult::kIoError;
+  if (!private_key_file(fd)) {
+    close(fd);
+    errno = EACCES;
+    return LoadResult::kIoError;
+  }
   uint8_t buf[kMasterKeySize + 1];
   size_t total = 0;
   for (;;) {
@@ -214,9 +253,13 @@ inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKe
 }
 
 inline int acquire_lock(const std::string& lock_path) {
-  int fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  int fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
   if (fd < 0) return -1;
-  (void)fchmod(fd, 0600);
+  if (!private_key_file(fd)) {
+    close(fd);
+    errno = EACCES;
+    return -1;
+  }
   while (flock(fd, LOCK_EX) != 0) {
     if (errno == EINTR) continue;
     int err = errno;
@@ -362,6 +405,115 @@ inline const uint8_t* active_master_key(const uint8_t* explicit_key) {
   if (explicit_key) return is_nonzero_key(explicit_key) ? explicit_key : nullptr;
   return g_master_key_ready ? g_master_key : nullptr;
 }
+
+// These selectors require a credential or volume backend. Never acknowledge
+// them via the generic IOKit success fallback, including size probes (78).
+constexpr bool mac_requires_credential_backend(uint32_t op) {
+  return op == 8 || op == 9 || op == 15 || (op >= 30 && op <= 32) ||
+         (op >= 74 && op <= 78) || op == 84 || op == 85;
+}
+
+// macOS user-bag lifecycle. ABI reference: the public selector table in
+// yzddmr6/onepluspad-2pro-macos KeyStoreStandIn.cpp. The serialized record is
+// iDroid-specific metadata, never a password verifier or a hardware credential.
+// Only applekeystored can publish user login/lock transitions. Caller holds the
+// shared lock. Keep these records POD so they survive guest process forks.
+struct MacBags {
+  struct Entry { uint32_t uid; bool registered, open; };
+  Entry users[64];
+  Entry pending;
+  int32_t owner;
+
+  static constexpr size_t kSize = 24;
+  static bool valid(uint32_t uid) { return uid >= 500 && uid <= INT32_MAX; }
+  static bool narrow(uint64_t raw) {
+    return raw == uint32_t(raw) || raw == uint64_t(int64_t(int32_t(raw)));
+  }
+  Entry* find(uint32_t uid) {
+    if (valid(uid)) for (auto& user : users) if (user.uid == uid) return &user;
+    return nullptr;
+  }
+  Entry* lookup(uint64_t raw, int32_t pid) {
+    if (!narrow(raw)) return nullptr;
+    if (raw == 1) return owner == pid && pid > 0 ? &pending : nullptr;
+    const int64_t uid = -int64_t(int32_t(raw));
+    if (uid < 500 || uid > INT32_MAX) return nullptr;
+    Entry* e = find(uint32_t(uid));
+    return e && e->registered ? e : nullptr;
+  }
+  static bool record(uint32_t uid, uint8_t* dst) {
+    const auto* key = active_master_key(nullptr);
+    if (!key || !valid(uid)) return false;
+    uint8_t msg[] = "idroid.macos.userbag.v1:0000";
+    crypto::store_le32(msg + sizeof(msg) - 5, uid);
+    uint8_t tag[32];
+    crypto::hmac_sha256(key, kMasterKeySize, msg, sizeof msg, tag);
+    memcpy(dst, "IDB1", 4);
+    crypto::store_le32(dst + 4, uid);
+    memcpy(dst + 8, tag, 16);
+    crypto::secure_zero(tag, sizeof tag);
+    return true;
+  }
+  int32_t begin(int32_t pid, const uint8_t* blob, size_t n) {
+    if (pid <= 0 || !active_master_key(nullptr)) return kReturnError;
+    pending = {};
+    owner = 0;
+    uint32_t uid = 0;
+    if (blob) {
+      if (n != kSize) return kReturnBadArgument;
+      uid = crypto::load_le32(blob + 4);
+      uint8_t expected[kSize];
+      if (!record(uid, expected) || !crypto::ct_memeq(blob, expected, kSize)) return kReturnDecodeError;
+    } else if (n) return kReturnBadArgument;
+    pending = {uid, false, false};
+    owner = pid;
+    return 0;
+  }
+  int32_t bind(int32_t pid, uint64_t uid) {
+    if (!owner || pid != owner || uid > INT32_MAX || !valid(uint32_t(uid)) ||
+        (pending.uid && pending.uid != uid)) return kReturnBadArgument;
+    Entry* e = find(uint32_t(uid));
+    if (!e) for (auto& slot : users) if (!slot.uid) { e = &slot; break; }
+    if (!e) return kReturnError;
+    pending.uid = uint32_t(uid);
+    pending.registered = true;
+    *e = {pending.uid, true, pending.open};
+    return 0;
+  }
+  int32_t change(uint32_t op, uint64_t raw, int32_t pid) {
+    Entry* e = lookup(raw, pid);
+    if (!e) return kReturnNotFound;
+    if (op == 4) {
+      if (e == &pending) { pending = {}; owner = 0; }
+      else {
+        if (pending.uid == e->uid) { pending = {}; owner = 0; }
+        e->registered = false;
+        e->open = false;
+      }
+      return 0;
+    }
+    if (op != 12 && op != 13) return kReturnUnsupported;
+    if (!e->registered) return kReturnNotFound;
+    e->open = op == 12;
+    if (e != &pending && pending.uid == e->uid && pending.registered) pending.open = e->open;
+    if (e == &pending && e->registered && e->uid) {
+      Entry* current = find(e->uid);
+      if (current && current->registered) current->open = e->open;
+    }
+    return 0;
+  }
+  // Old installations may still have -2 records. Preserve the existing
+  // handle for those records and enforce the same per-user lock on both.
+  int32_t access(uint32_t uid, uint64_t raw) {
+    if (!mac_handle_allowed(uid, raw) || raw == 1) return kReturnNotFound;
+    const int32_t h = int32_t(raw);
+    if (h == 0) return 0;
+    if (h != -2 && h > -500) return kReturnNotFound;
+    Entry* e = find(uid);
+    if (!e || !e->registered) return kReturnNotFound;
+    return e->open ? 0 : kReturnPolicyError;
+  }
+};
 
 // ---- minimal canonical ASN.1 DER reader & writer -------------------------------------------
 
@@ -541,6 +693,63 @@ inline void write_dict(std::vector<uint8_t>& out, std::vector<std::vector<uint8_
   std::vector<uint8_t> body;
   for (const auto& e : entries) body.insert(body.end(), e.begin(), e.end());
   write_tlv(out, kTagSet, body.data(), body.size());
+}
+
+// Read-only macOS bag queries. Selector and field names follow the public
+// KeyStoreStandIn interface. UUIDs identify local bags only, never devices.
+// Call under the same lock as bind/change so every field describes one state.
+inline int32_t mac_bag_query(MacBags& bags, uint32_t uid, uint32_t op,
+                             const std::vector<uint64_t>& args, uint32_t capacity,
+                             uint64_t& scalar, std::vector<uint8_t>& data) {
+  data.clear();
+  scalar = 0;
+  const bool state = op == 17 || op == 35;
+  if (!state && op != 7 && op != 23 && op != 40 && op != 160) return kReturnUnsupported;
+  if ((state && args.size() > 1) || (op == 40 && args.size() != 2) ||
+      ((op == 7 || op == 23) && args.size() != 1)) return kReturnBadArgument;
+  const uint64_t raw = args.empty() ? 0 : args[0];
+  if (!MacBags::narrow(raw)) return kReturnBadArgument;
+  const int32_t h = int32_t(raw);
+  int32_t domain = 0;
+  bool open = true;
+  if (h == -2 || h <= -500) {
+    if (!MacBags::valid(uid) || !mac_handle_allowed(uid, raw)) return kReturnNotFound;
+    auto* entry = bags.find(uid);
+    if (!entry || !entry->registered) return kReturnNotFound;
+    domain = -int32_t(uid);
+    open = entry->open;
+  } else if (h != 0 && !(h == -3 && uid == 0)) {
+    // A user-session lock cannot be inferred from the system bag.
+    return kReturnUnsupported;
+  }
+  if (op == 7) {
+    scalar = open ? 4 : 1;
+  } else if (op == 23) {
+    if (capacity < 16) return static_cast<int32_t>(0xe00002db);  // kIOReturnNoSpace
+    const auto* key = active_master_key(nullptr);
+    if (!key) return kReturnError;
+    uint8_t input[] = "idroid.macos.bag-uuid.v1:0000";
+    crypto::store_le32(input + sizeof(input) - 5, uint32_t(domain));
+    uint8_t digest[32];
+    crypto::hmac_sha256(key, kMasterKeySize, input, sizeof input, digest);
+    data.assign(digest, digest + 16);
+    crypto::secure_zero(digest, sizeof digest);
+  } else if (state) {
+    std::vector<std::vector<uint8_t>> fields;
+    auto add = [&](const char* name, int64_t value) {
+      std::vector<uint8_t> v;
+      write_int(v, value);
+      fields.push_back(make_dict_entry(name, v.data(), v.size()));
+    };
+    add("bh", domain);
+    add("ss", 4);
+    add("sls", open ? 0 : 1);
+    for (const char* k : {"sb", "sfa", "sgs", "sas", "sgpe", "srcd", "sms"}) add(k, 0);
+    write_dict(data, fields);
+    if (data.size() > capacity) { data.clear(); return static_cast<int32_t>(0xe00002db); }
+  }
+  // Generation is zero for this non-rotating store. Cache flow has no payload.
+  return kReturnSuccess;
 }
 
 // ---- ACL policy enforcement (no passcode, no biometry) -------------------------------------

@@ -4024,6 +4024,8 @@ struct LatestCompassMotion {
   bool rate_configured[2];  // true once guest configured ReportInterval on that usage
   HidCompassMotionEvent event;
 };
+struct MacBagState { shm::Lock lock; aks::MacBags bags; };
+MacBagState* g_mac_bags;
 LatestMotion* g_latest_motion;
 LatestCompassMotion* g_latest_compass_motion;
 
@@ -6059,8 +6061,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // dump so keychain secrets never enter diagnostic logs.
       // A request to the credential manager can carry a credential: its own branch below logs
       // the command's id, and the body stays out of the log.
-      const bool redact_body = (cls == "AppleKeyStore" &&
-                                (selector == 10 || selector == 11 || selector == 43)) ||
+      const bool redact_body = cls == "AppleKeyStore" ||
                                cls == "AppleCredentialManager";
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
@@ -6100,8 +6101,103 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         method_reply(so.data(), inband_out, oscal);
         return true;
       }
+      if (cls == "AppleKeyStore" && identity::mac() && aks::mac_requires_credential_backend(selector)) {
+        // Record only the operation number, never credentials, buffers or pointers.
+        if (!said_before(0x414b530000000000ULL | (uint64_t(selector) << 1)))
+          ILOG(kMissing, "AppleKeyStore macOS selector %u unsupported", selector);
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
+      if (cls == "AppleKeyStore" && identity::mac()) {
+        if (!g_mac_bags) { out.ret = aks::kReturnError; return true; }
+        const uint32_t uid = proc::cred().euid;
+        const int32_t pid = proc::self_pid();
+        const bool lifecycle = (selector >= 2 && selector <= 6) || selector == 12 || selector == 13;
+        if (lifecycle) {
+          char path[1024] = {};
+          if (uid != 0 || !proc::path_of(pid, path, sizeof path) ||
+              strcmp(path, "/usr/libexec/applekeystored") != 0) {
+            out.ret = aks::kReturnPolicyError;
+            return true;
+          }
+          // Accept only a state notification from applekeystored. A request
+          // carrying credentials cannot be verified by this software store.
+          if ((selector != 6 && !inband.empty()) || (selector == 12 && scalars.size() != 1)) {
+            out.ret = kIOReturnUnsupported;
+            return true;
+          }
+          const bool start = selector == 2 || selector == 6;
+          const size_t count = scalars.size();
+          if (async || ool_out || scalar_out != (start ? 1u : 0u) ||
+              (selector != 3 && inband_out) ||
+              (selector == 2 && count > 7) ||
+              (selector == 6 && (count || inband.size() != aks::MacBags::kSize)) ||
+              (selector == 5 && (count < 2 || count > 5 || scalars[0] != 1)) ||
+              ((selector == 3 || selector == 4 || selector == 13) && count != 1)) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          shm::Hold guard(g_mac_bags->lock);
+          auto& bags = g_mac_bags->bags;
+          if (start) {
+            out.ret = bags.begin(pid, selector == 6 ? reinterpret_cast<const uint8_t*>(inband.data()) : nullptr,
+                                 selector == 6 ? inband.size() : 0);
+            oscal[0] = 1;
+          } else if (selector == 5) {
+            out.ret = bags.bind(pid, scalars[1]);
+          } else if (selector == 3) {
+            auto* e = bags.lookup(scalars[0], pid);
+            if (!e) { out.ret = aks::kReturnNotFound; return true; }
+            if (inband_out < aks::MacBags::kSize) { out.ret = kIOReturnNoSpace; return true; }
+            if (!bags.record(e->uid, obytes.data())) { out.ret = aks::kReturnError; return true; }
+            inband_out = aks::MacBags::kSize;
+            out.ret = 0;
+          } else {
+            out.ret = bags.change(selector, scalars[0], pid);
+          }
+          if (!out.ret) method_reply(obytes.data(), inband_out, oscal);
+          return true;
+        }
+        if (selector == 7 || selector == 17 || selector == 35 || selector == 23 ||
+            selector == 40 || selector == 160) {
+          const bool number = selector == 7 || selector == 40;
+          if (async || !inband.empty() || ool_out || (number ? !scalar_out : scalar_out != 0)) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          uint64_t value = 0;
+          {
+            shm::Hold guard(g_mac_bags->lock);
+            out.ret = aks::mac_bag_query(g_mac_bags->bags, uid, selector, scalars, inband_out, value, obytes);
+          }
+          if (out.ret) return true;
+          scalar_out = number ? 1 : 0;
+          if (number) oscal[0] = value;
+          method_reply(obytes.data(), static_cast<uint32_t>(obytes.size()), oscal);
+          return true;
+        }
+        if (selector == 14) {
+          if (async || !scalar_out || !inband.empty() || inband_out || ool_out) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          scalar_out = 1;  // method_reply uses this count independently of the span.
+          out.ret = aks::mac_system_handle(uid, scalars, oscal[0]);
+          if (!out.ret) method_reply(nullptr, 0, oscal);
+          return true;
+        }
+        if (selector == 10 || selector == 11 || selector == 43) {
+          if (scalars.empty()) { out.ret = kIOReturnBadArgument; return true; }
+          shm::Hold guard(g_mac_bags->lock);
+          out.ret = g_mac_bags->bags.access(uid, scalars[0]);
+          if (out.ret) return true;
+        } else {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+      }
       if (!g_nodes[cn.node].socket.empty()) {
         // A package's service: its daemon answers (iokit_package.h).
         if (async) { out.ret = kIOReturnUnsupported; return true; }
@@ -6824,6 +6920,7 @@ void set_serial(const char* serial) {
 }
 
 void init() {
+  g_mac_bags = shm::make<MacBagState>();
   g_latest_motion = shm::make<LatestMotion>();
   g_latest_compass_motion = shm::make<LatestCompassMotion>();
 }
