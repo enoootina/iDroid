@@ -1013,6 +1013,24 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
           strstr(host_path,"/adi/") ? 2 : strstr(host_path,"/Library/Caches/") ? 3 :
           strstr(host_path,"/containers/Data/System/") ? 4 :
           strstr(host_path,"/Library/") ? 5 : strstr(host_path,"/private/var/") ? 6 : 7;
+      if (area==4 && fd<0 && saved==ENOENT) {
+        // Metadata only. Check the directory already traversed for this open.
+        const char* sep=strrchr(host_path,'/');
+        char parent[path::kMax];
+        if (sep && sep>host_path && static_cast<size_t>(sep-host_path)<sizeof(parent)) {
+          const auto len=static_cast<size_t>(sep-host_path);
+          memcpy(parent,host_path,len);
+          parent[len]=0;
+          struct stat st{};
+          const int err=lstat(parent,&st)==0 ? 0 : d::err(errno);
+          const unsigned kind=err ? 0 : S_ISDIR(st.st_mode) ? 1 : S_ISLNK(st.st_mode) ? 2 : 3;
+          orbit_trace::emit(orbit_trace::StateOpen,err,100+kind);
+          const std::string_view leaf(sep+1);
+          const unsigned category=leaf.ends_with(".plist") ? 1 : leaf.ends_with(".pb") ? 2 :
+              leaf.ends_with(".db") ? 3 : leaf.ends_with(".sqlite") ? 4 : 0;
+          orbit_trace::emit(orbit_trace::StateOpen,0,110+category);
+        }
+      }
       orbit_trace::emit(orbit_trace::StateOpen,fd < 0 ? d::err(saved) : 0,
           area*10 + ((lflags & O_CREAT) ? 3 : (lflags & O_ACCMODE) == O_RDONLY ? 1 : 2));
     }
