@@ -51,6 +51,7 @@ final class LogShare {
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
+            if (guest.ios()) text(out, "orbit-keystore.txt", OrbitKeyProbe.run(c));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);

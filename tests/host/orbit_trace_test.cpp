@@ -28,6 +28,15 @@ int main() {
   };
   assert(family("oc") == RefCreate && family("ocwe") == RefCombined);
   assert(family("od") == RefBlob && family("unknown-private") == RefOther);
+  for (int type : {0, 1, 2, 255, 256, 4096}) {
+    std::vector<uint8_t> v, req;
+    aks::write_int(v, type);
+    aks::write_dict(req, {aks::make_dict_entry("kt", v.data(), v.size())});
+    assert(type_bucket({req.data(), req.size()}) == (type > 255 ? 256u : unsigned(type)));
+  }
+  std::vector<uint8_t> empty;
+  aks::write_dict(empty, {});
+  assert(type_bucket({empty.data(), empty.size()}) == 257);
   program("akd");
   assert(output.empty());
   enabled = true;

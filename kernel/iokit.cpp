@@ -6642,8 +6642,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::vector<uint8_t> resp;
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
-        if (r == aks::kReturnUnsupported && orbit_trace::role)
-          orbit_trace::emit(orbit_trace::unsupported_family({reinterpret_cast<const uint8_t*>(inband.data()), inband.size()}), r);
+        if (r == aks::kReturnUnsupported && orbit_trace::role) {
+          const aks::DerView request{reinterpret_cast<const uint8_t*>(inband.data()), inband.size()};
+          auto family = orbit_trace::unsupported_family(request);
+          if (family == orbit_trace::RefCreate || family == orbit_trace::RefCombined)
+            orbit_trace::emit(orbit_trace::RefType, r, orbit_trace::type_bucket(request));
+          orbit_trace::emit(family, r);
+        }
         if (r) {
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;
