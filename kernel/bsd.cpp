@@ -1518,12 +1518,19 @@ Sys do_fcntl(const uint64_t* a) {
     case 51:   // F_FULLFSYNC
     case 85:   // F_BARRIERFSYNC
     case 101: { // F_SPECULATIVE_READ
-      // Hints about a file's own reading and writing: accepted and not acted on, but of a
+      // Validate both the advisory hints and the sync requests. These require a
       // file only. XNU answers EBADF for a descriptor that is not open and for one that is
       // no file's (a pipe, a socket).
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
       if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd))) return Sys::fail(d::EBADF_);
+      // File-backed databases rely on the write ordering requested here.
+      // Use host fsync for both: a stronger operation than a barrier alone.
+      // Never claim a device-specific hardware flush beyond what fsync provides.
+      if ((cmd == 51 || cmd == 85) && S_ISREG(st.st_mode)) {
+        threads::BlockingGuard bg;
+        return host(fsync(fd));
+      }
       // The two that name a range to read ahead are EINVAL of a directory, which has none.
       if ((cmd == 44 || cmd == 101) && S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
       return Sys::ok();

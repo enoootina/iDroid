@@ -543,11 +543,16 @@ uint32_t port_for_key(uint64_t key) {
   return id;
 }
 
+// Process-local, under the IPC lock. Only the operation category is stored.
+// Invalidate on name reuse, including explicit allocations. Do not alter
+// guest-visible entries, port ownership or Mach message contents.
+static uint8_t key_ops[kMaxNames]{};
 uint32_t try_alloc_name_in(int t, uint32_t want = 0) {
   Entry* tbl = names(t);
   Task& tk = g->tasks[t];
   if (want) {
     uint32_t idx = index_of(want);
+    if (t == g_task && orbit_trace::role) key_ops[idx] = 0;
     tbl[idx] = {};
     tbl[idx].used = true;
     if (idx + 1 > tk.name_hi) tk.name_hi = idx + 1;
@@ -558,6 +563,7 @@ uint32_t try_alloc_name_in(int t, uint32_t want = 0) {
     if (tk.name_next >= kMaxNames) tk.name_next = 0x10;
     if (i < 0x10) continue;
     if (!tbl[i].used) {
+      if (t == g_task && orbit_trace::role) key_ops[i] = 0;
       tbl[i] = {};
       tbl[i].used = true;
       if (i + 1 > tk.name_hi) tk.name_hi = i + 1;
@@ -1764,6 +1770,14 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   const uint32_t reply_port = m->reply_port;
   const uint8_t reply_right = m->reply_right;
   meta.reply_name = insert(reply_port, reply_right);
+  if (orbit_trace::role && !strcmp(orbit_trace::role, "securityd") &&
+      reply_right == R_SEND_ONCE && reply_port && reply_port < kMaxPorts &&
+      meta.reply_name && index_of(meta.reply_name) < kMaxNames) {
+    const int t = g->ports[reply_port].recv_task;
+    if (t >= 0 && t < static_cast<int>(kMaxTasks) && g->tasks[t].used && g->tasks[t].pid == m->sender_pid &&
+        orbit_trace::peer(g->tasks[t].comm) == 2)
+      key_ops[index_of(meta.reply_name)] = orbit_trace::key_operation(*m);
+  }
   m->reply_port = 0;
   note_inserted_right(meta, reply_port, reply_right, meta.reply_name);
   Port& dp = g->ports[dest_id];
@@ -4210,6 +4224,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     uint64_t kdata = 0;
     int32_t kpid = -1;
     unsigned account_peer = 0;
+    unsigned key_op = 0;
     orbit_trace::ErrorHint hint{};
     auto coverage = orbit_trace::Count;
     uint64_t send_err = MACH_MSG_SUCCESS;
@@ -4268,6 +4283,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           if (!waitp) {
             uint32_t dest_id;
             uint8_t right;
+            if (orbit_trace::role && !strcmp(orbit_trace::role, "securityd") &&
+                remote_disp == R_SEND_ONCE && re && re->sonce && index_of(a.remote) < kMaxNames)
+              key_op = key_ops[index_of(a.remote)];
             if (!copyin(a.remote, remote_disp, &dest_id, &right) || !dest_id || dest_id == kDead) {
               Entry* de = entry(a.remote);
               ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
@@ -4342,6 +4360,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         continue;
       }
       deallocs.run();
+      if (!send_err && account_peer == 2 && orbit_trace::role && !strcmp(orbit_trace::role, "securityd")) {
+        const auto result = orbit_trace::key_result(hint);
+        orbit_trace::emit(result, result == orbit_trace::KeyUnknown ? 0 : hint.code, key_op);
+      }
       if (coverage != orbit_trace::Count && !send_err)
         orbit_trace::emit(coverage, 0, account_peer);
       if (hint.domains && !send_err)

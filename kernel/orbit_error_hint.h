@@ -102,4 +102,40 @@ inline ErrorHint message_hint(const char* from, unsigned to, const Message& msg,
   // Never attribute an inline code if a second segment could contradict it.
   return coverage == ReplyPartial ? ErrorHint{} : h;
 }
+
+// Interface identifiers: Apple Security OSX/sec/ipc/securityd_client.h
+// (SecXPCOperation), OSX/sec/Security/SecuritydXPC.c and ipc/client.c.
+// Classify only a single aligned uint64 operation. No queries or item data
+// are retained. The value 0 in our trace means unknown, not SecItemAdd.
+template<class Message>
+inline unsigned key_operation(const Message& msg) {
+  if (msg.ndesc > 8 || msg.body_len > 32768) return 0;
+  size_t remaining = 32768;
+  unsigned result = 0;
+  auto visit = [&](const uint8_t* data, size_t n) {
+    if (n > remaining || (!data && n)) return false;
+    remaining -= n;
+    for (size_t i = 0; i + 12 <= n; i += 4) {
+      if (memcmp(data + i, "operation", 10)) continue;
+      if (result || n - i < 24) return false;
+      uint32_t type;
+      uint64_t op;
+      memcpy(&type, data + i + 12, 4);
+      memcpy(&op, data + i + 16, 8);
+      if (type != 0x4000 || op > 3) return false;
+      result = static_cast<unsigned>(op) + 1;
+    }
+    return true;
+  };
+  if (!visit(msg.body, msg.body_len)) return 0;
+  for (uint32_t i = 0; i < msg.ndesc; ++i) {
+    const auto& d = msg.descs[i];
+    if ((d.type == 1 || d.type == 3) && !visit(d.data, d.size)) return 0;
+  }
+  return result;
+}
+inline Event key_result(const ErrorHint& h) {
+  if (h.domains != 4 || h.event() != ErrorDomainHint) return KeyUnknown;
+  return h.code == -25300 ? KeyMiss : KeyError;
+}
 }  // namespace idroid::orbit_trace

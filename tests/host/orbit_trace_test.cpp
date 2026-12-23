@@ -32,6 +32,35 @@ int main() {
     struct Segment { int type; size_t size; uint8_t* data; };
     struct Message { uint8_t* body; size_t body_len; unsigned ndesc; Segment descs[2]; };
     Message msg{nullptr, 0, 1, {{1, 64, bytes.data()}, {3, 64, bytes.data()}}};
+    uint8_t opbuf[48]{};
+    memcpy(opbuf, "operation", 10);
+    uint32_t wire = 0x4000;
+    memcpy(opbuf + 12, &wire, 4);
+    Message req{opbuf, 24, 0, {}};
+    for (uint64_t op = 0; op < 5; ++op) {
+      memcpy(opbuf + 16, &op, 8);
+      assert(key_operation(req) == (op < 4 ? op + 1 : 0));
+    }
+    opbuf[16] = 1;
+    req.body_len = 23;
+    assert(!key_operation(req));
+    req.body_len = 0;
+    req.ndesc = 1;
+    req.descs[0] = {1, 24, opbuf};
+    assert(key_operation(req) == 2);
+    req.body_len = 24;
+    assert(!key_operation(req));
+    req.body_len = 0;
+    req.descs[0].size = SIZE_MAX;
+    assert(!key_operation(req));
+    req.descs[0].size = 24;
+    opbuf[13] = 0x30;
+    assert(!key_operation(req));
+    assert(key_result(ErrorHint{4, -25300}) == KeyMiss);
+    assert(key_result(ErrorHint{4, -25308}) == KeyError);
+    assert(key_result(ErrorHint{4, -25300, true}) == KeyUnknown);
+    assert(key_result(ErrorHint{8, -25300}) == KeyUnknown);
+    assert(key_result(ErrorHint{}) == KeyUnknown);
     Event coverage = Count;
     auto classify = [&] { return message_hint("akd", peer("Preferences"), msg, coverage); };
     assert(classify().code == -25308 && coverage == ReplyExternal);
@@ -76,6 +105,12 @@ int main() {
     assert(!hint(64).code && hint(64).event() == HiddenCode);
     enabled = true;
     program("securityd");
+    output.clear();
+    emit(KeyMiss, -25300, 2);
+    assert(output.find("op=copy-matching rc=-25300") != std::string::npos);
+    output.clear();
+    emit(KeyUnknown, 0, 100);
+    assert(output.find("op=unknown") != std::string::npos && output.find("rc=") == std::string::npos);
     output.clear();
     emit(hint(64).event(), hint(64).code, hint(64).domains);
     assert(output.find("error-code-filtered domains=4") != std::string::npos);
