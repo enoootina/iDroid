@@ -2917,10 +2917,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     // installs from stalling on host block-device flushes during boot.
     // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
     case B_fsync: case B_fsync_nocancel: {
+      const int fd = static_cast<int>(a[0]);
       struct stat st;
-      if (fstat(static_cast<int>(a[0]), &st)) *out = Sys::fail(d::EBADF_);
-      else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0])))) *out = Sys::fail(d::EINVAL_);
-      else *out = Sys::ok();
+      if (fstat(fd, &st) < 0) *out = Sys::fail(d::err(errno));
+      else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(fd))) *out = Sys::fail(d::EINVAL_);
+      else if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
+        // Persist database/WAL writes and directory entries after atomic rename.
+        // Never acknowledge a failed flush. Let the caller handle EINTR.
+        threads::BlockingGuard bg;
+        *out = host(fsync(fd));
+      } else *out = Sys::ok();
       return true;
     }
     case B_sync: *out = Sys::ok(); return true;

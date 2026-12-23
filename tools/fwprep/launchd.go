@@ -561,22 +561,27 @@ func hasNativeJobs(jobs map[string]any) bool {
 	return false
 }
 
-func binaryLaunchdJobs(path string) (map[string]any, bool) {
+func orbitReadLaunchdCache(path string) ([]byte, map[string]any) {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
-		return nil, false
+		return nil, nil
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		return nil, false
+		return nil, nil
 	}
+	return raw, doc
+}
+
+func binaryLaunchdJobs(path string) (map[string]any, bool) {
+	_, doc := orbitReadLaunchdCache(path)
 	jobs, ok := doc["LaunchDaemons"].(map[string]any)
 	return jobs, ok
 }
 
 func hasAppCryptex(root string) bool {
-	_, err := os.Stat(filepath.Join(root, appCryptexSentinel))
-	return err == nil
+	st, err := os.Stat(filepath.Join(root, appCryptexSentinel))
+	return err == nil && st.Mode().IsRegular() && st.Size() > 0
 }
 
 func launchdPruneStamp(root string) string {
@@ -608,6 +613,112 @@ func jobProgram(job map[string]any) string {
 	return ""
 }
 
+// A matching prune stamp only identifies a policy version. A syntactically
+// valid cache can still lose an entire job or individual Mach endpoints.
+// Merge missing entries from this root's firmware only. Never replace a
+// device-specific value, an explicit disable, or a relocated job.
+func repairAccountJobs(live, stock map[string]any) bool {
+	labels := map[string]bool{
+		"com.apple.accountsd": true, "com.apple.amsaccountsd": true,
+		"com.apple.mobileactivationd": true, "com.apple.securityd": true,
+		"com.apple.mobile.keybagd": true,
+		"com.apple.AuthenticationServicesCore.AuthenticationServicesAgent": true,
+	}
+	for _, label := range accountServiceLabels {
+		labels[label] = true
+	}
+	present := make(map[string]bool)
+	for _, raw := range live {
+		if job, ok := raw.(map[string]any); ok {
+			label, _ := job["Label"].(string)
+			present[label] = true
+		}
+	}
+	changed := false
+	for key, raw := range stock {
+		job, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		label, _ := job["Label"].(string)
+		if !labels[label] || job["Disabled"] == true {
+			continue
+		}
+		if _, exists := live[key]; !exists && !present[label] {
+			live[key] = job
+			present[label] = true
+			changed = true
+			continue
+		}
+		cur, ok := live[key].(map[string]any)
+		if !ok || cur["Label"] != label || cur["Disabled"] == true || jobProgram(cur) != jobProgram(job) {
+			continue
+		}
+		want, _ := job["MachServices"].(map[string]any)
+		got, ok := cur["MachServices"].(map[string]any)
+		if !ok && cur["MachServices"] != nil {
+			continue
+		}
+		for name, value := range want {
+			if _, exists := got[name]; exists {
+				continue
+			}
+			if got == nil {
+				got = map[string]any{}
+				cur["MachServices"] = got
+			}
+			got[name] = value
+			changed = true
+		}
+	}
+	return changed
+}
+
+// Cache the audit against both files. Hash the live bytes, which are already
+// read at launch, and invalidate on replacement of the firmware source.
+func checkAccountCache(root, path, original string, app bool, raw []byte, live map[string]any) error {
+	st, err := os.Stat(original)
+	if err != nil {
+		return err
+	}
+	stamp := filepath.Join(filepath.Dir(path), ".orbit-account-v1")
+	key := func(data []byte) string {
+		return fmt.Sprintf("%t %s%s", app, ownJobsStamp(root, st), launchdChecksum(data))
+	}
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == key(raw) {
+		return nil
+	}
+	var stock map[string]any
+	source, err := os.ReadFile(original)
+	if err != nil {
+		return err
+	}
+	if _, err := plist.Unmarshal(source, &stock); err != nil {
+		// A damaged backup must not block a previously bootable installation.
+		return nil
+	}
+	pruneLaunchdDocWith(stock, false, app, false)
+	jobs, ok := live["LaunchDaemons"].(map[string]any)
+	if !ok || jobs == nil {
+		return nil
+	}
+	expected, ok := stock["LaunchDaemons"].(map[string]any)
+	if !ok || !hasNativeJobs(expected) {
+		return nil
+	}
+	if repairAccountJobs(jobs, expected) {
+		raw, err = plist.Marshal(live, plist.BinaryFormat)
+		if err != nil {
+			return err
+		}
+		if err := writeLaunchdCache(path, raw); err != nil {
+			return err
+		}
+	}
+	_ = writeFileAtomic(stamp, []byte(key(raw)))
+	return nil
+}
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
@@ -636,7 +747,11 @@ func pruneLaunchdCache(root string) error {
 	current := stampErr == nil && string(stamp) == wantStamp
 	if origErr == nil {
 		if current {
-			if jobs, ok := binaryLaunchdJobs(cachePath); ok && (watch || hasNativeJobs(jobs)) {
+			data, live := orbitReadLaunchdCache(cachePath)
+			if jobs, ok := live["LaunchDaemons"].(map[string]any); ok && (watch || hasNativeJobs(jobs)) {
+				if !watch && !isTV(root) && !isMac(root) {
+					return checkAccountCache(root, cachePath, origPath, appCryptex, data, live)
+				}
 				return nil
 			}
 		}

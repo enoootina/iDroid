@@ -71,3 +71,8 @@ mkdir -p "$d/io/root"
 c++ -std=c++20 -Wall -Wextra -Werror -O2 -Ikernel "$d/io.cpp" -Wl,--wrap=fsync,--wrap=write -o "$d/io-test"
 timeout 10 "$d/io-test" "$d/io/root"
 echo 'Interrupted sync and stalled-write tests passed'
+
+sed -n '/^    case B_fsync: case B_fsync_nocancel: {$/,/^    }$/p' kernel/bsd_fs.cpp > "$d/orbit_fsync_case.inc"
+test -s "$d/orbit_fsync_case.inc"
+c++ -std=c++20 -Wall -Wextra -Werror -O2 -I"$d" tests/host/orbit_fsync_test.cpp -Wl,--wrap=fsync -o "$d/flush"
+"$d/flush" "$d"
