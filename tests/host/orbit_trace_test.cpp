@@ -360,6 +360,18 @@ int main() {
     test(ext,3,false);
     test({0xff},4,true);
     assert(kt4_failures.load() == before+6);
+    for (const char* combined : {"ocwe","ocww"}) {
+      op.clear();
+      write_tlv(op,kTagUtf8,reinterpret_cast<const uint8_t*>(combined),4);
+      Bytes req, data, out{1};
+      write_octet(data,kt.data(),kt.size());
+      write_dict(req,{make_dict_entry("o",op.data(),op.size()),
+          make_dict_entry("bc",bc.data(),bc.size()),make_dict_entry("kt",kt.data(),kt.size()),
+          make_dict_entry("d",data.data(),data.size())});
+      assert(ref_key_method(0,req.data(),req.size(),out)==kReturnUnsupported && out.empty());
+      assert(unsupported_family({req.data(),req.size()})==RefCombined);
+    }
+    assert(kt4_failures.load()==before+8);
     role = nullptr;
     output.clear();
   }

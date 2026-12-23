@@ -8,6 +8,10 @@ if [ ! -d "$ANDROID_NDK" ]; then yes | "$sdk" "ndk;29.0.14206865" >/dev/null || 
 if [ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ] && [ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
   yes | "$sdk" 'platforms;android-37.0' >/dev/null || test -f "$ANDROID_HOME/platforms/android-37.0/android.jar"
 fi
+# Android-independent profile and JCA tests. Hardware status is device-only.
+probe_classes="$(mktemp -d)"
+javac --release 8 -Xlint:-options -d "$probe_classes" app/src/dev/idroid/panel/OrbitP256.java tests/host/OrbitP256Test.java
+java -ea -cp "$probe_classes" dev.idroid.panel.OrbitP256Test
 scripts/build.sh
 scripts/build-fwprep.sh android
 # Keep Java and native class paths intact. Give the app and its providers a private namespace.

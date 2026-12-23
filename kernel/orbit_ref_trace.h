@@ -34,14 +34,15 @@ inline Event unsupported_family(aks::DerView request) {
   aks::DerView op{}, name{};
   if (!aks::dict_find(request, "o", op) || !aks::read_exact_tlv(op, aks::kTagUtf8, name))
     return RefOther;
-  if (aks::str_eq(name, "oc")) {
+  const bool create = aks::str_eq(name, "oc");
+  const bool combined = aks::str_eq(name, "ocwe") || aks::str_eq(name, "ocww");
+  if (create || combined) {
     if (type_bucket(request) == 4) {
       if (role && !strcmp(role, "ctkd")) kt4_failures.fetch_add(1, std::memory_order_relaxed);
       emit(RefProfile, aks::kReturnUnsupported, request_profile(request));
     }
-    return RefCreate;
+    return create ? RefCreate : RefCombined;
   }
-  if (aks::str_eq(name, "ocwe") || aks::str_eq(name, "ocww")) return RefCombined;
   if (aks::str_eq(name, "oe") || aks::str_eq(name, "ow") || aks::str_eq(name, "od") ||
       aks::str_eq(name, "ouw") || aks::str_eq(name, "odel")) return RefBlob;
   return RefOther;

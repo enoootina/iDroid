@@ -12,9 +12,7 @@ import java.security.KeyFactory;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
-import java.security.Signature;
 import java.security.spec.ECGenParameterSpec;
-import java.security.SecureRandom;
 import java.security.MessageDigest;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -77,28 +75,59 @@ final class OrbitKeyProbe {
         // Independent, locally generated challenges only. No guest key material.
         if (strong && Build.VERSION.SDK_INT >= 31)
             report += "\nstrongbox-sign-ecdh=" + test(c, true, enroll, true, true);
+        if (enroll && strong && Build.VERSION.SDK_INT >= 31)
+            report += "\nstrongbox-lifecycle=" + lifecycle();
         return report;
     }
 
-    private static boolean matchesPeer(java.security.KeyPair pair) throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
-        generator.initialize(new ECGenParameterSpec("secp256r1"));
-        java.security.KeyPair peer = generator.generateKeyPair();
-        javax.crypto.KeyAgreement a = javax.crypto.KeyAgreement.getInstance("ECDH");
-        javax.crypto.KeyAgreement b = javax.crypto.KeyAgreement.getInstance("ECDH");
-        a.init(pair.getPrivate());
-        b.init(peer.getPrivate());
-        a.doPhase(peer.getPublic(), true);
-        b.doPhase(pair.getPublic(), true);
-        byte[] left = null, right = null;
+    // Never use guest names, persistent probe aliases or a software fallback.
+    // Exercise a new StrongBox key independently of previously pinned keys.
+    private static String lifecycle() {
+        String alias = "orbit.selftest.transient." + java.util.UUID.randomUUID();
+        KeyStore store = null;
+        boolean created = false;
+        String step = "open", result;
         try {
-            left = a.generateSecret();
-            right = b.generateSecret();
-            return left.length == 32 && MessageDigest.isEqual(left, right);
+            store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (store.containsAlias(alias)) return "collision";
+            int required = KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_AGREE_KEY;
+            step = "generate";
+            KeyPairGenerator gen = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
+            gen.initialize(new KeyGenParameterSpec.Builder(alias, required | KeyProperties.PURPOSE_VERIFY)
+                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_SHA256).setIsStrongBoxBacked(true).build());
+            java.security.PublicKey original = gen.generateKeyPair().getPublic();
+            created = true;
+            step = "reload";
+            KeyStore reopened = KeyStore.getInstance("AndroidKeyStore");
+            reopened.load(null);
+            PrivateKey key = (PrivateKey) reopened.getKey(alias, null);
+            java.security.PublicKey pub = reopened.getCertificate(alias).getPublicKey();
+            step = "profile";
+            KeyInfo info = KeyFactory.getInstance("EC", "AndroidKeyStore").getKeySpec(key, KeyInfo.class);
+            if (!OrbitP256.profile(info.getSecurityLevel(), KeyProperties.SECURITY_LEVEL_STRONGBOX,
+                    info.getKeySize(), info.getPurposes(), required) || key.getFormat() != null ||
+                    !OrbitP256.compatible(pub) || !MessageDigest.isEqual(original.getEncoded(), pub.getEncoded()))
+                throw new java.security.InvalidKeyException();
+            step = "agreement";
+            if (!OrbitP256.matchesPeer(new java.security.KeyPair(pub,key))) throw new java.security.InvalidKeyException();
+            step = "signature";
+            if (!OrbitP256.localSignature(key,pub)) throw new java.security.SignatureException();
+            result = "verified";
+        } catch (Exception | LinkageError failure) {
+            result = "failed-at-" + step;
         } finally {
-            if (left != null) java.util.Arrays.fill(left, (byte) 0);
-            if (right != null) java.util.Arrays.fill(right, (byte) 0);
+            if (created) {
+                try {
+                    store.deleteEntry(alias);
+                    if (store.containsAlias(alias)) result = "cleanup-incomplete";
+                } catch (Exception | LinkageError failure) {
+                    result = "cleanup-failed";
+                }
+            }
         }
+        return result;
     }
 
     private static String test(Context c, boolean strong, boolean enroll) {
@@ -138,36 +167,25 @@ final class OrbitKeyProbe {
             if (pinned && (marker.length() != fingerprint.length ||
                     !MessageDigest.isEqual(fingerprint, Files.readAllBytes(marker.toPath()))))
                 return "mismatch-preserved";
-            if (agree) {
-                step = "agreement";
-                if (!matchesPeer(new java.security.KeyPair(pub, key))) return "agreement-failed";
-            }
-            if (sign) {
-                step = "sign";
-                byte[] sample = new byte[32];
-                new SecureRandom().nextBytes(sample);
-                Signature sig = Signature.getInstance("SHA256withECDSA");
-                sig.initSign(key);
-                sig.update(sample);
-                byte[] signature = sig.sign();
-                step = "verify";
-                Signature verify = Signature.getInstance("SHA256withECDSA");
-                verify.initVerify(pub);
-                verify.update(sample);
-                if (!verify.verify(signature)) return "verification-failed";
-            }
-            step = "level";
+            step = "profile";
+            if (!OrbitP256.compatible(pub) || key.getFormat() != null) return "unexpected-key";
             String level = "unknown";
             if (Build.VERSION.SDK_INT >= 31) {
                 KeyInfo info = KeyFactory.getInstance("EC", "AndroidKeyStore").getKeySpec(key, KeyInfo.class);
-                if (agree && sign) {
-                    int need = KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_AGREE_KEY;
-                    if ((info.getPurposes() & need) != need || info.getKeySize() != 256)
-                        return "unexpected-profile";
-                }
+                int need = (agree ? KeyProperties.PURPOSE_AGREE_KEY : 0) |
+                    (sign ? KeyProperties.PURPOSE_SIGN : 0);
+                if (!OrbitP256.profile(info.getSecurityLevel(),
+                        strong ? KeyProperties.SECURITY_LEVEL_STRONGBOX : info.getSecurityLevel(),
+                        info.getKeySize(), info.getPurposes(), need)) return "unexpected-profile";
                 level = Integer.toString(info.getSecurityLevel());
-                if (strong && info.getSecurityLevel() != KeyProperties.SECURITY_LEVEL_STRONGBOX)
-                    return "unexpected-level";
+            }
+            if (agree) {
+                step = "agreement";
+                if (!OrbitP256.matchesPeer(new java.security.KeyPair(pub, key))) return "agreement-failed";
+            }
+            if (sign) {
+                step = "signature";
+                if (!OrbitP256.localSignature(key,pub)) return "signature-check-failed";
             }
             if (!pinned) {
                 step = "pin";
