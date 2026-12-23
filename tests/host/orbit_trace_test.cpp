@@ -47,6 +47,16 @@ int main() {
     const std::vector<uint8_t> unique26{98,112,108,105,115,116,49,55,160,121,0,0,0,0,0,0,0,208,61,0,0,0,0,0,0,0,119,78,83,67,111,100,101,0,24,111,160,254,255,255,255,255,255,121,78,83,68,111,109,97,105,110,0,120,84,101,115,116,79,110,101,0,208,94,0,0,0,0,0,0,0,130,26,0,24,110,160,254,255,255,255,255,255,130,43,0,120,84,101,115,116,84,119,111,0,208,121,0,0,0,0,0,0,0,130,26,0,24,109,160,254,255,255,255,255,255,130,43,0,130,53,0};
     const std::vector<uint8_t> repeat26{98,112,108,105,115,116,49,55,160,115,0,0,0,0,0,0,0,208,61,0,0,0,0,0,0,0,119,78,83,67,111,100,101,0,24,111,160,254,255,255,255,255,255,121,78,83,68,111,109,97,105,110,0,120,84,101,115,116,79,110,101,0,208,88,0,0,0,0,0,0,0,130,26,0,24,111,160,254,255,255,255,255,255,130,43,0,130,53,0,208,115,0,0,0,0,0,0,0,130,26,0,24,111,160,254,255,255,255,255,255,130,43,0,130,53,0};
     const std::vector<uint8_t> domains26{98,112,108,105,115,116,49,55,160,94,0,0,0,0,0,0,0,208,61,0,0,0,0,0,0,0,119,78,83,67,111,100,101,0,24,111,160,254,255,255,255,255,255,121,78,83,68,111,109,97,105,110,0,120,84,101,115,116,79,110,101,0,208,94,0,0,0,0,0,0,0,130,26,0,24,111,160,254,255,255,255,255,255,130,43,0,120,84,101,115,116,84,119,111,0};
+    const std::vector<uint8_t> extra27{98,112,108,105,115,116,49,55,160,134,0,0,0,0,0,0,0,208,67,0,0,0,0,0,0,0,119,78,83,67,111,100,101,0,18,146,228,121,78,83,68,111,109,97,105,110,0,127,17,18,99,111,109,46,97,112,112,108,101,46,65,117,116,104,75,105,116,0,208,113,0,0,0,0,0,0,0,130,26,0,18,248,255,130,37,0,127,17,25,99,111,109,46,97,112,112,108,101,46,67,114,121,112,116,111,84,111,107,101,110,75,105,116,0,208,134,0,0,0,0,0,0,0,130,26,0,18,145,1,130,37,0,130,86,0};
+    auto hit = read(extra27);
+    assert(hit.used == 3 && hit.ambiguous && !hit.code);
+    assert(hit.details[0].code == -7022 && hit.details[1].code == -8 && hit.details[2].code == 401);
+    assert(hit.details[0].label && hit.details[1].label != hit.details[0].label);
+    assert(hit.details[1].label == hit.details[2].label);
+    assert(!strcmp(domain_labels[hit.details[0].label],"com.apple.AuthKit"));
+    assert(!label_for(65536,"com.apple.AuthKit.extra"));
+    assert(!label_for(65536,std::string_view("com.apple.AuthKit\0extra",23)));
+    assert(!read(private17).details[0].code && !read(private17).details[0].label);
     auto separate = read(unique26);
     assert(separate.used == 3 && !separate.code && !separate.details[0].code);
     assert(separate.details[0].tag && separate.details[0].tag == separate.details[2].tag);
@@ -246,6 +256,17 @@ int main() {
     assert(output.find("depth=2 domains=8 repeats=1 code=filtered") != std::string::npos);
     output.clear();
     uint8_t status[16] = {'s','t','a','t','u','s',0,0,0,32,0,0,1};
+    Message external{nullptr,0,1,{{1,16,status},{3,16,status}}};
+    assert(message_status(external,ReplyExternal)==1);
+    assert(!message_status(external,ReplyPartial));
+    external.ndesc=2;
+    assert(!message_status(external,ReplyExternal));
+    emit(KeyRequest,0,(2u<<6) | 1,42);
+    assert(output.find("op=add class-hint=unknown result=pending ticket=42")!=std::string::npos);
+    output.clear();
+    emit(ErrorDetail,-8,65536u|(1u<<17)|(1u<<23),1,label_for(65536,"com.apple.CryptoTokenKit"),23);
+    assert(output.find("rc=-8 tag=1 domain=com.apple.CryptoTokenKit ticket=23")!=std::string::npos);
+    output.clear();
     assert(key_status(status,16) == 1 && !key_status(status,15));
     status[12] = 0;
     assert(key_status(status,16) == 2);
@@ -326,12 +347,21 @@ int main() {
       assert(ref_key_method(0,req.data(),req.size(),out) == kReturnUnsupported && out.empty());
       assert(unsupported_family(v) == RefCreate);
     };
+    role = "ctkd";
+    const auto calls = aks_calls.load();
+    int32_t rc27 = 0;
+    { Method method{AKS,43,rc27}; }
+    assert(aks_calls.load() == calls+1);
+    const auto before = kt4_failures.load();
     test({},0,false);
     test({},1,true);
     test(acl,2,false);
     test(ext,3,true);
     test(ext,3,false);
     test({0xff},4,true);
+    assert(kt4_failures.load() == before+6);
+    role = nullptr;
+    output.clear();
   }
   program("akd");
   assert(output.empty());

@@ -549,7 +549,7 @@ uint32_t port_for_key(uint64_t key) {
 static uint8_t key_ops[kMaxNames]{};
 // All lookups run under the IPC lock. A reused slot is invalidated even if
 // a send-once right is destroyed without a reply. Tickets are local counters.
-struct OrbitWindow { uint32_t ticket, snapshot; };
+struct OrbitWindow { uint32_t ticket, snapshot, aks; };
 static OrbitWindow orbit_windows[kMaxNames]{};
 static uint32_t orbit_ticket;
 static unsigned orbit_sample() {
@@ -1675,7 +1675,7 @@ struct UndoRight {
 };
 
 struct CopyoutMeta {
-  unsigned orbit_begin = 0;
+  unsigned orbit_begin = 0, key_request = 0, key_ticket = 0;
   uint32_t size;
   uint32_t reply_name;
   uint32_t local_name;
@@ -1788,13 +1788,19 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
       const auto slot = index_of(meta.reply_name);
       if (!strcmp(orbit_trace::role,"securityd") && orbit_trace::reply_route("securityd",peer)) {
         const unsigned op = orbit_trace::key_operation(*m);
-        if (op) key_ops[slot] = static_cast<uint8_t>(op | (orbit_trace::item_class_hint(m->body,m->body_len) << 3));
+        const auto cat = op ? orbit_trace::item_class_hint(m->body,m->body_len) : 0u;
+        key_ops[slot] = static_cast<uint8_t>(op | (cat << 3));
+        orbit_ticket = orbit_ticket % 0x7ffffffu + 1;
+        meta.key_request = (peer << 6) | key_ops[slot];
+        meta.key_ticket = orbit_ticket;
+        orbit_windows[slot] = {(orbit_ticket << 5) | peer,0,0};
       }
       if ((!strcmp(orbit_trace::role,"ctkd") && peer == 2) ||
           (!strcmp(orbit_trace::role,"akd") && (peer == 17 || (peer >= 19 && peer <= 21)))) {
         orbit_ticket = orbit_ticket % 0x7ffffffu + 1;
         meta.orbit_begin = (orbit_ticket << 5) | peer;
-        orbit_windows[slot] = {meta.orbit_begin, orbit_sample()};
+        orbit_windows[slot] = {meta.orbit_begin, orbit_sample(),
+            orbit_trace::aks_calls.load(std::memory_order_relaxed)};
       }
     }
   }
@@ -2089,6 +2095,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     }
     if (got) {
       if (uint64_t err = finish_copyout_msg(got, meta, buf, options, aux)) return err;
+      if (meta.key_request) orbit_trace::emit(orbit_trace::KeyRequest,0,meta.key_request,meta.key_ticket);
       if (meta.orbit_begin) orbit_trace::emit(orbit_trace::FlowBegin,0,meta.orbit_begin);
       if (meta.io_interest) {
         IpcHold h;
@@ -4331,8 +4338,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                   if (receiver >= 0 && receiver < static_cast<int>(kMaxTasks) && g->tasks[receiver].used)
                     account_peer = orbit_trace::peer(g->tasks[receiver].comm);
                   hint = orbit_trace::message_hint(orbit_trace::role, account_peer, *m, coverage);
-                  if (key_op && !strcmp(orbit_trace::role,"securityd") && !m->ndesc)
-                    key_status_hint = orbit_trace::key_status(m->body,m->body_len);
+                  if (key_op && !strcmp(orbit_trace::role,"securityd"))
+                    key_status_hint = orbit_trace::message_status(*m,coverage);
                   if (account_peer == 13 && !strcmp(orbit_trace::role,"akd"))
                     orbit_trace::token_calls.fetch_add(1,std::memory_order_relaxed);
                   if (coverage != orbit_trace::Count &&
@@ -4399,15 +4406,17 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       }
       deallocs.run();
       // Window counts are process-wide observations, never a causal link.
-      if (!send_err && flow.ticket && (flow.ticket & 31u) == account_peer && orbit_trace::role) {
+      const unsigned ticket = (flow.ticket & 31u) == account_peer ? flow.ticket >> 5 : 0u;
+      if (!send_err && ticket && orbit_trace::role && strcmp(orbit_trace::role,"securityd")) {
         const unsigned delta = orbit_sample() - flow.snapshot;
-        orbit_trace::emit(orbit_trace::FlowEnd, static_cast<int>(delta > 255 ? 255 : delta), flow.ticket);
+        orbit_trace::emit(orbit_trace::FlowEnd, static_cast<int>(delta > 255 ? 255 : delta), flow.ticket,
+            orbit_trace::aks_calls.load(std::memory_order_relaxed) - flow.aks);
       }
-      if (!send_err && coverage != orbit_trace::Count && orbit_trace::role && !strcmp(orbit_trace::role, "securityd")) {
+      if (!send_err && ticket && coverage != orbit_trace::Count && orbit_trace::role && !strcmp(orbit_trace::role, "securityd")) {
         const unsigned status = coverage == orbit_trace::ReplyPartial ? 8u :
             hint.ambiguous ? 7u : hint.filtered ? 6u :
             hint.domains ? (!hint.code ? 0u : hint.domains == 4 && hint.code == -25300 ? 4u : 5u) : key_status_hint;
-        orbit_trace::emit(orbit_trace::KeyOutcome, static_cast<int>(status), (account_peer << 6) | (key_class << 3) | key_op);
+        orbit_trace::emit(orbit_trace::KeyOutcome, static_cast<int>(status), (account_peer << 6) | (key_class << 3) | key_op,ticket);
         const auto result = orbit_trace::key_result(hint);
         orbit_trace::emit(result, result == orbit_trace::KeyUnknown ? 0 : hint.code, key_op);
       }
@@ -4422,7 +4431,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           const auto& row = hint.details[j];
           const auto count = row.repeats > 511 ? 511u : row.repeats;
           const unsigned meta = row.domain | (row.level << 17) | (count << 23);
-          orbit_trace::emit(orbit_trace::ErrorDetail,row.code,meta,row.tag);
+          orbit_trace::emit(orbit_trace::ErrorDetail,row.code,meta,row.tag,row.label,ticket);
         }
         if (hint.overflow) orbit_trace::emit(orbit_trace::ErrorDetail,0);
       }

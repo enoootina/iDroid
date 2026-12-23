@@ -8,6 +8,25 @@
 namespace idroid::orbit_trace {
 // A local hint only. Use bounded copies already owned by IPC, never guest
 // addresses. Never retain a body pointer or print strings/unknown codes.
+// Decode only complete NSDomain strings, including UTF-16LE and trailing NUL.
+inline unsigned label_for(unsigned domain, std::string_view raw) {
+  if (domain && domain < 65536 && !(domain & (domain-1)))
+    return 1u + static_cast<unsigned>(__builtin_ctz(domain));
+  if (domain != 65536 || raw.empty() || raw.size() > 162) return 0;
+  char ascii[81]{};
+  const unsigned step = raw.size() >= 2 && !raw[1] ? 2 : 1;
+  if (raw.size()%step || raw.size()/step > sizeof ascii) return 0;
+  size_t len = 0;
+  for (size_t j=0; j<raw.size(); j+=step) {
+    if (step==2 && raw[j+1]) return 0;
+    if (!raw[j] && j+step == raw.size()) break;
+    if (raw[j] < 32 || raw[j] > 126) return 0;
+    ascii[len++] = raw[j];
+  }
+  for (unsigned j=1; j<label_count; ++j)
+    if (std::string_view(ascii,len) == domain_labels[j]) return j;
+  return 0;
+}
 struct ErrorHint {
   unsigned domains = 0;
   int code = 0;
@@ -17,13 +36,13 @@ struct ErrorHint {
   int cause_code = 0;
   bool primary = false;
   unsigned plist17 = 0;
-  // Only allowlisted codes cross the IPC lock. Group identical diagnostic
+  // Only bounded diagnostic codes cross the IPC lock. Group identical diagnostic
   // tuples, never infer that two unlisted domains represent the same service.
-  struct Detail { unsigned domain; int code; unsigned level; unsigned repeats; unsigned group; unsigned tag; };
+  struct Detail { unsigned domain; int code; unsigned level; unsigned repeats; unsigned group; unsigned tag; unsigned label; };
   Detail details[8]{};
   unsigned used = 0;
   bool overflow = false;
-  void add(unsigned domain, int value, unsigned level, unsigned repeats = 1, unsigned group = 0, unsigned tag = 0) {
+  void add(unsigned domain, int value, unsigned level, unsigned repeats = 1, unsigned group = 0, unsigned tag = 0, unsigned label = 0) {
     for (unsigned j = 0; j < used; ++j) {
       auto& row = details[j];
       if (row.domain == domain && row.code == value && row.level == level &&
@@ -33,13 +52,13 @@ struct ErrorHint {
       }
     }
     if (used == 8) { overflow = true; return; }
-    details[used++] = {domain,value,level,repeats,group,tag};
+    details[used++] = {domain,value,level,repeats,group,tag,label};
   }
   void include(const ErrorHint& other) {
     const unsigned offset = used;
     for (unsigned j = 0; j < other.used; ++j) {
       const auto& d = other.details[j];
-      add(d.domain,d.code,d.level,d.repeats,d.group ? offset+j+1 : 0,d.tag ? offset+d.tag : 0);
+      add(d.domain,d.code,d.level,d.repeats,d.group ? offset+j+1 : 0,d.tag ? offset+d.tag : 0,d.label);
     }
     overflow |= other.overflow;
   }
@@ -156,7 +175,12 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
             break;
           }
       }
-      records.add(domain,safe.code,depth,1,group,tag);
+      // Small signed status codes are diagnostic only in a parsed NSError.
+      // Keep them out of the heuristic byte scanner and success classification.
+      const unsigned label = label_for(domain,name);
+      const int diagnostic = !name.empty() && value >= -32768 && value <= 4095
+          ? static_cast<int>(value) : safe.code;
+      records.add(domain,diagnostic,depth,1,group,tag,label);
       if (records.used != before) {
         seen[before] = {name,value,domain,depth};
         distinct = records.used;
@@ -357,6 +381,24 @@ inline unsigned key_status(const uint8_t* b, size_t n) {
     else return 0;
   }
   return found;
+}
+// A port descriptor alone does not preclude a valid inline result.
+template<class Message>
+inline unsigned message_status(const Message& msg, Event coverage) {
+  if ((coverage != ReplyExternal && coverage != ReplyInline) || msg.ndesc > 8) return 0;
+  unsigned status = key_status(msg.body,msg.body_len);
+  if (!status && msg.body && msg.body_len && msg.body_len <= 32768) {
+    const std::string_view body(reinterpret_cast<const char*>(msg.body),msg.body_len);
+    if (body.find("error") != body.npos || body.find("status") != body.npos) return 0;
+  }
+  for (uint32_t j=0; j<msg.ndesc; ++j) {
+    const auto& d=msg.descs[j];
+    if ((d.type != 1 && d.type != 3) || !d.size) continue;
+    if (status || !d.data) return 0;
+    status = key_status(d.data,d.size);
+    if (!status) return 0;
+  }
+  return status;
 }
 inline Event key_result(const ErrorHint& h) {
   if (h.domains != 4 || h.event() != ErrorDomainHint) return KeyUnknown;
