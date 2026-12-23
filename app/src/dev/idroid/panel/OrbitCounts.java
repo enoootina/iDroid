@@ -21,6 +21,24 @@ final class OrbitCounts {
             bits |= 1 << FLAGS.length;
         return bits;
     }
+    // Fixed vocabulary only. Never copy free text, guest data, or guest identifiers.
+    private static final java.util.regex.Pattern EVENT = java.util.regex.Pattern.compile(
+        "OrbitIOS t=([0-9]{1,12})[.]([0-9]{3}) role=(akd|adid|ctkd|securityd|AuthKitUIService|Preferences|nsurlsessiond|appleaccountd|accountsd|trustd) stage=" +
+        "(account-fields|flow-begin|flow-end|account-send|account-send-once|kt4-profile|keychain-error|keychain-open|accounts-open|sys-error|error-record|start|rx|tx|keychain-miss|ref-create|ref-combined|reply-partial) ");
+    private static final java.util.regex.Pattern FIELD = java.util.regex.Pattern.compile(
+        " (?:peer=(?:[1-9]|1[0-9]|2[0-2])|ticket=[0-9]{1,7}|phase=(?:unknown|start|end|multiple)|" +
+        "window=[0-9]{1,3}|aks-calls=[0-9]{1,4}|adid-sends=[0-9]{1,4}|rc=(?:-3|-43004|-800[147]|-7018|-25300|-536870201|[0-9]{1,3})|" +
+        "method=[0-9]{1,3}|op=(?:add|update|delete|copy-matching)|(?:adi-43004|adi-domain-43004|linked-8004-43004|end-description)=[01])(?= )");
+    static String timeline(String line) {
+        if (!line.contains("OrbitIOS t=")) return null;
+        java.util.regex.Matcher m = EVENT.matcher(line);
+        if (!m.find()) return null;
+        StringBuilder out = new StringBuilder(m.group(1)).append('.').append(m.group(2))
+                .append(' ').append(m.group(3)).append(' ').append(m.group(4));
+        java.util.regex.Matcher f = FIELD.matcher(line).region(m.end()-1,line.length());
+        while (f.find() && out.length() < 200) out.append(f.group());
+        return out.toString();
+    }
     static void watch(Process child, File log) {
         new Thread(() -> {
             try (RandomAccessFile in = new RandomAccessFile(log, "r")) {
@@ -39,7 +57,10 @@ final class OrbitCounts {
                                 if (line.length()<1024) line.append((char)buf[j]);
                                 continue;
                             }
-                            int bits = classify(line.append(' ').toString());
+                            String sample = line.append(' ').toString();
+                            int bits = classify(sample);
+                            String event = timeline(sample);
+                            if (event != null) android.util.Log.i("OrbitStages", event);
                             line.setLength(0);
                             for (int k=0; k<counts.length; k++)
                                 if ((bits & (1<<k)) != 0) { counts[k]++; changed=true; }

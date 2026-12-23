@@ -12,10 +12,11 @@ namespace idroid::orbit_trace {
 // from an NSError code or infer a provisioning phase from ticket order.
 struct AccountFields {
   unsigned http = 0, phases = 0;
-  bool adi_error = false;
+  bool adi_error = false, end_description = false;
   bool adi_domain = false, adi_link = false;
   unsigned flags() const {
-    return phases | ((adi_error || adi_domain) ? 4u : 0u) | (adi_domain ? 8u : 0u) | (adi_link ? 16u : 0u);
+    return phases | ((adi_error || adi_domain) ? 4u : 0u) | (adi_domain ? 8u : 0u) | (adi_link ? 16u : 0u) |
+           (end_description ? 32u : 0u);
   }
   void status(uint64_t n) {
     if (n < 100 || n > 599 || (http && http != n)) http = 600;
@@ -25,6 +26,7 @@ struct AccountFields {
     if (other.http) status(other.http);
     phases |= other.phases;
     adi_error |= other.adi_error;
+    end_description |= other.end_description;
     adi_domain |= other.adi_domain;
     adi_link |= other.adi_link;
   }
@@ -165,6 +167,7 @@ class Plist17 {
           // Exact public diagnostic strings only. No text is copied to the trace.
           if (matches(item,"ADIProvisioningEnd failed. Error: -43004")) {
             parsed.phases |= 2;
+            parsed.end_description = true;
             parsed.adi_error = true;
           }
         } else if (f.field == 5) {

@@ -76,6 +76,7 @@ int main() {
       assert(flat.fields.adi_domain && !flat.fields.adi_link);
     }
     assert(!read(adi31_2).fields.adi_domain && !read(adi31_2).fields.adi_link);
+    assert((read(adi31_3).fields.flags() & 32u) && !(read(adi31_6).fields.flags() & 32u));
     assert(read(adi31_3).fields.phases==2 && !read(adi31_6).fields.phases);
     auto end = read(end30);
     assert(end.used==3 && end.code==-7018 && end.cause_code==-8004);

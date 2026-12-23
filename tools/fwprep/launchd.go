@@ -629,13 +629,21 @@ func repairAccountJobs(live, stock map[string]any) bool {
 		labels[label] = true
 	}
 	present := make(map[string]bool)
+	// Reserve even disabled or customized registrations. Repair must never
+	// grant a second job an existing endpoint in this launchd namespace.
+	claimed := make(map[string]bool)
 	for _, raw := range live {
 		if job, ok := raw.(map[string]any); ok {
 			label, _ := job["Label"].(string)
 			present[label] = true
+			services, _ := job["MachServices"].(map[string]any)
+			for name := range services {
+				claimed[name] = true
+			}
 		}
 	}
 	changed := false
+jobs:
 	for key, raw := range stock {
 		job, ok := raw.(map[string]any)
 		if !ok {
@@ -645,7 +653,17 @@ func repairAccountJobs(live, stock map[string]any) bool {
 		if !labels[label] || job["Disabled"] == true {
 			continue
 		}
+		want, _ := job["MachServices"].(map[string]any)
 		if _, exists := live[key]; !exists && !present[label] {
+			// Restore a missing job as a unit or leave it absent.
+			for name := range want {
+				if claimed[name] {
+					continue jobs
+				}
+			}
+			for name := range want {
+				claimed[name] = true
+			}
 			live[key] = job
 			present[label] = true
 			changed = true
@@ -655,13 +673,12 @@ func repairAccountJobs(live, stock map[string]any) bool {
 		if !ok || cur["Label"] != label || cur["Disabled"] == true || jobProgram(cur) != jobProgram(job) {
 			continue
 		}
-		want, _ := job["MachServices"].(map[string]any)
 		got, ok := cur["MachServices"].(map[string]any)
 		if !ok && cur["MachServices"] != nil {
 			continue
 		}
 		for name, value := range want {
-			if _, exists := got[name]; exists {
+			if claimed[name] {
 				continue
 			}
 			if got == nil {
@@ -669,6 +686,7 @@ func repairAccountJobs(live, stock map[string]any) bool {
 				cur["MachServices"] = got
 			}
 			got[name] = value
+			claimed[name] = true
 			changed = true
 		}
 	}
