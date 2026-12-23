@@ -121,6 +121,11 @@ Transfers& transfers() {
 }
 bool g_sileo_enabled = true;  // the packages' IOKit services are published
 int32_t self_pid() { return 4242; }
+Cred& cred() {
+  static Cred c{};
+  return c;
+}
+bool path_of(int32_t, char*, size_t) { return false; }
 }  // namespace proc
 
 namespace commpage {
@@ -2016,6 +2021,19 @@ static void test_keystore() {
   expect("AppleKeyStore extended device state", call(35, 4096, &p35), 0);
   expect("AppleKeyStore extended device state is sls=3", inbandFrom(p35) == sls, 1);
   expect("AppleKeyStore selectors 17 and 35 reply alike", inbandFrom(p17) == inbandFrom(p35), 1);
+
+  // Neither an ordinary process nor root with an unknown executable can
+  // publish an unlock notification on behalf of applekeystored.
+  const bool was_mac = g_test_mac;
+  g_test_mac = true;
+  auto& cred = proc::cred();
+  const auto saved_uid = cred.euid;
+  cred.euid = 501;
+  expect("macOS AKS rejects unprivileged unlock", call(12, 0, nullptr), aks::kReturnPolicyError);
+  cred.euid = 0;
+  expect("macOS AKS rejects unknown root caller", call(12, 0, nullptr), aks::kReturnPolicyError);
+  cred.euid = saved_uid;
+  g_test_mac = was_mac;
 }
 
 static void test_surface_copyout() {
