@@ -13,6 +13,7 @@
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "log.h"
+#include "orbit_trace.h"
 #include "signals.h"
 #include "proc.h"
 #include "vm.h"
@@ -137,6 +138,24 @@ static void call(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
+  if (orbit_trace::role) {
+    const int fd = static_cast<int>(a[0]);
+    switch (n) {
+      case gen::B_read: case gen::B_read_nocancel: case gen::B_readv: case gen::B_readv_nocancel:
+      case gen::B_recvfrom: case gen::B_recvfrom_nocancel: case gen::B_recvmsg: case gen::B_recvmsg_nocancel:
+      case gen::B_recvmsg_x:
+        orbit_trace::transfer_event(fd, true, r.err, !r.err && !r.v0);
+        break;
+      case gen::B_write: case gen::B_write_nocancel: case gen::B_writev: case gen::B_writev_nocancel:
+      case gen::B_sendto: case gen::B_sendto_nocancel: case gen::B_sendmsg: case gen::B_sendmsg_nocancel:
+      case gen::B_sendmsg_x:
+        orbit_trace::transfer_event(fd, false, r.err, false);
+        break;
+      default: break;
+    }
+    if (r.err == 1 || r.err == 13 || r.err == 30 || r.err == 45 || r.err == 78)
+      orbit_trace::emit(orbit_trace::SysFailure, r.err, static_cast<unsigned>(n));
+  }
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",

@@ -21,6 +21,7 @@
 #include "iosurface.h"
 #include "lock.h"
 #include "log.h"
+#include "orbit_trace.h"
 #include "memobj.h"
 #include "proc.h"
 #include "shm.h"
@@ -4207,6 +4208,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     mig::Kobj kind = mig::Kobj::kNone;
     uint64_t kdata = 0;
     int32_t kpid = -1;
+    unsigned account_peer = 0;
     uint64_t send_err = MACH_MSG_SUCCESS;
     uint32_t waited_port = 0, waited_gen = 0;
     while (true) {
@@ -4276,6 +4278,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               if (!send_err) {
                 m->dest_right = right == R_RECEIVE ? static_cast<uint8_t>(R_SEND) : right;
                 if (right == R_SEND) m->dest_send_port = dest_id;
+                if (orbit_trace::role) {
+                  const auto receiver = g->ports[dest_id].recv_task;
+                  if (receiver >= 0 && receiver < static_cast<int>(kMaxTasks) && g->tasks[receiver].used)
+                    account_peer = orbit_trace::peer(g->tasks[receiver].comm);
+                }
                 enqueue(dest_id, m);
               } else {
                 release_right(dest_id, right);
@@ -4331,6 +4338,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         continue;
       }
       deallocs.run();
+      if (account_peer || send_err)
+        orbit_trace::emit(orbit_trace::Ipc, static_cast<int>(send_err), account_peer);
       if (send_err) return send_err;
       break;
     }

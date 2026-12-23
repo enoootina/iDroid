@@ -3031,9 +3031,10 @@ static Sys connect_socket_impl(int fd, Address& dst) {
 
 Sys connect_socket(int fd, Address& dst) {
   const auto family = dst.ptr()->sa_family;
+  const unsigned ticket = (family == AF_INET || family == AF_INET6) ? orbit_trace::begin(fd) : 0;
   auto result = connect_socket_impl(fd, dst);
   if (family == AF_INET || family == AF_INET6)
-    orbit_trace::emit(family == AF_INET ? orbit_trace::Connect4 : orbit_trace::Connect6, result.err);
+    orbit_trace::emit(family == AF_INET ? orbit_trace::Connect4 : orbit_trace::Connect6, result.err, ticket);
   return result;
 }
 
@@ -3062,7 +3063,7 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
-  orbit_trace::emit(orbit_trace::Completion, value ? d::err(value) : 0);
+  orbit_trace::emit(orbit_trace::Completion, value ? d::err(value) : 0, orbit_trace::active(fd));
   if (!value) tcp_endpoints::connected(fd);
   return option_result(a, value ? d::err(value) : 0, n);
 }
@@ -4854,6 +4855,18 @@ uint32_t net_guest_ifindex_to_host(uint32_t gif) { return guest_ifindex_to_host(
 uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(hif); }
 
 void net_fd_closed(int fd) {
+  if (unsigned ticket = orbit_trace::forget(fd)) {
+    const int saved = errno;
+    tcp_info t{};
+    socklen_t len = sizeof t;
+    // Read-only, unlike a second SO_ERROR which consumes a pending error.
+    if (!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &t, &len)) {
+      if (t.tcpi_data_segs_out) orbit_trace::emit(orbit_trace::Tx, 0, ticket);
+      if (t.tcpi_data_segs_in) orbit_trace::emit(orbit_trace::Rx, 0, ticket);
+      orbit_trace::emit(orbit_trace::TcpClose, 0, ticket);
+    }
+    errno = saved;
+  }
   bluetooth::audio::closed(fd);
   set_inert_ctl(fd, false);
   clear_local_dgram(fd);
