@@ -11,7 +11,7 @@ namespace idroid::orbit_trace {
 // key data, file names, network peers, identifiers or request parameters.
 inline bool enabled = false;
 inline const char* role = nullptr;
-enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, ReplyInline, ReplyExternal, ReplyPartial, Count };
+enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, ReplyInline, ReplyExternal, ReplyPartial, Count };
 inline std::atomic<uint64_t> budgets[Count * 2 + 40]{};
 
 inline void emit(Event event, int code, unsigned method = 0) {
@@ -40,7 +40,7 @@ inline void emit(Event event, int code, unsigned method = 0) {
              role, label, method, code);
         break;
       }
-      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","reply-inline","reply-external","reply-partial"};
+      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","kt4-profile","reply-inline","reply-external","reply-partial"};
       static_assert(sizeof(names) / sizeof(*names) == Count);
       if (event >= ReplyInline) {
         logf("OrbitIOS t=%lld.%03ld role=%s stage=%s peer=%u",

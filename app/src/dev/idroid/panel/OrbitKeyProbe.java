@@ -73,7 +73,10 @@ final class OrbitKeyProbe {
             c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE);
         String normal = test(c, false, enroll);
         String report = "default=" + normal + "\nstrongbox=" + (strong ? test(c, true, enroll) : "not-advertised");
-        if (strong) report += "\nstrongbox-ecdh=" + (Build.VERSION.SDK_INT < 31 ? "api-unavailable" : test(c, true, enroll, true));
+        if (strong) report += "\nstrongbox-ecdh=" + (Build.VERSION.SDK_INT < 31 ? "api-unavailable" : test(c, true, enroll, true, false));
+        // Independent, locally generated challenges only. No guest key material.
+        if (strong && Build.VERSION.SDK_INT >= 31)
+            report += "\nstrongbox-sign-ecdh=" + test(c, true, enroll, true, true);
         return report;
     }
 
@@ -99,11 +102,11 @@ final class OrbitKeyProbe {
     }
 
     private static String test(Context c, boolean strong, boolean enroll) {
-        return test(c, strong, enroll, false);
+        return test(c, strong, enroll, false, true);
     }
 
-    private static String test(Context c, boolean strong, boolean enroll, boolean agree) {
-        String alias = agree ? "orbit.selftest.v1.ecdh" : "orbit.selftest.v1." + (strong ? "strong" : "default");
+    private static String test(Context c, boolean strong, boolean enroll, boolean agree, boolean sign) {
+        String alias = agree && sign ? "orbit.selftest.v1.dual" : agree ? "orbit.selftest.v1.ecdh" : "orbit.selftest.v1." + (strong ? "strong" : "default");
         String step = "open";
         try {
             File marker = new File(c.getNoBackupFilesDir(), alias + ".sha256");
@@ -117,9 +120,10 @@ final class OrbitKeyProbe {
             if (!exists) {
                 step = "generate";
                 KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(alias,
-                    agree ? KeyProperties.PURPOSE_AGREE_KEY : (KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY))
+                    (agree ? KeyProperties.PURPOSE_AGREE_KEY : 0) |
+                    (sign ? KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY : 0))
                     .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"));
-                if (!agree) spec.setDigests(KeyProperties.DIGEST_SHA256);
+                if (sign) spec.setDigests(KeyProperties.DIGEST_SHA256);
                 if (strong && Build.VERSION.SDK_INT >= 28) spec.setIsStrongBoxBacked(true);
                 KeyPairGenerator gen = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
                 gen.initialize(spec.build());
@@ -137,7 +141,8 @@ final class OrbitKeyProbe {
             if (agree) {
                 step = "agreement";
                 if (!matchesPeer(new java.security.KeyPair(pub, key))) return "agreement-failed";
-            } else {
+            }
+            if (sign) {
                 step = "sign";
                 byte[] sample = new byte[32];
                 new SecureRandom().nextBytes(sample);
@@ -155,6 +160,11 @@ final class OrbitKeyProbe {
             String level = "unknown";
             if (Build.VERSION.SDK_INT >= 31) {
                 KeyInfo info = KeyFactory.getInstance("EC", "AndroidKeyStore").getKeySpec(key, KeyInfo.class);
+                if (agree && sign) {
+                    int need = KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_AGREE_KEY;
+                    if ((info.getPurposes() & need) != need || info.getKeySize() != 256)
+                        return "unexpected-profile";
+                }
                 level = Integer.toString(info.getSecurityLevel());
                 if (strong && info.getSecurityLevel() != KeyProperties.SECURITY_LEVEL_STRONGBOX)
                     return "unexpected-level";

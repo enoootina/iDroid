@@ -110,6 +110,35 @@ int main() {
   std::vector<uint8_t> empty;
   aks::write_dict(empty, {});
   assert(type_bucket({empty.data(), empty.size()}) == 257);
+  {
+    using namespace aks;
+    using Bytes = std::vector<uint8_t>;
+    Bytes op, kt, bc, acl, ext;
+    write_tlv(op, kTagUtf8, reinterpret_cast<const uint8_t*>("oc"), 2);
+    write_int(kt, 4);
+    write_int(bc, 10);
+    write_dict(acl, {});
+    write_dict(ext, {make_dict_entry("acl", acl.data(), acl.size())});
+    auto test = [&](const Bytes& data, unsigned shape, bool wrap) {
+      Bytes req, field, out{1};
+      std::vector<Bytes> entries{make_dict_entry("o",op.data(),op.size()),
+          make_dict_entry("kt",kt.data(),kt.size()), make_dict_entry("bc",bc.data(),bc.size())};
+      if (wrap) write_octet(field, data.empty() ? kt.data() : data.data(), data.size());
+      else field = data;
+      if (!field.empty()) entries.push_back(make_dict_entry("ed",field.data(),field.size()));
+      write_dict(req, entries);
+      DerView v{req.data(),req.size()};
+      assert(request_profile(v) == shape);
+      assert(ref_key_method(0,req.data(),req.size(),out) == kReturnUnsupported && out.empty());
+      assert(unsupported_family(v) == RefCreate);
+    };
+    test({},0,false);
+    test({},1,true);
+    test(acl,2,false);
+    test(ext,3,true);
+    test(ext,3,false);
+    test({0xff},4,true);
+  }
   program("akd");
   assert(output.empty());
   enabled = true;

@@ -15,11 +15,30 @@ inline unsigned type_bucket(aks::DerView request) {
   if (!aks::dict_find(request, "kt", kt) || !aks::read_int(kt, type)) return 257;
   return type >= 0 && type <= 255 ? static_cast<unsigned>(type) : 256;
 }
+// Shape only, never inspect ACL values or infer a cryptographic algorithm.
+// 0 absent, 1 empty, 2 dictionary without ACL, 3 ACL dictionary, 4 unknown.
+inline unsigned request_profile(aks::DerView request) {
+  aks::DerView ed{}, dict{}, acl{};
+  if (!aks::find_external_data(request, ed)) return 4;
+  if (!ed.data) return 0;
+  dict = ed;
+  if (ed.len && ed.data[0] == aks::kTagOctet) {
+    if (!aks::read_exact_tlv(ed, aks::kTagOctet, dict)) return 4;
+    if (!dict.len) return 1;
+  }
+  if (!aks::dict_validate(dict)) return 4;
+  if (!aks::dict_find(dict, "acl", acl)) return 2;
+  return aks::dict_validate(acl) ? 3 : 4;
+}
 inline Event unsupported_family(aks::DerView request) {
   aks::DerView op{}, name{};
   if (!aks::dict_find(request, "o", op) || !aks::read_exact_tlv(op, aks::kTagUtf8, name))
     return RefOther;
-  if (aks::str_eq(name, "oc")) return RefCreate;
+  if (aks::str_eq(name, "oc")) {
+    if (type_bucket(request) == 4)
+      emit(RefProfile, aks::kReturnUnsupported, request_profile(request));
+    return RefCreate;
+  }
   if (aks::str_eq(name, "ocwe") || aks::str_eq(name, "ocww")) return RefCombined;
   if (aks::str_eq(name, "oe") || aks::str_eq(name, "ow") || aks::str_eq(name, "od") ||
       aks::str_eq(name, "ouw") || aks::str_eq(name, "odel")) return RefBlob;
