@@ -6110,6 +6110,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
+      aks::MacKeyDomain mac_domain{};
       if (cls == "AppleKeyStore" && identity::mac()) {
         if (!g_mac_bags) { out.ret = aks::kReturnError; return true; }
         const uint32_t uid = proc::cred().euid;
@@ -6134,7 +6135,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               (selector != 3 && inband_out) ||
               (selector == 2 && count > 7) ||
               (selector == 6 && (count || inband.size() != aks::MacBags::kSize)) ||
-              (selector == 5 && (count < 2 || count > 5 || scalars[0] != 1)) ||
+              (selector == 5 && (count < 2 || count > 5)) ||
               ((selector == 3 || selector == 4 || selector == 13) && count != 1)) {
             out.ret = kIOReturnBadArgument;
             return true;
@@ -6143,10 +6144,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           auto& bags = g_mac_bags->bags;
           if (start) {
             out.ret = bags.begin(pid, selector == 6 ? reinterpret_cast<const uint8_t*>(inband.data()) : nullptr,
-                                 selector == 6 ? inband.size() : 0);
-            oscal[0] = 1;
+                                 selector == 6 ? inband.size() : 0, oscal[0]);
           } else if (selector == 5) {
-            out.ret = bags.bind(pid, scalars[1]);
+            out.ret = bags.bind(pid, scalars[0], scalars[1]);
           } else if (selector == 3) {
             auto* e = bags.lookup(scalars[0], pid);
             if (!e) { out.ret = aks::kReturnNotFound; return true; }
@@ -6191,8 +6191,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (selector == 10 || selector == 11 || selector == 43) {
           if (scalars.empty()) { out.ret = kIOReturnBadArgument; return true; }
           shm::Hold guard(g_mac_bags->lock);
-          out.ret = g_mac_bags->bags.access(uid, scalars[0]);
+          out.ret = aks::MacKeyDomain::resolve(g_mac_bags->bags, uid, scalars[0], mac_domain);
           if (out.ret) return true;
+          scalars[0] = static_cast<uint64_t>(mac_domain.handle);
         } else {
           out.ret = kIOReturnUnsupported;
           return true;
@@ -6606,7 +6607,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::vector<uint8_t> plain;
         const int32_t r = aks::unwrap_key(handle, cls_wanted,
                                           reinterpret_cast<const uint8_t*>(inband.data()),
-                                          inband.size(), plain);
+                                          inband.size(), plain, nullptr, mac_domain.legacy_session);
         if (r) { out.ret = r; return true; }
         if (inband_out < plain.size()) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = static_cast<uint32_t>(plain.size());
@@ -6641,7 +6642,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         std::vector<uint8_t> resp;
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
-                                        reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
+                                        reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp,
+                                        aks::default_random, nullptr, mac_domain.legacy_session);
         if (r) {
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;

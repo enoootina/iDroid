@@ -106,33 +106,35 @@ int main() {
     for (auto op : {7, 10, 11, 12, 13, 14, 17, 23, 35, 40, 43, 160})
       check(!mac_requires_credential_backend(op), "mac existing operation stays reachable");
     MacBags bags{};
+    uint64_t tx = 0;
     uint8_t blob[MacBags::kSize] = {};
     constexpr uint64_t h = uint64_t(-501);
     check(bags.access(501, h) != 0 && bags.access(501, uint64_t(-2)) != 0, "mac missing bag denied");
-    check(bags.begin(8, nullptr, 0) == 0, "mac create pending user bag");
-    check(bags.change(12, 1, 8) != 0, "mac unbound bag stays closed");
-    check(!bags.lookup(1, 9) && bags.bind(9, 501) != 0, "mac staging ownership");
-    check(bags.bind(8, 499) != 0 && bags.bind(8, 501) == 0, "mac publish user bag");
+    check(bags.begin(8, nullptr, 0, tx) == 0, "mac create pending user bag");
+    check(bags.change(12, tx, 8) != 0, "mac unbound bag stays closed");
+    check(!bags.lookup(tx, 9) && bags.bind(9, tx, 501) != 0, "mac staging ownership");
+    check(bags.bind(8, tx, 499) != 0 && bags.bind(8, tx, 501) == 0, "mac publish user bag");
     check(bags.access(501, h) == kReturnPolicyError, "mac starts closed");
-    check(bags.change(12, 1, 8) == 0 && bags.access(501, h) == 0, "mac open published user bag");
+    check(bags.change(12, tx, 8) == 0 && bags.access(501, h) == 0, "mac open published user bag");
     check(bags.access(502, h) != 0 && bags.access(501, 1) != 0, "mac deny foreign and staging use");
     check(bags.record(501, blob), "mac save metadata");
-    check(bags.change(4, 1, 8) == 0 && bags.access(501, h) == 0, "mac drop pending only");
+    check(bags.change(4, tx, 8) == 0 && bags.access(501, h) == 0, "mac drop pending only");
     check(bags.change(13, h, 8) == 0 && bags.access(501, uint64_t(-2)) != 0, "mac lock also covers alias");
     check(bags.change(4, h, 8) == 0 && bags.access(501, h) != 0, "mac unload denies use");
     MacBags restored{};
-    check(restored.begin(9, blob, sizeof blob - 1) != 0, "mac truncated metadata");
+    check(restored.begin(9, blob, sizeof blob - 1, tx) != 0, "mac truncated metadata");
     blob[9] ^= 1;
-    check(restored.begin(9, blob, sizeof blob) != 0, "mac reject modified metadata");
+    check(restored.begin(9, blob, sizeof blob, tx) != 0, "mac reject modified metadata");
     blob[9] ^= 1;
-    check(restored.begin(9, blob, sizeof blob) == 0, "mac load saved metadata");
-    check(restored.bind(9, 502) != 0 && restored.bind(9, 501) == 0, "mac UID binding survives reload");
+    check(restored.begin(9, blob, sizeof blob, tx) == 0, "mac load saved metadata");
+    check(restored.bind(9, tx, 502) != 0 && restored.bind(9, tx, 501) == 0, "mac UID binding survives reload");
     check(restored.access(501, h) != 0, "mac restored user bag stays closed");
     check(restored.change(12, h, 9) == 0 && restored.access(501, h) == 0, "mac reopen after reload");
   }
 
   {
     MacBags users{};
+    uint64_t tx = 0;
     uint64_t result = 0;
     std::vector<uint8_t> data;
     auto query = [&](uint32_t uid, uint32_t op, std::vector<uint64_t> args, uint32_t cap = 256) {
@@ -145,7 +147,7 @@ int main() {
     };
     const auto alias = uint64_t(-2), user = uint64_t(-501);
     check(query(501, 7, {alias}) == kReturnNotFound, "unknown bag not reported open");
-    check(users.begin(8, nullptr, 0) == 0 && users.bind(8, 501) == 0, "registered query fixture");
+    check(users.begin(8, nullptr, 0, tx) == 0 && users.bind(8, tx, 501) == 0, "registered query fixture");
     check(query(501, 7, {alias}) == 0 && result == 1, "session reports locked");
     check(query(501, 17, {user}) == 0 && field("bh", -501) && field("sls", 1) &&
           field("ss", 4) && field("sgpe", 0), "locked state dictionary");
@@ -166,10 +168,60 @@ int main() {
     check(query(501, 7, {0x1fffffe0bULL}) != 0, "malformed state handle");
     check(users.change(12, user, 8) == 0 && query(501, 35, {alias}) == 0 && field("sls", 0),
           "extended state after service transition");
-    check(users.change(13, user, 8) == 0 && users.bind(8, 501) == 0 &&
-          query(501, 7, {user}) == 0 && result == 1, "rebind cannot reopen stale pending state");
-    check(users.change(4, user, 8) == 0 && users.bind(8, 501) != 0 &&
+    check(query(501, 7, {alias}) == 0 && result == 4, "first unlock sets bit 4");
+    check(users.change(13, user, 8) == 0 && users.bind(8, tx, 501) == 0 &&
+          query(501, 7, {user}) == 0 && result == 5 && users.access(501, alias) == kReturnPolicyError,
+          "relock retains first unlock without allowing key access");
+    check(users.change(4, user, 8) == 0 && users.bind(8, tx, 501) != 0 &&
           query(501, 23, {alias}) != 0, "unload invalidates pending alias");
+  }
+
+  {
+    MacBags bags{};
+    uint8_t record[MacBags::kSize]{};
+    uint64_t a = 0, b = 0, rejected = 0;
+    check(MacBags::record(502, record) && !bags.begin(8, nullptr, 0, a) &&
+          !bags.begin(8, record, sizeof record, b) && a && b && a != b,
+          "interleaved create and load have distinct handles");
+    record[8] ^= 1;
+    check(bags.begin(8, record, sizeof record, rejected) == kReturnDecodeError && !rejected &&
+          bags.lookup(a, 8) && bags.lookup(b, 8), "bad metadata preserves both transactions");
+    check(bags.bind(9, b, 502) && bags.bind(8, b, 501) && !bags.bind(8, b, 502) &&
+          !bags.bind(8, a, 501), "bind in reverse order checks PID and loaded UID");
+    check(!bags.change(12, a, 8) && !bags.access(501, uint64_t(-501)) &&
+          bags.access(502, uint64_t(-502)) == kReturnPolicyError, "independent lock states");
+    check(!bags.change(4, uint64_t(-501), 8) && !bags.lookup(a, 8) && bags.lookup(b, 8),
+          "unload invalidates only matching aliases");
+    uint64_t fresh = 0;
+    check(!bags.begin(8, nullptr, 0, fresh) && fresh != a && bags.bind(8, a, 501),
+          "recycled slots reject stale handles");
+  }
+  {
+    MacBags bags{};
+    bool ok = true;
+    for (int uid = 501; uid < 630; ++uid) {
+      uint64_t tx = 0;
+      ok = ok && !bags.begin(8, nullptr, 0, tx) && !bags.bind(8, tx, uid) &&
+           !bags.change(12, tx, 8) && !bags.change(4, uint64_t(-uid), 8) &&
+           !bags.lookup(tx, 8) && !bags.find(uid);
+    }
+    check(ok, "129 sequential registrations release user and transaction slots");
+  }
+
+  {
+    MacBags bags{};
+    uint64_t handles[64]{}, overflow = 0;
+    bool ok = true;
+    for (auto& h : handles) ok = ok && !bags.begin(8, nullptr, 0, h);
+    check(ok && bags.begin(8, nullptr, 0, overflow) != 0 && !overflow &&
+          !bags.bind(8, handles[0], 501) && !bags.bind(8, handles[63], 502),
+          "full transaction table preserves both ends");
+    check(!bags.change(4, handles[1], 8) && !bags.begin(8, nullptr, 0, overflow) &&
+          overflow != handles[1] && !bags.lookup(handles[1], 8), "reuse after cancellation");
+    check(!bags.bind(8, overflow, 501) && !bags.change(12, handles[0], 8) &&
+          !bags.change(13, overflow, 8) && bags.access(501, uint64_t(-501)) == kReturnPolicyError &&
+          !bags.change(4, uint64_t(-501), 8) && !bags.lookup(overflow, 8) &&
+          !bags.lookup(handles[0], 8), "all bound aliases track relock and unload");
   }
 
   // 1. Empty-flag ACL ({"dacl": true}) create -> blob inspection -> encrypt -> decrypt -> delete
@@ -209,6 +261,48 @@ int main() {
   std::vector<uint8_t> cipher_der;
   check(ref_key_method(0, enc_req.data(), enc_req.size(), cipher_der) == kReturnSuccess,
         "encrypt with empty-flag ref-key succeeds");
+
+  {
+    MacBags bags{};
+    uint64_t tx = 0;
+    MacKeyDomain session{}, user{}, other{};
+    check(!bags.begin(8, nullptr, 0, tx) && !bags.bind(8, tx, 501) &&
+          MacKeyDomain::resolve(bags, 501, uint64_t(-2), session) == kReturnPolicyError &&
+          !bags.change(12, tx, 8) && !MacKeyDomain::resolve(bags, 501, uint32_t(-2), session) &&
+          !MacKeyDomain::resolve(bags, 501, uint64_t(-501), user) &&
+          session.handle == -501 && user.handle == -501 && session.legacy_session && !user.legacy_session,
+          "resolve both handles only after unlock");
+    check(!bags.begin(8, nullptr, 0, tx) && !bags.bind(8, tx, 502) && !bags.change(12, tx, 8) &&
+          MacKeyDomain::resolve(bags, 502, uint64_t(-501), other) == kReturnNotFound &&
+          !MacKeyDomain::resolve(bags, 502, uint64_t(-2), other) &&
+          other.handle == -502 && !other.legacy_session, "second session isolated");
+    const std::vector<uint8_t> key(32, 0x37);
+    std::vector<uint8_t> wrapped, plain, sealed;
+    auto wrap = [&](int32_t h) { return wrap_key(h, 10, key.data(), key.size(), wrapped); };
+    auto unwrap = [&](MacKeyDomain d) {
+      return unwrap_key(d.handle, 10, wrapped.data(), wrapped.size(), plain, nullptr, d.legacy_session);
+    };
+    auto seal = [&](int32_t h) {
+      return ref_key_method(h, enc_req.data(), enc_req.size(), sealed);
+    };
+    auto unseal = [&](MacKeyDomain d) {
+      auto req = make_dict({{"o", der_str("od")}, {"rk", blob}, {"d", sealed}});
+      return ref_key_method(d.handle, req.data(), req.size(), plain, default_random, nullptr, d.legacy_session);
+    };
+    for (bool reverse : {false, true}) {
+      auto from = reverse ? user : session, to = reverse ? session : user;
+      check(!wrap(from.handle) && !unwrap(to) && plain == key && unwrap(other) && plain.empty(),
+            "selectors 10/11 round trip across aliases, reject other UID");
+      check(!seal(from.handle) && !unseal(to) && plain == der_data(plaintext) && unseal(other) &&
+            plain.empty(), "selector 43 round trip across aliases, reject other UID");
+    }
+    check(!wrap(-2) && unwrap(user) && unwrap(other) && !unwrap(session) && plain == key,
+          "old wraps readable only through original session");
+    check(!seal(-2) && unseal(user) && unseal(other) && !unseal(session) && plain == der_data(plaintext),
+          "old reference payloads readable only through original session");
+    sealed.back() ^= 1;
+    check(unseal(session) && plain.empty(), "legacy retry still rejects tampering");
+  }
 
   // Verify ciphertext is a valid single DER element (required by aks_ref_key_decrypt)
   DerView cipher_inner;

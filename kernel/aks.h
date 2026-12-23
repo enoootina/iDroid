@@ -419,10 +419,13 @@ constexpr bool mac_requires_credential_backend(uint32_t op) {
 // Only applekeystored can publish user login/lock transitions. Caller holds the
 // shared lock. Keep these records POD so they survive guest process forks.
 struct MacBags {
-  struct Entry { uint32_t uid; bool registered, open; };
+  struct Entry { uint32_t uid; bool registered, open, first_unlock; };
   Entry users[64];
-  Entry pending;
-  int32_t owner;
+  // Positive handles are per-transaction capabilities scoped to the issuing
+  // process. After bind, resolve the alias to the live entry, never a copy.
+  struct Transaction { uint32_t handle; int32_t owner; Entry staged; };
+  Transaction pending[64];
+  uint32_t last_handle;
 
   static constexpr size_t kSize = 24;
   static bool valid(uint32_t uid) { return uid >= 500 && uid <= INT32_MAX; }
@@ -433,13 +436,18 @@ struct MacBags {
     if (valid(uid)) for (auto& user : users) if (user.uid == uid) return &user;
     return nullptr;
   }
+  Transaction* transaction(uint64_t raw, int32_t pid) {
+    if (!raw || raw > INT32_MAX || pid <= 0) return nullptr;
+    for (auto& tx : pending) if (tx.handle == raw && tx.owner == pid) return &tx;
+    return nullptr;
+  }
   Entry* lookup(uint64_t raw, int32_t pid) {
     if (!narrow(raw)) return nullptr;
-    if (raw == 1) return owner == pid && pid > 0 ? &pending : nullptr;
+    if (auto* tx = transaction(raw, pid))
+      return tx->staged.registered ? find(tx->staged.uid) : &tx->staged;
     const int64_t uid = -int64_t(int32_t(raw));
     if (uid < 500 || uid > INT32_MAX) return nullptr;
-    Entry* e = find(uint32_t(uid));
-    return e && e->registered ? e : nullptr;
+    return find(uint32_t(uid));
   }
   static bool record(uint32_t uid, uint8_t* dst) {
     const auto* key = active_master_key(nullptr);
@@ -454,10 +462,9 @@ struct MacBags {
     crypto::secure_zero(tag, sizeof tag);
     return true;
   }
-  int32_t begin(int32_t pid, const uint8_t* blob, size_t n) {
+  int32_t begin(int32_t pid, const uint8_t* blob, size_t n, uint64_t& handle) {
+    handle = 0;
     if (pid <= 0 || !active_master_key(nullptr)) return kReturnError;
-    pending = {};
-    owner = 0;
     uint32_t uid = 0;
     if (blob) {
       if (n != kSize) return kReturnBadArgument;
@@ -465,53 +472,70 @@ struct MacBags {
       uint8_t expected[kSize];
       if (!record(uid, expected) || !crypto::ct_memeq(blob, expected, kSize)) return kReturnDecodeError;
     } else if (n) return kReturnBadArgument;
-    pending = {uid, false, false};
-    owner = pid;
-    return 0;
+    if (last_handle == INT32_MAX) return kReturnError;
+    for (auto& tx : pending) {
+      if (tx.handle) continue;
+      tx = {++last_handle, pid, {uid, false, false, false}};
+      handle = tx.handle;
+      return 0;
+    }
+    return kReturnError;
   }
-  int32_t bind(int32_t pid, uint64_t uid) {
-    if (!owner || pid != owner || uid > INT32_MAX || !valid(uint32_t(uid)) ||
-        (pending.uid && pending.uid != uid)) return kReturnBadArgument;
-    Entry* e = find(uint32_t(uid));
-    if (!e) for (auto& slot : users) if (!slot.uid) { e = &slot; break; }
-    if (!e) return kReturnError;
-    pending.uid = uint32_t(uid);
-    pending.registered = true;
-    *e = {pending.uid, true, pending.open};
+  int32_t bind(int32_t pid, uint64_t raw, uint64_t uid) {
+    auto* tx = transaction(raw, pid);
+    if (!tx || uid > INT32_MAX || !valid(uint32_t(uid)) ||
+        (tx->staged.uid && tx->staged.uid != uid)) return kReturnBadArgument;
+    if (!find(uint32_t(uid))) {
+      Entry* slot = nullptr;
+      for (auto& e : users) if (!e.uid) { slot = &e; break; }
+      if (!slot) return kReturnError;
+      *slot = {uint32_t(uid), true, false, false};
+    }
+    tx->staged.uid = uint32_t(uid);
+    tx->staged.registered = true;
     return 0;
   }
   int32_t change(uint32_t op, uint64_t raw, int32_t pid) {
     Entry* e = lookup(raw, pid);
     if (!e) return kReturnNotFound;
     if (op == 4) {
-      if (e == &pending) { pending = {}; owner = 0; }
-      else {
-        if (pending.uid == e->uid) { pending = {}; owner = 0; }
-        e->registered = false;
-        e->open = false;
+      if (auto* tx = transaction(raw, pid)) {
+        *tx = {};
+      } else {
+        for (auto& alias : pending)
+          if (alias.staged.registered && alias.staged.uid == e->uid) alias = {};
+        *e = {};
       }
       return 0;
     }
     if (op != 12 && op != 13) return kReturnUnsupported;
     if (!e->registered) return kReturnNotFound;
     e->open = op == 12;
-    if (e != &pending && pending.uid == e->uid && pending.registered) pending.open = e->open;
-    if (e == &pending && e->registered && e->uid) {
-      Entry* current = find(e->uid);
-      if (current && current->registered) current->open = e->open;
-    }
+    if (e->open) e->first_unlock = true;
     return 0;
   }
-  // Old installations may still have -2 records. Preserve the existing
-  // handle for those records and enforce the same per-user lock on both.
   int32_t access(uint32_t uid, uint64_t raw) {
-    if (!mac_handle_allowed(uid, raw) || raw == 1) return kReturnNotFound;
+    if (!mac_handle_allowed(uid, raw)) return kReturnNotFound;
     const int32_t h = int32_t(raw);
     if (h == 0) return 0;
     if (h != -2 && h > -500) return kReturnNotFound;
     Entry* e = find(uid);
     if (!e || !e->registered) return kReturnNotFound;
     return e->open ? 0 : kReturnPolicyError;
+  }
+};
+
+// Only constructed after checking access under the shared lock. -2 has no
+// embedded UID in historical records. Restrict its read compatibility to
+// the original single-user session (501) explicitly naming that alias.
+struct MacKeyDomain {
+  int32_t handle;
+  bool legacy_session;
+  static int32_t resolve(MacBags& bags, uint32_t uid, uint64_t raw, MacKeyDomain& out) {
+    if (auto r = bags.access(uid, raw)) return r;
+    const bool session = int32_t(raw) == -2;
+    out = {session ? -int32_t(uid) : int32_t(raw), session && uid == 501};
+    return 0;
   }
 };
 
@@ -711,19 +735,20 @@ inline int32_t mac_bag_query(MacBags& bags, uint32_t uid, uint32_t op,
   if (!MacBags::narrow(raw)) return kReturnBadArgument;
   const int32_t h = int32_t(raw);
   int32_t domain = 0;
-  bool open = true;
+  bool open = true, first_unlock = true;
   if (h == -2 || h <= -500) {
     if (!MacBags::valid(uid) || !mac_handle_allowed(uid, raw)) return kReturnNotFound;
     auto* entry = bags.find(uid);
     if (!entry || !entry->registered) return kReturnNotFound;
     domain = -int32_t(uid);
     open = entry->open;
+    first_unlock = entry->first_unlock;
   } else if (h != 0 && !(h == -3 && uid == 0)) {
     // A user-session lock cannot be inferred from the system bag.
     return kReturnUnsupported;
   }
   if (op == 7) {
-    scalar = open ? 4 : 1;
+    scalar = (open ? 0u : 1u) | (first_unlock ? 4u : 0u);
   } else if (op == 23) {
     if (capacity < 16) return static_cast<int32_t>(0xe00002db);  // kIOReturnNoSpace
     const auto* key = active_master_key(nullptr);
@@ -948,7 +973,7 @@ inline int32_t wrap_key(int32_t keybag_handle, uint32_t key_class, const uint8_t
 // created before AEAD/KW encryption so existing Data volumes remain readable.
 inline int32_t unwrap_key(int32_t keybag_handle, uint32_t key_class, const uint8_t* wrapped,
                           size_t wrapped_len, std::vector<uint8_t>& out,
-                          const uint8_t* master_key = nullptr) {
+                          const uint8_t* master_key = nullptr, bool legacy_session = false) {
   out.clear();
   // Selector 10 accepts at most 64 plaintext bytes, so every supported wrapped format
   // (RFC 3394 KW, RFC 5649 KWP, and legacy 'IDKW') is at most 72 bytes.
@@ -969,6 +994,9 @@ inline int32_t unwrap_key(int32_t keybag_handle, uint32_t key_class, const uint8
     if (ok && out.size() <= 64) return kReturnSuccess;
     out.clear();
   }
+
+  if (legacy_session && keybag_handle == -501)
+    return unwrap_key(-2, key_class, wrapped, wrapped_len, out, master_key);
 
   // Backward compatibility with legacy plaintext 'IDKW' envelopes.
   if (wrapped_len > 8 && wrapped_len - 8 <= 64) {
@@ -1097,7 +1125,7 @@ inline int32_t unseal_payload(int32_t keybag_handle, const ParsedRefKey& rk, Der
 // and operation parameters; output is written to `out`.
 inline int32_t ref_key_method(int32_t keybag_handle, const uint8_t* in, size_t in_len,
                               std::vector<uint8_t>& out, RandomFn rng = default_random,
-                              const uint8_t* master_key = nullptr) {
+                              const uint8_t* master_key = nullptr, bool legacy_session = false) {
   out.clear();
   const DerView req{in, in_len};
   if (!dict_validate(req)) return kReturnBadArgument;
@@ -1135,7 +1163,10 @@ inline int32_t ref_key_method(int32_t keybag_handle, const uint8_t* in, size_t i
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk)) return r;
     if (int32_t r = check_acl(rk.ed, "od")) return r;
-    return unseal_payload(keybag_handle, rk, data_der, out, master_key);
+    const auto r = unseal_payload(keybag_handle, rk, data_der, out, master_key);
+    if (r == kReturnDecodeError && legacy_session && keybag_handle == -501)
+      return unseal_payload(-2, rk, data_der, out, master_key);
+    return r;
   }
 
   if (str_eq(op_str, "ocwe") || str_eq(op_str, "ocww")) {
