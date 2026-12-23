@@ -306,8 +306,10 @@ int main(int argc, char** argv) {
   // rootfs once before the first fork so every guest process shares the same key material.
   // Keep aks.key alongside the Data volume when migrating an installation; legacy plaintext
   // envelopes remain readable without authentication for pre-existing Data volumes.
-  if (identity::ios() && !scratch && !strcmp(program, "/sbin/launchd")) {
-    orbit_trace::enabled = true;
+  // A standalone program can also access the live iOS Keychain. Apply
+  // the same continuity checks before any process can create aks.key.
+  if (identity::ios() && !(scratch && *scratch)) {
+    orbit_trace::enabled = !strcmp(program, "/sbin/launchd");
     const auto status = aks::init_ios_store(path::root());
     logf("ikernel: iOS AKS continuity: %s", status);
     if (!aks::master_key_ready()) return 2;

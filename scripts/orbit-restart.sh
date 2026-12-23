@@ -22,10 +22,19 @@ mv "$d/backup" "$d/ios/aks.key"
 printf broken > "$d/ios/.ios-aks-v1"
 "$d/boot" refuse "$d/ios/root" "$d/item"
 test "$(cat "$d/ios/.ios-aks-v1")" = broken
-for suffix in '' -wal; do
+for suffix in '' -wal -journal; do
   mkdir -p "$d/old$suffix/root/private/var/Keychains"
   printf sample > "$d/old$suffix/root/private/var/Keychains/keychain-2.db$suffix"
   "$d/boot" refuse "$d/old$suffix/root" "$d/item"
   test ! -e "$d/old$suffix/aks.key"
 done
+# Concurrent first launches must all load the same persisted key.
+mkdir -p "$d/race/root"
+jobs=()
+for i in 1 2 3 4; do
+  "$d/boot" write "$d/race/root" "$d/race/item$i" &
+  jobs+=("$!")
+done
+for pid in "${jobs[@]}"; do wait "$pid"; done
+for i in 1 2 3 4; do "$d/boot" reload "$d/race/root" "$d/race/item$i"; done
 echo 'Restart tests passed'

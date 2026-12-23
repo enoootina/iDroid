@@ -4,7 +4,7 @@
 
 namespace idroid::aks {
 
-// Host-side preflight before iOS/iPadOS launchd. The probe is a wrapped public
+// Host-side preflight for all non-scratch iOS/iPadOS launches. The probe is a wrapped public
 // constant, never a copy of the installation key or a user Keychain item.
 // A successful first enrollment cannot validate items from before enrollment.
 inline const char* init_ios_store(const char* root) {
@@ -29,8 +29,8 @@ inline const char* init_ios_store(const char* root) {
   bool fresh = state == LoadResult::kNotFound;
   bool allow_create = fresh;
   // Do not generate a replacement for a pre-upgrade Data volume. Check file
-  // metadata only. SQLite may still have the latest writes in the WAL.
-  for (const char* name : {"keychain-2.db", "keychain-2.db-wal"}) {
+  // metadata only. SQLite may still have the latest writes in the WAL or an interrupted rollback journal.
+  for (const char* name : {"keychain-2.db", "keychain-2.db-wal", "keychain-2.db-journal"}) {
     struct stat st{};
     const auto path = std::string(resolved) + "/private/var/Keychains/" + name;
     if (lstat(path.c_str(), &st) == 0) {

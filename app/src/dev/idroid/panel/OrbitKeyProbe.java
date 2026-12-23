@@ -73,50 +73,8 @@ final class OrbitKeyProbe {
             c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE);
         String normal = test(c, false, enroll);
         String report = "default=" + normal + "\nstrongbox=" + (strong ? test(c, true, enroll) : "not-advertised");
-        if (strong && enroll) report += "\nstrongbox-ecdh=" + agreement();
+        if (strong) report += "\nstrongbox-ecdh=" + (Build.VERSION.SDK_INT < 31 ? "api-unavailable" : test(c, true, enroll, true));
         return report;
-    }
-
-    // Test ECDH only with our own disposable keys. No input from the guest.
-    private static String agreement() {
-        if (Build.VERSION.SDK_INT < 31) return "api-unavailable";
-        String alias = "orbit.ecdh.probe." + java.util.UUID.randomUUID();
-        KeyStore store = null;
-        boolean cleanup = false;
-        String step = "open", result = "failed";
-        try {
-            store = KeyStore.getInstance("AndroidKeyStore");
-            store.load(null);
-            if (store.containsAlias(alias)) return "collision";
-            step = "generate";
-            KeyPairGenerator gen = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
-            gen.initialize(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_AGREE_KEY)
-                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
-                .setIsStrongBoxBacked(true).build());
-            cleanup = true;
-            java.security.KeyPair pair = gen.generateKeyPair();
-            step = "level";
-            KeyInfo info = KeyFactory.getInstance("EC", "AndroidKeyStore")
-                .getKeySpec(pair.getPrivate(), KeyInfo.class);
-            if (info.getSecurityLevel() != KeyProperties.SECURITY_LEVEL_STRONGBOX) {
-                result = "unexpected-level";
-            } else {
-                step = "agreement";
-                result = matchesPeer(pair) ? "verified level=2" : "mismatch";
-            }
-        } catch (Exception | LinkageError failed) {
-            result = "failed-at-" + step;
-        } finally {
-            if (cleanup && store != null) {
-                try {
-                    store.deleteEntry(alias);
-                    if (store.containsAlias(alias)) result += " cleanup-failed";
-                } catch (Exception | LinkageError failure) {
-                    result += " cleanup-failed";
-                }
-            }
-        }
-        return result;
     }
 
     private static boolean matchesPeer(java.security.KeyPair pair) throws Exception {
@@ -141,7 +99,11 @@ final class OrbitKeyProbe {
     }
 
     private static String test(Context c, boolean strong, boolean enroll) {
-        String alias = "orbit.selftest.v1." + (strong ? "strong" : "default");
+        return test(c, strong, enroll, false);
+    }
+
+    private static String test(Context c, boolean strong, boolean enroll, boolean agree) {
+        String alias = agree ? "orbit.selftest.v1.ecdh" : "orbit.selftest.v1." + (strong ? "strong" : "default");
         String step = "open";
         try {
             File marker = new File(c.getNoBackupFilesDir(), alias + ".sha256");
@@ -155,9 +117,9 @@ final class OrbitKeyProbe {
             if (!exists) {
                 step = "generate";
                 KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(alias,
-                    KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
-                    .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
-                    .setDigests(KeyProperties.DIGEST_SHA256);
+                    agree ? KeyProperties.PURPOSE_AGREE_KEY : (KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY))
+                    .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"));
+                if (!agree) spec.setDigests(KeyProperties.DIGEST_SHA256);
                 if (strong && Build.VERSION.SDK_INT >= 28) spec.setIsStrongBoxBacked(true);
                 KeyPairGenerator gen = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
                 gen.initialize(spec.build());
@@ -172,18 +134,23 @@ final class OrbitKeyProbe {
             if (pinned && (marker.length() != fingerprint.length ||
                     !MessageDigest.isEqual(fingerprint, Files.readAllBytes(marker.toPath()))))
                 return "mismatch-preserved";
-            step = "sign";
-            byte[] sample = new byte[32];
-            new SecureRandom().nextBytes(sample);
-            Signature sig = Signature.getInstance("SHA256withECDSA");
-            sig.initSign(key);
-            sig.update(sample);
-            byte[] signature = sig.sign();
-            step = "verify";
-            Signature verify = Signature.getInstance("SHA256withECDSA");
-            verify.initVerify(pub);
-            verify.update(sample);
-            if (!verify.verify(signature)) return "verification-failed";
+            if (agree) {
+                step = "agreement";
+                if (!matchesPeer(new java.security.KeyPair(pub, key))) return "agreement-failed";
+            } else {
+                step = "sign";
+                byte[] sample = new byte[32];
+                new SecureRandom().nextBytes(sample);
+                Signature sig = Signature.getInstance("SHA256withECDSA");
+                sig.initSign(key);
+                sig.update(sample);
+                byte[] signature = sig.sign();
+                step = "verify";
+                Signature verify = Signature.getInstance("SHA256withECDSA");
+                verify.initVerify(pub);
+                verify.update(sample);
+                if (!verify.verify(signature)) return "verification-failed";
+            }
             step = "level";
             String level = "unknown";
             if (Build.VERSION.SDK_INT >= 31) {
