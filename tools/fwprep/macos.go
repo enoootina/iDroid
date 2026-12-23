@@ -660,8 +660,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
 	"com.apple.locationd":                        true,
-	"com.apple.cloudd":                           true,
-	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
 	"com.apple.homed":                            true,
 	"com.apple.spotlightknowledged":              true,
@@ -788,7 +786,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.SoftwareUpdateNotificationManager":            true,
 	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
-	"com.apple.cloudd":                                       true,
 	"com.apple.bird":                                         true,
 	"com.apple.itunescloudd":                                 true,
 	"com.apple.findmydevice-user-agent":                      true,
@@ -809,9 +806,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
-	"com.apple.amsaccountsd":                                 true,
-	"com.apple.amsengagementd":                               true,
-	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
 	"com.apple.ScreenTimeAgent":                              true,
@@ -835,7 +829,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.findmymacmessenger":                           true,
 	"com.apple.ScreenTimeSettingsAgent":                      true,
 	"com.apple.UsageTrackingAgent":                           true,
-	"com.apple.commerce":                                     true,
 	"com.apple.synapse.contentlinkingd":                      true,
 	"com.apple.ap.promotedcontentd":                          true,
 	"com.apple.appleseed.seedusaged":                         true,
@@ -871,7 +864,9 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-15\n"
+// Rebuild previously pruned caches so Apple Account and Store clients can
+// reach the stock agents on demand, including on existing installations.
+const macLaunchdPruneVersion = "mac-16\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -1309,6 +1304,11 @@ func pruneMacLaunchd(root string) error {
 			delete(job, "RunAtLoad")
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
+			// Match the on-demand agent policy for the two cloud daemons.
+			if label == "com.apple.apsd" || label == "com.apple.cloudd" {
+				delete(job, "StartInterval")
+				delete(job, "StartCalendarInterval")
+			}
 		}
 	}
 	pruneMacSystemLibraryTreeState(doc)
