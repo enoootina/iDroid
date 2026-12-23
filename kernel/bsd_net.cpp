@@ -43,6 +43,7 @@
 #include "identity.h"
 #include "kevent.h"
 #include "log.h"
+#include "orbit_trace.h"
 #include "proc.h"
 #include "threads.h"
 #include "torch.h"
@@ -3007,7 +3008,7 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
   return bad;
 }
 
-Sys connect_socket(int fd, Address& dst) {
+static Sys connect_socket_impl(int fd, Address& dst) {
   if (int e = route_carplay(fd, dst)) {
     kevent::socket_ready(fd);
     return Sys::fail(e);
@@ -3025,6 +3026,14 @@ Sys connect_socket(int fd, Address& dst) {
     tcp_endpoints::connected(fd);
     kevent::socket_connecting(fd);
   } else kevent::socket_ready(fd);
+  return result;
+}
+
+Sys connect_socket(int fd, Address& dst) {
+  const auto family = dst.ptr()->sa_family;
+  auto result = connect_socket_impl(fd, dst);
+  if (family == AF_INET || family == AF_INET6)
+    orbit_trace::emit(family == AF_INET ? orbit_trace::Connect4 : orbit_trace::Connect6, result.err);
   return result;
 }
 
@@ -3053,6 +3062,7 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
+  orbit_trace::emit(orbit_trace::Completion, value ? d::err(value) : 0);
   if (!value) tcp_endpoints::connected(fd);
   return option_result(a, value ? d::err(value) : 0, n);
 }

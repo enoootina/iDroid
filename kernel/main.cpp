@@ -36,6 +36,7 @@
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
+#include "orbit_trace.h"
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
@@ -306,6 +307,7 @@ int main(int argc, char** argv) {
   // Keep aks.key alongside the Data volume when migrating an installation; legacy plaintext
   // envelopes remain readable without authentication for pre-existing Data volumes.
   if (identity::ios() && !scratch && !strcmp(program, "/sbin/launchd")) {
+    orbit_trace::enabled = true;
     const auto status = aks::init_ios_store(path::root());
     logf("ikernel: iOS AKS continuity: %s", status);
     if (!aks::master_key_ready()) return 2;

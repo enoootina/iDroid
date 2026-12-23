@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "log.h"
+#include "orbit_trace.h"
 
 #include <sys/stat.h>
 
@@ -24,6 +25,7 @@ uint32_t g_full = 0;
 uint32_t g_log_full_mask() { return g_full; }
 
 void log_program(const char* base) {
+  orbit_trace::program(base);
   if (!g_log_only[0]) return;
   if (!g_full) g_full = g_log_mask;
   constexpr uint32_t kDetail = static_cast<uint32_t>(Log::kTrap) | static_cast<uint32_t>(Log::kEnter) |

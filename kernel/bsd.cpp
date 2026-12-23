@@ -65,6 +65,7 @@
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "orbit_trace.h"
 #include "lock.h"
 #include "memobj.h"
 #include "open_guard.h"
@@ -1005,6 +1006,12 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!opening) return Sys::fail(d::EBUSY_);
   int fd = lock ? locked_open(th, open_name, lflags, create_mode, lock, creating, pinned)
                 : checked_write_open(open_name, lflags, create_mode, creating);
+  if (orbit_trace::role) {
+    const int saved = errno;
+    if (strstr(host_path, "/Keychains/")) orbit_trace::emit(orbit_trace::Keychain, fd < 0 ? d::err(saved) : 0);
+    else if (strstr(host_path, "/Accounts/")) orbit_trace::emit(orbit_trace::Accounts, fd < 0 ? d::err(saved) : 0);
+    errno = saved;
+  }
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);

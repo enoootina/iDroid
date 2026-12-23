@@ -51,6 +51,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "orbit_trace.h"
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
@@ -6063,6 +6064,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // the command's id, and the body stays out of the log.
       const bool redact_body = cls == "AppleKeyStore" ||
                                cls == "AppleCredentialManager";
+      orbit_trace::Method trace{!redact_body ? orbit_trace::Count :
+          cls == "AppleKeyStore" ? orbit_trace::AKS : orbit_trace::ACM,
+          static_cast<unsigned>(selector), out.ret};
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
           char hex[400] = {};
@@ -6599,7 +6603,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                                           reinterpret_cast<const uint8_t*>(inband.data()),
                                           inband.size(), plain);
         if (r) { out.ret = r; return true; }
-        if (inband_out < plain.size()) { out.ret = kIOReturnNoSpace; return true; }
+        if (inband_out < plain.size()) {
+          aks::crypto::secure_zero(plain.data(), plain.size());
+          out.ret = kIOReturnNoSpace;
+          return true;
+        }
         inband_out = static_cast<uint32_t>(plain.size());
         obytes.assign(plain.begin(), plain.end());
         aks::crypto::secure_zero(plain.data(), plain.size());
