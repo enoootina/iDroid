@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v39\n"
+const launchdPruneVersion = "p1-2-v40\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -190,7 +190,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.backupd",
 	"com.apple.ind",
 	"com.apple.ndoagent",
-	"com.apple.devicecheckd",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
 	"com.apple.itunescloudd",
@@ -256,6 +255,7 @@ var launchdDisabledLabels = []string{
 
 // iOS 和 iPadOS 按需启动账户相关服务，手表仍沿用原有的禁用策略。
 var accountServiceLabels = []string{
+	"com.apple.devicecheckd",
 	"com.apple.amsengagementd",
 	"com.apple.commerce",
 	"com.apple.cloudd",
@@ -777,6 +777,16 @@ func disabledLabels(watch bool) []string {
 	return append(out, accountServiceLabels...)
 }
 
+// DeviceCheck remains disabled on TV and watch. On phones keep only the
+// stock service endpoint, without introducing a background launch.
+func platformDisabledLabels(watch, tv bool) []string {
+	labels := disabledLabels(watch)
+	if tv && !watch {
+		return append(append([]string(nil), labels...), "com.apple.devicecheckd")
+	}
+	return labels
+}
+
 func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWith(doc, false, true, false) }
 
 func pruneLaunchdDocFor(doc map[string]any, watch bool) { pruneLaunchdDocWith(doc, watch, true, false) }
@@ -794,7 +804,7 @@ func accountBootJob(label string) bool {
 func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
-		for _, l := range disabledLabels(watch) {
+		for _, l := range platformDisabledLabels(watch, tv) {
 			disabled[l] = true
 		}
 		for key, rawJob := range lds {
@@ -809,6 +819,18 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 			if disabled[label] || (!watch && !appCryptex && strings.HasPrefix(jobProgram(job), appCryptexPrefix)) {
 				delete(lds, key)
 				continue
+			}
+			if !watch && !tv {
+				// As on macOS, keep the firmware activation job intact. Do not
+				// synthesize registrations or alter any activation response.
+				if label == "com.apple.mobileactivationd" {
+					continue
+				}
+				switch label {
+				case "com.apple.apsd", "com.apple.cloudd", "com.apple.devicecheckd":
+					delete(job, "StartInterval")
+					delete(job, "StartCalendarInterval")
+				}
 			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
 			if watch || (!launchdStartupLabels[label] && (tv || !accountBootJob(label))) {
@@ -1108,7 +1130,7 @@ func jobCmd(args []string) (result error) {
 		}
 	}
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemonsBut(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), restored)
+	jobErr := disablePlatformDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), isTV(*root), restored)
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}

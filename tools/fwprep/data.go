@@ -143,7 +143,7 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root))
+	return disablePlatformDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root), isTV(root), nil)
 }
 
 const (
@@ -581,6 +581,10 @@ func disableDaemons(dir string, watch bool) error { return disableDaemonsBut(dir
 // disableDaemonsBut leaves enabled the jobs a package's IOKit service brings back
 // (iokitsvc.go, restoredJobs).
 func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
+	return disablePlatformDaemons(dir, watch, false, restored)
+}
+
+func disablePlatformDaemons(dir string, watch, tv bool, restored map[string]bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -599,7 +603,7 @@ func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
 	for _, label := range launchdReenabledLabels {
 		delete(disabled, label)
 	}
-	for _, label := range disabledLabels(watch) {
+	for _, label := range platformDisabledLabels(watch, tv) {
 		if restored[label] {
 			delete(disabled, label)
 			continue

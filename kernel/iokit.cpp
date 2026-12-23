@@ -6114,6 +6114,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
+      // Resolve the default scalar get-system request explicitly. Other
+      // request layouts retain the existing iOS dispatch path.
+      if (cls == "AppleKeyStore" && identity::ios() && selector == 14 &&
+          !async && scalar_out && inband.empty() && !inband_out && !ool_out &&
+          (scalars.empty() || (scalars.size() == 1 && scalars[0] == 0))) {
+        out.ret = aks::ios_system_handle(scalars, oscal[0]);
+        scalar_out = 1;
+        if (!out.ret) method_reply(nullptr, 0, oscal);
+        return true;
+      }
       if (cls == "AppleKeyStore" && identity::mac() && g_mac_bags) {
         const uint32_t uid = proc::cred().euid;
         const int32_t pid = proc::self_pid();

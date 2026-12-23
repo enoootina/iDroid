@@ -33,7 +33,7 @@ inline const char* init_ios_store(const char* root) {
   for (const char* name : {"keychain-2.db", "keychain-2.db-wal", "keychain-2.db-journal"}) {
     struct stat st{};
     const auto path = std::string(resolved) + "/private/var/Keychains/" + name;
-    if (lstat(path.c_str(), &st) == 0) {
+    if (key_store::retry_io([&] { return lstat(path.c_str(), &st); }) == 0) {
       if (!S_ISREG(st.st_mode) || st.st_size > 0) allow_create = false;
     } else if (errno != ENOENT) {
       allow_create = false;

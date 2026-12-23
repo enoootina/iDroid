@@ -13,10 +13,17 @@ int main(int argc, char** argv) {
 #ifdef BASELINE
   if (!init_master_key(root.c_str())) return 3;
 #else
+  uint64_t handle = 123;
+  if (ios_system_handle({}, handle) != kReturnError || handle != 123) return 20;
   const auto status = init_ios_store(root.c_str());
   puts(status);
   if (mode == "refuse") return master_key_ready() ? 4 : 0;
   if (!master_key_ready()) return 5;
+  if (ios_system_handle({},handle) || handle != 0) return 21;
+  handle = 123;
+  if (ios_system_handle({0},handle) || handle != 0) return 22;
+  if (ios_system_handle({501},handle) != kReturnNotFound ||
+      ios_system_handle({0,0},handle) != kReturnBadArgument) return 23;
   if (mode == "reload" && strcmp(status, "verified")) return 6;
   if (mode == "upgrade" && strcmp(status, "enrolled existing key")) return 7;
 #endif

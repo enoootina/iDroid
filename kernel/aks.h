@@ -123,6 +123,16 @@ inline bool is_nonzero_key(const uint8_t key[kMasterKeySize]) {
 
 inline bool master_key_ready() { return g_master_key_ready; }
 
+// The iOS installation has a single persistent system domain. Resolve
+// only its default handle. macOS session aliases belong to MacBags.
+inline int32_t ios_system_handle(const std::vector<uint64_t>& args, uint64_t& result) {
+  if (args.size() > 1) return kReturnBadArgument;
+  if (!args.empty() && args.front() != 0) return kReturnNotFound;
+  if (!master_key_ready()) return kReturnError;
+  result = 0;
+  return kReturnSuccess;
+}
+
 inline void set_master_key_for_test(const uint8_t key[kMasterKeySize]) {
   memcpy(g_master_key, key, kMasterKeySize);
   g_master_key_ready = is_nonzero_key(g_master_key);
