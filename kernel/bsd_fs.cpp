@@ -777,8 +777,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   else r = nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
   if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
-  bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
-  bool need_mode = (common & 0x20000u) != 0;
+  constexpr uint32_t user_access = 0x200000u;  // ATTR_CMN_USERACCESS
+  bool need_owner = (common & (0x8000u | 0x10000u | user_access)) != 0;
+  bool need_mode = (common & (0x20000u | user_access)) != 0;
   if (pin.fd >= 0 && !S_ISLNK(st.st_mode) && (need_owner || need_mode)) {
     // O_PATH cannot use fgetxattr. Keep owner and mode on this same inode.
     char proc[32];
@@ -919,7 +920,21 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x40000: o.put32(flags); break;
       case 0x80000: o.put32(0); break;
       case 0x100000: o.put32(document); break;
-      case 0x200000: o.put32(7); break;  // user access: R|W|X
+      case 0x200000: {  // ATTR_CMN_USERACCESS, using the same metadata as OWNERID and ACCESSMASK.
+        const auto& cr = proc::cred();
+        unsigned bits;
+        if (S_ISLNK(st.st_mode)) bits = 7;
+        else if (cr.euid == 0) bits = S_ISDIR(st.st_mode) || (st.st_mode & 0111) ? 7 : 6;
+        else {
+          int shift = st.st_uid == cr.euid ? 6 : proc::in_group(cr, st.st_gid, cr.egid) ? 3 : 0;
+          bits = (st.st_mode >> shift) & 7;
+        }
+        if (sandbox::host_path_denied(host_path, false)) bits = 0;
+        else if (d::is_read_only_host_path(host_path) || sandbox::host_path_denied(host_path, true))
+          bits &= ~2u;
+        o.put32(bits);
+        break;
+      }
       case 0x400000: o.ref("", 0); break;
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
       case 0x2000000: o.put64(st.st_ino); break;

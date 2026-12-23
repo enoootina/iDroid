@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
-if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-native-139 ]]; then GITHUB_RUN_NUMBER=39; fi
+if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-native-140 ]]; then GITHUB_RUN_NUMBER=40; fi
 export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
 export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -32,6 +32,7 @@ cc -fPIC -shared -Wall -Wextra -Werror tests/host/orbit_no_link.c -o "$probe_cla
   java -ea -cp "$probe_classes" dev.idroid.panel.OrbitRestartTest "$home" enroll
   cmp "$home/original.test" "$home/orbit-compact-v1.ref"
 )
+python3 tests/host/orbit_access_test.py
 scripts/build.sh
 scripts/build-fwprep.sh android
 for unit in iokit.cpp ipc.cpp; do
