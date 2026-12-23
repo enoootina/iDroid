@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Publish signed Orbit 1.10
+on:
+  push:
+    branches: [publish-orbit-1-10]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'enoootina/iDroid'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51220053918
+          name: orbit-unsigned
+          path: build
+      - name: Restore signed ZIP headers and verify exact APK
+        run: |
+          set -euo pipefail
+          echo 'e11d0175a4f641c12b88f26d5dac94757dd6f9867113cc35733c195fc1f32ecb  build/orbit.apk' | sha256sum -c -
+          python3 - <<'PY'
+          from pathlib import Path
+          from base64 import b64decode
+          import lzma, json
+          apk = Path("build/orbit.apk").read_bytes()
+          # Only public ZIP metadata, signatures and offsets into the unsigned artifact.
+          records = json.loads(lzma.decompress(b64decode(Path("scripts/orbit-1.10.metadata").read_bytes())))
+          with open("Orbit-1.10.apk", "wb") as out:
+              for header, offset, size in records:
+                  out.write(b64decode(header))
+                  out.write(apk[offset:offset+size])
+          PY
+          echo '223f2a3ee7893311b1da671d59b83317de854b1c3913b4313a31c56eabda72d5  Orbit-1.10.apk' > Orbit-1.10.apk.sha256
+          sha256sum -c Orbit-1.10.apk.sha256
+          BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$BT/apksigner" verify --verbose --print-certs Orbit-1.10.apk | grep -F 'certificate SHA-256 digest: 811c1c7363acc31424240ae0af3d01ca0ef1ae5215a44d19c8d899e8d687a8c2'
+          "$BT/zipalign" -c -P 16 4 Orbit-1.10.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Orbit-1.10-signed
+          path: Orbit-1.10.apk
+      - name: Publish and download for verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create orbit-1.10 Orbit-1.10.apk Orbit-1.10.apk.sha256 --target 0e6024ce609fe7eb4aec6ac0d6972cfec4927491 --prerelease --title 'Orbit 1.10' --notes 'Experimental arm64 Android build. Install over Orbit 1.9 without clearing data. Tests StrongBox P-256 key agreement with a disposable local key and separates guest boot from export. No changes to guest credential storage. Apple sign-in remains unresolved.'
+          gh release download orbit-1.10 -p Orbit-1.10.apk -D verify
+          cmp Orbit-1.10.apk verify/Orbit-1.10.apk
+          sha256sum verify/Orbit-1.10.apk
