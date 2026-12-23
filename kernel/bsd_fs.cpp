@@ -2913,9 +2913,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
       return true;
-    // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
-    // installs from stalling on host block-device flushes during boot.
-    // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
+    // Use the stronger fsync for fdatasync too, including directory metadata.
+    case B_fdatasync:
     case B_fsync: case B_fsync_nocancel: {
       const int fd = static_cast<int>(a[0]);
       struct stat st;

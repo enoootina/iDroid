@@ -1527,7 +1527,7 @@ Sys do_fcntl(const uint64_t* a) {
       // File-backed databases rely on the write ordering requested here.
       // Use host fsync for both: a stronger operation than a barrier alone.
       // Never claim a device-specific hardware flush beyond what fsync provides.
-      if ((cmd == 51 || cmd == 85) && S_ISREG(st.st_mode)) {
+      if ((cmd == 51 || cmd == 85) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
         threads::BlockingGuard bg;
         return host(fsync(fd));
       }
@@ -3632,6 +3632,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_minherit: return Sys::ok();
     case B_mlock: case B_munlock: return Sys::ok();
+    case B_msync_nocancel:
     case B_msync: return host(msync(reinterpret_cast<void*>(a[0]), a[1], MS_SYNC));
 
     case B_semget: return sysv_sem::get(a[0], a[1], a[2]);

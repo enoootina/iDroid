@@ -72,7 +72,9 @@ c++ -std=c++20 -Wall -Wextra -Werror -O2 -Ikernel "$d/io.cpp" -Wl,--wrap=fsync,-
 timeout 10 "$d/io-test" "$d/io/root"
 echo 'Interrupted sync and stalled-write tests passed'
 
-sed -n '/^    case B_fsync: case B_fsync_nocancel: {$/,/^    }$/p' kernel/bsd_fs.cpp > "$d/orbit_fsync_case.inc"
+sed -n '/^    case B_fdatasync:$/p; /^    case B_fsync: case B_fsync_nocancel: {$/,/^    }$/p' kernel/bsd_fs.cpp > "$d/orbit_fsync_case.inc"
 test -s "$d/orbit_fsync_case.inc"
+sed -n '/^    case 48: .*F_NOCACHE/,/^    }$/p' kernel/bsd.cpp > "$d/orbit_hint.inc"
+sed -n '/^    case B_msync:/p; /^    case B_msync_nocancel:/p' kernel/bsd.cpp > "$d/orbit_mapped.inc"
 c++ -std=c++20 -Wall -Wextra -Werror -O2 -I"$d" tests/host/orbit_fsync_test.cpp -Wl,--wrap=fsync -o "$d/flush"
 "$d/flush" "$d"
