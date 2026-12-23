@@ -36,7 +36,7 @@ final class OrbitKeyProbe {
             new Thread(() -> {
                 String result;
                 try {
-                    result = check(app);
+                    result = check(app, true);
                 } catch (Exception | LinkageError failure) {
                     result = "unavailable";
                 }
@@ -50,22 +50,97 @@ final class OrbitKeyProbe {
     }
 
     static String run(Context c) {
-        return "Android P-256 local continuity only\n" + status + "\n";
+        // A reattached panel did not start a new guest. Never turn a later
+        // read in the same process into evidence of a second guest boot.
+        String boot = status;
+        String read;
+        try {
+            read = "pending".equals(boot) ? "busy" : check(c, false);
+        } catch (Exception | LinkageError failure) {
+            read = "unavailable";
+        }
+        return "Android P-256 local continuity only\n[guest-start]\n" + boot
+            + "\n[export-read-only]\n" + read + "\n";
     }
 
     private static final Object workerLock = new Object();
-    private static String check(Context c) throws Exception {
-        synchronized (workerLock) { return checkLocked(c); }
+    private static String check(Context c, boolean enroll) throws Exception {
+        synchronized (workerLock) { return checkLocked(c, enroll); }
     }
 
-    private static String checkLocked(Context c) throws Exception {
+    private static String checkLocked(Context c, boolean enroll) throws Exception {
         boolean strong = Build.VERSION.SDK_INT >= 28 &&
             c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE);
-        String normal = test(c, false);
-        return "default=" + normal + "\nstrongbox=" + (strong ? test(c, true) : "not-advertised");
+        String normal = test(c, false, enroll);
+        String report = "default=" + normal + "\nstrongbox=" + (strong ? test(c, true, enroll) : "not-advertised");
+        if (strong && enroll) report += "\nstrongbox-ecdh=" + agreement();
+        return report;
     }
 
-    private static String test(Context c, boolean strong) {
+    // Test ECDH only with our own disposable keys. No input from the guest.
+    private static String agreement() {
+        if (Build.VERSION.SDK_INT < 31) return "api-unavailable";
+        String alias = "orbit.ecdh.probe." + java.util.UUID.randomUUID();
+        KeyStore store = null;
+        boolean cleanup = false;
+        String step = "open", result = "failed";
+        try {
+            store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (store.containsAlias(alias)) return "collision";
+            step = "generate";
+            KeyPairGenerator gen = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
+            gen.initialize(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_AGREE_KEY)
+                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                .setIsStrongBoxBacked(true).build());
+            cleanup = true;
+            java.security.KeyPair pair = gen.generateKeyPair();
+            step = "level";
+            KeyInfo info = KeyFactory.getInstance("EC", "AndroidKeyStore")
+                .getKeySpec(pair.getPrivate(), KeyInfo.class);
+            if (info.getSecurityLevel() != KeyProperties.SECURITY_LEVEL_STRONGBOX) {
+                result = "unexpected-level";
+            } else {
+                step = "agreement";
+                result = matchesPeer(pair) ? "verified level=2" : "mismatch";
+            }
+        } catch (Exception | LinkageError failed) {
+            result = "failed-at-" + step;
+        } finally {
+            if (cleanup && store != null) {
+                try {
+                    store.deleteEntry(alias);
+                    if (store.containsAlias(alias)) result += " cleanup-failed";
+                } catch (Exception | LinkageError failure) {
+                    result += " cleanup-failed";
+                }
+            }
+        }
+        return result;
+    }
+
+    private static boolean matchesPeer(java.security.KeyPair pair) throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(new ECGenParameterSpec("secp256r1"));
+        java.security.KeyPair peer = generator.generateKeyPair();
+        javax.crypto.KeyAgreement a = javax.crypto.KeyAgreement.getInstance("ECDH");
+        javax.crypto.KeyAgreement b = javax.crypto.KeyAgreement.getInstance("ECDH");
+        a.init(pair.getPrivate());
+        b.init(peer.getPrivate());
+        a.doPhase(peer.getPublic(), true);
+        b.doPhase(pair.getPublic(), true);
+        byte[] left = null, right = null;
+        try {
+            left = a.generateSecret();
+            right = b.generateSecret();
+            return left.length == 32 && MessageDigest.isEqual(left, right);
+        } finally {
+            if (left != null) java.util.Arrays.fill(left, (byte) 0);
+            if (right != null) java.util.Arrays.fill(right, (byte) 0);
+        }
+    }
+
+    private static String test(Context c, boolean strong, boolean enroll) {
         String alias = "orbit.selftest.v1." + (strong ? "strong" : "default");
         String step = "open";
         try {
@@ -76,6 +151,7 @@ final class OrbitKeyProbe {
             boolean pinned = Files.exists(marker.toPath());
             if (!pinned && !Files.notExists(marker.toPath())) return "marker-inaccessible";
             if (!exists && pinned) return "key-missing-preserved";
+            if (!pinned && !enroll) return exists ? "marker-missing" : "not-enrolled";
             if (!exists) {
                 step = "generate";
                 KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(alias,
