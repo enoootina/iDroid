@@ -71,23 +71,42 @@ class ErrorArchive {
     if (!off || off > 8 || !ref || ref > 8 || !count || count > 512 ||
         table < 9 || table > end-32 || count*off != end-32-table || !object(root)) return;
     const size_t objects = field(object(root), "$objects");
-    unsigned budget = 32;
-    for (size_t i = 0; i < count; ++i) {
-      const auto dict = object(i);
-      if (!dict || (b[dict] >> 4) != 13) continue;
-      if (!budget--) return;
-      const auto code = field(dict,"NSCode");
-      if (!code || b[code] != 0x13 || table-code < 9) continue;
+    // Only the archive root or the explicit keyed-archive root is primary.
+    // Other records can be unrelated. Only an explicit underlying-error
+    // link establishes a nested cause.
+    size_t primary = object(root);
+    if (objects) primary = resolve(field(field(primary, "$top"), "root"), objects);
+    size_t info = resolve(field(primary, "NSUserInfo"), objects);
+    size_t cause = resolve(field(info, "NSUnderlyingError"), objects);
+    if (!cause) cause = resolve(field(primary, "NSUnderlyingError"), objects);
+    auto inspect_record = [&](size_t dict, unsigned depth) {
+      if (!dict || (b[dict] >> 4) != 13) return;
+      size_t code = field(dict,"NSCode");
+      if (!code) code = field(dict,"errorCode");
       const auto domain = resolve(field(dict,"NSDomain"), objects);
+      if (!code || !domain || ((b[domain] >> 4) != 5 && (b[domain] >> 4) != 6)) return;
+      size_t text = domain, n;
+      if (!span(text, b[domain] & 240u, (b[domain] >> 4) == 6 ? 2 : 1, n) || !n) return;
+      if (b[code] != 0x13 && b[code] != 0x12) return;
+      const size_t width = b[code] == 0x13 ? 8 : 4;
+      if (table-code <= width) return;
+      const auto raw = number(b+code+1,width);
+      const int64_t value = width == 8 ? static_cast<int64_t>(raw) : static_cast<int32_t>(raw);
       unsigned bit = 1;
       for (auto name : domains) {
-        if (equals(domain, name)) {
-          const uint64_t raw = number(b+code+1,8);
-          visit(bit, static_cast<int64_t>(raw));
-          break;
-        }
+        if (equals(domain, name)) { visit(bit,value,depth); return; }
         bit <<= 1;
       }
+      visit(1u << 16,value,depth); // unlisted domain, never expose its text
+    };
+    inspect_record(primary,1);
+    if (cause && cause != primary) inspect_record(cause,2);
+    unsigned budget = 32;
+    for (size_t j = 0; j < count && budget; ++j) {
+      const auto dict = object(j);
+      if (!dict || dict == primary || dict == cause || (b[dict] >> 4) != 13) continue;
+      --budget;
+      inspect_record(dict,0);
     }
   }
 };

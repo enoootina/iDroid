@@ -28,6 +28,15 @@ int main() {
       return error_hint("akd", peer("Preferences"), v.data(), v.size());
     };
     assert(read(direct).code == -7003 && read(keyed).code == -1001);
+    const std::vector<uint8_t> nested{98,112,108,105,115,116,48,48,210,1,2,3,20,88,36,111,98,106,101,99,116,115,84,36,116,111,112,166,4,5,12,13,16,19,85,36,110,117,108,108,211,6,7,8,9,10,11,86,78,83,67,111,100,101,88,78,83,68,111,109,97,105,110,90,78,83,85,115,101,114,73,110,102,111,19,255,255,255,255,255,255,228,163,128,2,128,3,94,85,110,108,105,115,116,101,100,68,111,109,97,105,110,209,14,15,95,16,17,78,83,85,110,100,101,114,108,121,105,110,103,69,114,114,111,114,128,4,210,6,7,17,18,19,255,255,255,255,255,255,252,15,128,5,95,16,16,78,83,85,82,76,69,114,114,111,114,68,111,109,97,105,110,209,21,22,84,114,111,111,116,128,1,8,13,22,27,34,40,47,54,63,74,83,85,87,102,105,125,127,132,141,143,162,165,170,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,23,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,172};
+    const std::vector<uint8_t> hidden{98,112,108,105,115,116,48,48,210,1,2,3,4,86,78,83,67,111,100,101,88,78,83,68,111,109,97,105,110,18,0,1,226,64,91,79,116,104,101,114,68,111,109,97,105,110,8,13,20,29,34,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,46};
+    auto outer = read(nested);
+    assert(outer.primary && outer.code == -7005 && outer.domains == 65536);
+    assert(outer.cause_domain == 8 && outer.cause_code == -1009);
+    assert(read(hidden).filtered && !read(hidden).code);
+    assert(read(direct).primary && !read(keyed).primary);
+    const uint8_t tag[] = "bplist16";
+    assert(account_shape(tag,8) == 67);
     assert(reply_route("accountsd", peer("appleaccountd")));
     assert(reply_route("appleaccountd", peer("accountsd")));
     assert(account_shape(keyed.data(), keyed.size()) == 31);
@@ -43,6 +52,12 @@ int main() {
     memcpy(framed.data()+12,&len,4);
     framed.insert(framed.end(),direct.begin(),direct.end());
     assert(read(framed).code == -7003);
+    auto wide = framed;
+    wide.insert(wide.begin()+16, 4, 0);
+    assert(read(wide).code == -7003);
+    auto multiple = framed;
+    multiple.insert(multiple.end(),framed.begin(),framed.end());
+    assert(read(multiple).ambiguous && !read(multiple).code);
     framed[15] = 255;
     assert(!read(framed).code);
   }

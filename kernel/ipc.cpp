@@ -4376,6 +4376,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         orbit_trace::emit(account_event, account_format, account_peer);
       if (coverage != orbit_trace::Count && !send_err)
         orbit_trace::emit(coverage, 0, account_peer);
+      if (!send_err && hint.primary && account_event != orbit_trace::Count) {
+        orbit_trace::emit(orbit_trace::ArchiveRoot, hint.code, hint.domains);
+        if (hint.cause_domain)
+          orbit_trace::emit(orbit_trace::ArchiveCause, hint.cause_code, hint.cause_domain);
+      }
       if (hint.domains && !send_err)
         orbit_trace::emit(hint.event(), hint.code, hint.domains);
       if (account_peer || send_err)

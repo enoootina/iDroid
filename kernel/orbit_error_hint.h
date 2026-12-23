@@ -12,6 +12,9 @@ struct ErrorHint {
   int code = 0;
   bool ambiguous = false;
   bool filtered = false;
+  unsigned cause_domain = 0;
+  int cause_code = 0;
+  bool primary = false;
   Event event() const {
     if (ambiguous) return MixedCode;
     if (filtered) return HiddenCode;
@@ -42,6 +45,9 @@ inline int account_shape(const uint8_t* bytes, size_t n) {
   if (view.find("NSError") != view.npos || view.find("NSDomain") != view.npos) shape |= 4;
   if (view.find("NSCode") != view.npos || view.find("errorCode") != view.npos) shape |= 8;
   if (view.find("NSKeyedArchiver") != view.npos) shape |= 16;
+  if (view.find("bplist16") != view.npos) shape |= 64;
+  if (view.find("bplist17") != view.npos) shape |= 128;
+  if (view.find("bplist00") != view.npos && view.find("NSKeyedArchiver") == view.npos) shape |= 256;
   return shape;
 }
 // Archived NSError domains may be UTF-16BE in a binary plist. Look only
@@ -67,8 +73,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
     if (body.find(domain) != std::string_view::npos || (archive && archived_domain(body, domain))) h.domains |= bit;
     bit <<= 1;
   }
-  if (!h.domains) return h;
-  auto accept = [&](int64_t value) {
+  auto accept = [](ErrorHint& h, int64_t value) {
     switch (value) {
       case -50: case -25291: case -25293: case -25300: case -25308:
       case -26275: case -34018: case -1001: case -1003: case -1004:
@@ -85,19 +90,49 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
     }
   };
   if (archive) {
-    auto visit = [&](unsigned domain, int64_t value) {
-      if (domain == h.domains) accept(value);
-      else h.ambiguous = true;
+    ErrorHint main{}, nested{}, other{};
+    auto visit = [&](unsigned domain, int64_t value, unsigned depth) {
+      auto& record = depth == 1 ? main : depth == 2 ? nested : other;
+      if (record.domains) record.ambiguous = true;
+      record.domains |= domain;
+      accept(record, value);
     };
-    // Only whole archives or a checked length-prefixed object qualify.
-    size_t pos = body.find("bplist00");
-    if (pos == 0) ErrorArchive(bytes,len).inspect(domains,visit);
-    else if (pos != std::string_view::npos && pos >= 4) {
-      uint32_t size;
-      memcpy(&size, bytes+pos-4, 4);
-      if (size <= len-pos) ErrorArchive(bytes+pos,size).inspect(domains,visit);
+    // XPC frames can include more than one length-prefixed plist. Limit
+    // attempts and the total bytes parsed under the IPC lock.
+    size_t left = len, cursor = 0;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+      const size_t pos = body.find("bplist00",cursor);
+      if (pos == std::string_view::npos) break;
+      cursor = pos + 8;
+      size_t size = len;
+      if (pos) {
+        if (pos < 4) continue;
+        uint32_t prefix;
+        memcpy(&prefix, bytes+pos-4,4);
+        size = prefix;
+        if (!prefix && pos >= 8) memcpy(&prefix, bytes+pos-8,4);
+        if (!size) size = prefix;
+      }
+      if (size < 42 || size > len-pos || size > left) continue;
+      ErrorArchive(bytes+pos,size).inspect(domains,visit);
+      left -= size;
+      cursor = pos+size;
+    }
+    if (main.domains || other.domains || nested.domains) {
+      auto record = main.domains ? main : other.domains ? other : nested;
+      record.primary = main.domains && !main.ambiguous;
+      if (record.filtered || record.ambiguous) record.code = 0;
+      if (record.primary && nested.domains && !nested.ambiguous) {
+        record.cause_domain = nested.domains;
+        record.cause_code = nested.filtered ? 0 : nested.code;
+      }
+      return record;
     }
   }
+  if (!h.domains && body.find("NSDomain") != body.npos &&
+      (body.find("NSCode") != body.npos || body.find("errorCode") != body.npos))
+    h.domains = 1u << 16;
+  if (!h.domains) return h;
   // Same aligned XPC 64-bit integer encoding as ipc.cpp. Only classify
   // explicit code fields, never adjacent arbitrary integers or userInfo.
   for (size_t i = 0; i + 20 <= len; i += 4) {
@@ -111,7 +146,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
     memcpy(&type, bytes+off, 4);
     if (type != 0x3000 && type != 0x4000) continue;
     memcpy(&value, bytes+off+4, 8);
-    accept(value);
+    accept(h,value);
   }
   if ((h.domains & (h.domains - 1)) || (h.filtered && h.code)) h.ambiguous = true;
   if (h.ambiguous || h.filtered) h.code = 0;
@@ -136,7 +171,7 @@ inline ErrorHint message_hint(const char* from, unsigned to, const Message& msg,
     auto part = error_hint(from, to, d.data, d.size);
     if (!part.domains) continue;
     if (!h.domains) h = part;
-    else { h.domains |= part.domains; h.ambiguous = true; h.code = 0; }
+    else { h.domains |= part.domains; h.ambiguous = true; h.code = 0; h.primary = false; h.cause_domain = 0; h.cause_code = 0; }
   }
   // Never attribute an inline code if a second segment could contradict it.
   return coverage == ReplyPartial ? ErrorHint{} : h;
