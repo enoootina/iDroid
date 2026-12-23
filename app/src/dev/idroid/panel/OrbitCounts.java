@@ -24,7 +24,7 @@ final class OrbitCounts {
     // Fixed vocabulary only. Never copy free text, guest data, or guest identifiers.
     private static final java.util.regex.Pattern EVENT = java.util.regex.Pattern.compile(
         "OrbitIOS t=([0-9]{1,12})[.]([0-9]{3}) role=(akd|adid|ctkd|securityd|AuthKitUIService|Preferences|nsurlsessiond|appleaccountd|accountsd|trustd) stage=" +
-        "(account-fields|flow-begin|flow-end|account-send|account-send-once|kt4-profile|keychain-error|keychain-open|accounts-open|sys-error|error-record|start|rx|tx|keychain-miss|ref-create|ref-combined|reply-partial) ");
+        "(account-fields|flow-begin|flow-end|account-send|account-send-once|kt4-profile|keychain-error|keychain-open|accounts-open|provision-stage|sys-error|error-record|start|rx|tx|keychain-miss|ref-create|ref-combined|reply-partial) ");
     private static final java.util.regex.Pattern FIELD = java.util.regex.Pattern.compile(
         " (?:peer=(?:[1-9]|1[0-9]|2[0-2])|ticket=[0-9]{1,7}|phase=(?:unknown|start|end|multiple)|" +
         "window=[0-9]{1,3}|aks-calls=[0-9]{1,4}|adid-sends=[0-9]{1,4}|rc=(?:-3|-43004|-800[147]|-7018|-25300|-536870201|[0-9]{1,3})|" +

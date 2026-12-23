@@ -161,7 +161,7 @@ inline bool enabled = false;
 inline std::atomic<unsigned> kt4_failures{0};
 inline std::atomic<unsigned> token_calls{0};
 inline const char* role = nullptr;
-enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, NetworkAction, ArchiveRoot, ArchiveCause, PlistStatus, ErrorDetail, FlowBegin, FlowEnd, AccountFieldsEvent, KeyRequest, KeyOutcome, ReplyInline, ReplyExternal, ReplyPartial, AccountRequest, AccountResponse, KeyMiss, KeyError, KeyUnknown, Count };
+enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, NetworkAction, ArchiveRoot, ArchiveCause, PlistStatus, ErrorDetail, FlowBegin, FlowEnd, AccountFieldsEvent, KeyRequest, KeyOutcome, ReplyInline, ReplyExternal, ReplyPartial, AccountRequest, AccountResponse, KeyMiss, KeyError, KeyUnknown, ProvisionStage, Count };
 inline std::atomic<uint64_t> budgets[Count * 2 + 128]{};
 
 inline void emit(Event event, int code, unsigned method = 0, unsigned tag = 0, unsigned label_id = 0, unsigned ticket = 0) {
@@ -203,7 +203,7 @@ inline void emit(Event event, int code, unsigned method = 0, unsigned tag = 0, u
              role, label, method, code);
         break;
       }
-      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","kt4-profile","necp-action","archive-root","archive-cause","plist17","error-record","flow-begin","flow-end","account-fields","keychain-request","keychain-outcome","reply-inline","reply-external","reply-partial","account-send","account-send-once","keychain-miss","keychain-error","keychain-unresolved"};
+      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","kt4-profile","necp-action","archive-root","archive-cause","plist17","error-record","flow-begin","flow-end","account-fields","keychain-request","keychain-outcome","reply-inline","reply-external","reply-partial","account-send","account-send-once","keychain-miss","keychain-error","keychain-unresolved","provision-stage"};
       static_assert(sizeof(names) / sizeof(*names) == Count);
       if (event == AccountFieldsEvent) {
         constexpr const char* phases[] = {"unknown","start","end","multiple"};
@@ -272,6 +272,11 @@ inline void emit(Event event, int code, unsigned method = 0, unsigned tag = 0, u
         logf("OrbitIOS t=%lld.%03ld role=%s stage=%s peer=%u format=%d ticket=%u",
              static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
              role, names[event], method, code, ticket);
+        break;
+      }
+      if (event == ProvisionStage) {
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=provision-stage method=%u rc=%d",
+             static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000), role, method, code);
         break;
       }
       if (event >= KeyMiss) {

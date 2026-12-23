@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
-if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-native-140 ]]; then GITHUB_RUN_NUMBER=40; fi
+if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-adi-observe ]]; then GITHUB_RUN_NUMBER=40; fi
 export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
 export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"

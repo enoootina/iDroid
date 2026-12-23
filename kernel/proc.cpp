@@ -593,6 +593,9 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
+  if (identity::phone() && n < 18 &&
+      (std::string_view(gpath).ends_with("/akd") || std::string_view(gpath).ends_with("/adid")))
+    out[n++] = "OS_ACTIVITY_DT_MODE=1";
   if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
     out[n++] = bluetooth::kTransport;
     return n;

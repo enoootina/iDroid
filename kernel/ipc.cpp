@@ -4341,6 +4341,34 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                   if (receiver >= 0 && receiver < static_cast<int>(kMaxTasks) && g->tasks[receiver].used)
                     account_peer = orbit_trace::peer(g->tasks[receiver].comm);
                   hint = orbit_trace::message_hint(orbit_trace::role, account_peer, *m, coverage);
+                  if ((!strcmp(orbit_trace::role,"adid") && account_peer==2) ||
+                      (!strcmp(orbit_trace::role,"akd") && account_peer==3)) {
+                    auto observe=[](const void* ptr, size_t len) {
+                      if (!ptr || !len || len>32768) return;
+                      std::string_view view(static_cast<const char*>(ptr),len);
+                      if (view.find("ADIProvisioningEnd")!=view.npos ||
+                          view.find("endProvisioning")!=view.npos)
+                        orbit_trace::emit(orbit_trace::ProvisionStage,0,20);
+                      if (view.find("ADIProvisioningStart")!=view.npos ||
+                          view.find("startProvisioning")!=view.npos)
+                        orbit_trace::emit(orbit_trace::ProvisionStage,0,21);
+                      for (size_t i=0;i+12<=len;i+=4) {
+                        uint32_t type;
+                        int64_t value;
+                        memcpy(&type,view.data()+i,4);
+                        if (type!=0x3000) continue;
+                        memcpy(&value,view.data()+i+4,8);
+                        if (value==-43004 || value==-45052 || value==-45059)
+                          orbit_trace::emit(orbit_trace::ProvisionStage,value==-43004?-43004:0,
+                              value==-43004?22:value==-45052?23:24);
+                      }
+                    };
+                    observe(m->body,m->body_len);
+                    for (unsigned j=0;j<m->ndesc && j<8;j++) {
+                      auto& desc=m->descs[j];
+                      if (desc.type==1 || desc.type==3) observe(desc.data,desc.size);
+                    }
+                  }
                   if (key_op && !strcmp(orbit_trace::role,"securityd"))
                     key_status_hint = orbit_trace::message_status(*m,coverage);
                   if (account_peer == 3 && !strcmp(orbit_trace::role,"akd"))

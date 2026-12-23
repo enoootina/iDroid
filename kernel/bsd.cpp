@@ -2911,6 +2911,45 @@ static bool takes_fd(int n) {
   }
 }
 
+// Inspect only fixed diagnostics destined for /dev/null, never record a guest string.
+static bool adi_sink(int fd) {
+  if (fd != 2 || !orbit_trace::role ||
+      (strcmp(orbit_trace::role,"akd") && strcmp(orbit_trace::role,"adid"))) return false;
+  struct stat st{};
+  return fstat(fd,&st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == 259;
+}
+static void adi_notice(const iovec* v,int n) {
+  char data[2048];
+  size_t used=0;
+  for (int i=0; i<n && i<16 && used<sizeof(data); ++i) {
+    size_t take=v[i].iov_len < sizeof(data)-used ? v[i].iov_len : sizeof(data)-used;
+    if (take && !copy_in(data+used,reinterpret_cast<uint64_t>(v[i].iov_base),take)) return;
+    used+=take;
+  }
+  std::string_view line(data,used);
+  auto has=[&](const char* s){return line.find(s)!=line.npos;};
+  unsigned stage=0;
+  if (has("ADIProvisioningEnd failed")) stage=1;
+  else if (has("ADIProvisioningStart succeeded")) stage=2;
+  else if (has("ADIProvisioningStart failed")) stage=3;
+  else if (has("ADIProvisioningEnd succeeded")) stage=4;
+  else if (has("Start provisioning response code: 200")) stage=5;
+  else if (has("End provisioning response code: 200")) stage=6;
+  else if (has("ADIGetIDMSRouting failed")) stage=7;
+  else if (has("Kicking off Anisette provisioning")) stage=8;
+  else if (has("Error A14: 2")) stage=9;
+  else if (has("Error A4:")) stage=10;
+  else if (has("Error A33")) stage=11;
+  else if (has("Error A30")) stage=12;
+  else if (has("Error A28")) stage=13;
+  else if (has("Error A27")) stage=14;
+  else if (has("Error A26")) stage=15;
+  else if (has("ADIProvisioningEnd")) stage=16;
+  else if (has("ADIProvisioningStart")) stage=17;
+  else if (has("Anisette")) stage=18;
+  else if (has("-43004")) stage=19;
+  if (stage) orbit_trace::emit(orbit_trace::ProvisionStage,has("-43004")?-43004:0,stage);
+}
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
       (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
@@ -2939,6 +2978,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (len > 65536) return Sys::fail(d::EINVAL_);
         if (len && !vm::range_in_guest(args[0], len)) return Sys::fail(d::EFAULT_);
         return net_ctl_write(fd, buf, len);
+      }
+      if (!guarded && adi_sink(fd)) {
+        const iovec item{buf,len};
+        adi_notice(&item,1);
       }
       if (!guarded && log_on(Log::kTrap) && len < 1024 && vm::range_in_guest(args[0], len)) {
         char t[200];
@@ -3018,6 +3061,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // EMSGSIZE for too many. Keep writev's count check before either.
       if (count <= 0 || count > 1024)
         return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
+      if (!guarded && adi_sink(fd)) {
+        iovec items[16];
+        int take=count<16?count:16;
+        if (copy_in(items,args[0],sizeof(iovec)*take)) adi_notice(items,take);
+      }
       if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
         for (int k = 0; k < count && k < 8; ++k) {
           char t[600];
