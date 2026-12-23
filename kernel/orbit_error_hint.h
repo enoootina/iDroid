@@ -2,6 +2,7 @@
 #pragma once
 #include "orbit_trace.h"
 #include "orbit_archive.h"
+#include "orbit_plist17.h"
 #include <string_view>
 
 namespace idroid::orbit_trace {
@@ -15,6 +16,7 @@ struct ErrorHint {
   unsigned cause_domain = 0;
   int cause_code = 0;
   bool primary = false;
+  unsigned plist17 = 0;
   Event event() const {
     if (ambiguous) return MixedCode;
     if (filtered) return HiddenCode;
@@ -97,6 +99,33 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
       record.domains |= domain;
       accept(record, value);
     };
+    // A bplist17 container supplies its own end offset. Only read complete
+    // records. Never fall back to an arbitrary byte search for a code.
+    size_t cursor17 = 0;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+      size_t pos = body.find("bplist17",cursor17);
+      if (pos == body.npos) break;
+      size_t consumed = 0;
+      const auto status = Plist17(bytes+pos).inspect(len-pos,consumed,domains,visit);
+      h.plist17 = status;
+      if (!consumed) {
+        h.domains = 0;
+        return h;
+      }
+      cursor17 = pos + consumed;
+      if (body.find("bplist17",cursor17) == body.npos) break;
+      if (attempt == 3) { h.plist17 = 3; h.domains = 0; return h; }
+    }
+    if (h.plist17) {
+      main.plist17 = main.ambiguous ? 5 : main.domains ? 4 : 1;
+      main.primary = main.domains && !main.ambiguous;
+      if (main.filtered || main.ambiguous) main.code = 0;
+      if (main.primary && nested.domains && !nested.ambiguous) {
+        main.cause_domain = nested.domains;
+        main.cause_code = nested.filtered ? 0 : nested.code;
+      }
+      return main;
+    }
     // XPC frames can include more than one length-prefixed plist. Limit
     // attempts and the total bytes parsed under the IPC lock.
     size_t left = len, cursor = 0;
@@ -169,9 +198,12 @@ inline ErrorHint message_hint(const char* from, unsigned to, const Message& msg,
     coverage = ReplyExternal;
     left -= d.size;
     auto part = error_hint(from, to, d.data, d.size);
-    if (!part.domains) continue;
+    if (!part.domains) {
+      if (!h.plist17) h.plist17 = part.plist17;
+      continue;
+    }
     if (!h.domains) h = part;
-    else { h.domains |= part.domains; h.ambiguous = true; h.code = 0; h.primary = false; h.cause_domain = 0; h.cause_code = 0; }
+    else { if (part.plist17 || h.plist17) h.plist17 = 5; h.domains |= part.domains; h.ambiguous = true; h.code = 0; h.primary = false; h.cause_domain = 0; h.cause_code = 0; }
   }
   // Never attribute an inline code if a second segment could contradict it.
   return coverage == ReplyPartial ? ErrorHint{} : h;
