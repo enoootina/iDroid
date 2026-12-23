@@ -31,6 +31,14 @@ inline bool reply_route(const char* from, unsigned to) {
   return to == peer("akd") && (!strcmp(from, "ctkd") || !strcmp(from, "securityd") ||
          !strcmp(from, "adid") || !strcmp(from, "cdpd") || !strcmp(from, "trustd"));
 }
+// Archived NSError domains may be UTF-16BE in a binary plist. Look only
+// for the same fixed domain names, without decoding any archived values.
+inline bool archived_domain(std::string_view body, std::string_view name) {
+  if (name.empty() || name.size() > 64) return false;
+  char encoded[128]{};
+  for (size_t i = 0; i < name.size(); ++i) encoded[2*i+1] = name[i];
+  return body.find(std::string_view(encoded, name.size()*2)) != std::string_view::npos;
+}
 inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes, size_t len) {
   ErrorHint h{};
   if (!bytes || !len || len > 32768 || !reply_route(from, to)) return h;
@@ -40,9 +48,10 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
       "AAErrorDomain", "ACErrorDomain", "AKAppleIDAuthenticationErrorDomain",
       "CDPErrorDomain", "MobileActivationErrorDomain", "NSPOSIXErrorDomain",
       "AKAnisetteErrorDomain", "kCFErrorDomainCFNetwork", "NSMachErrorDomain", "ASAuthorizationError"};
+  const bool archive = body.find("bplist") != std::string_view::npos;
   unsigned bit = 1;
   for (auto domain : domains) {
-    if (body.find(domain) != std::string_view::npos) h.domains |= bit;
+    if (body.find(domain) != std::string_view::npos || (archive && archived_domain(body, domain))) h.domains |= bit;
     bit <<= 1;
   }
   if (!h.domains) return h;

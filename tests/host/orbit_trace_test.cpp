@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "orbit_ref_trace.h"
 #include "orbit_error_hint.h"
+#include "orbit_route.h"
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -19,6 +20,37 @@ void logf(const char* fmt, ...) {
 int main() {
   using namespace idroid;
   using namespace idroid::orbit_trace;
+  {
+    using namespace idroid::trap;
+    using namespace idroid::trap::orbit_route;
+    NetworkRoute route{};
+    uint8_t peer4[16]{16,2,1,187,192,0,2,5}, local[32]{};
+    assert(select_address(peer4, 16, false, route, local) == Selection::NoRoute);
+    assert(!stats(route).flags);
+    const uint8_t ip[4]{192,0,2,99};
+    memcpy(&route.addr, ip, 4);
+    assert(stats(route).flags == 1);
+    route.gateway = 1;
+    assert(stats(route).flags == 3);
+    local[16] = 17;
+    assert(select_address(peer4, 16, false, route, local) == Selection::Ok);
+    assert(local[16] == 17 && !local[2] && !local[3] && !memcmp(local+4,ip,4));
+    for (size_t i = 0; i < 16; ++i)
+      assert(select_address(peer4, i, false, route, local) == Selection::Invalid);
+    peer4[4] = 127;
+    assert(select_address(peer4, 16, false, route, local) == Selection::NoRoute);
+    assert(select_address(peer4, 16, true, route, local) == Selection::Ok && local[7] == 1);
+    uint8_t peer6[28]{28,30};
+    peer6[23] = 1;
+    assert(select_address(peer6, 28, true, route, local) == Selection::Ok && local[23] == 1);
+    assert(select_address(peer6, 28, false, route, local) == Selection::NoRoute);
+    peer6[1] = 33;
+    assert(select_address(peer6, 28, true, route, local) == Selection::Unsupported);
+    std::string archive = "bplist00";
+    for (char ch : std::string("AKErrorDomain")) { archive += char(0); archive += ch; }
+    auto h = error_hint("akd", peer("Preferences"), reinterpret_cast<const uint8_t*>(archive.data()), archive.size());
+    assert(h.domains == 2 && h.event() == MissingCode);
+  }
   {
     std::vector<uint8_t> bytes(64);
     memcpy(bytes.data(), "NSCode", 7);
@@ -219,6 +251,9 @@ int main() {
   emit(ErrorDomainHint, -1201, 8);
   emit(SysFailure, 13, 10);
   assert(output.find("rc=-1201") != std::string::npos && output.find("rc=13") != std::string::npos);
+  output.clear();
+  emit(NetworkAction, 45, 14);
+  assert(output.find("stage=necp-action method=14 rc=45") != std::string::npos);
   output.clear();
   assert(!begin(-1) && !begin(1024));
   unsigned first = begin(3);

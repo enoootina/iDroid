@@ -50,6 +50,7 @@
 #include "wifi.h"
 #include "memobj.h"
 #include "network_route.h"
+#include "orbit_route.h"
 #include "path.h"
 #include "shm.h"
 #include "tcp_endpoints.h"
@@ -4399,6 +4400,30 @@ Sys necp_action(const uint64_t* a) {
   size_t size = a[5];
   if (id_addr && id_len && !vm::range_in_guest(id_addr, id_len)) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(buf_addr, size)) return Sys::fail(d::EFAULT_);
+  if (a[1] == 21) {  // GET_INTERFACE_ADDRESS (XNU bsd/net/necp.h)
+    if (!id_addr || id_len != 4 || !buf_addr || size < 16 || size > 128)
+      return Sys::fail(d::EINVAL_);
+    uint32_t index = 0;
+    uint8_t remote[128]{}, local[28]{};
+    if (!copy_in(&index, id_addr, 4) || !copy_in(remote, buf_addr, size))
+      return Sys::fail(d::EFAULT_);
+    if (index != 1 && index != kInterfaceIndex) return Sys::fail(d::ENOENT_);
+    if (index == kInterfaceIndex && (!owner->state->nclients || g_route_source < 0 || g_poll_route_reads))
+      refresh_route();
+    NetworkRoute route{};
+    {
+      shm::Hold hold(owner->state->lock);
+      route = owner->state->route;
+    }
+    switch (orbit_route::select_address(remote, size, index == 1, route, local)) {
+      case orbit_route::Selection::Invalid: return Sys::fail(d::EINVAL_);
+      case orbit_route::Selection::Unsupported: return Sys::fail(d::EAFNOSUPPORT_);
+      case orbit_route::Selection::NoRoute: return Sys::fail(d::err(EHOSTUNREACH));
+      case orbit_route::Selection::Ok: break;
+    }
+    if (!copy_out(buf_addr, local, local[0])) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   if (a[1] == 9) {  // COPY_INTERFACE
     // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
     // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
@@ -4443,7 +4468,7 @@ Sys necp_action(const uint64_t* a) {
     if (!size || size > kNecpParametersMax) return Sys::fail(d::EINVAL_);
     start_route_watch();  // subscribe before sampling
     refresh_route();
-  } else if (copy && (action == 4 || g_route_source < 0 || g_poll_route_reads)) {
+  } else if ((copy || action == 11) && (action == 4 || g_route_source < 0 || g_poll_route_reads)) {
     refresh_route();
   }
   shm::Hold hold(state.lock);
@@ -4497,6 +4522,13 @@ Sys necp_action(const uint64_t* a) {
       if (!copy_out(buf_addr, c->params, c->nparams)) return Sys::fail(d::EFAULT_);
       result = Sys::ok(c->nparams);
       break;
+    }
+    case 11: {  // COPY_ROUTE_STATISTICS (XNU bsd/net/necp.h)
+      if (!buf_addr || size < sizeof(orbit_route::Stats)) return Sys::fail(d::EINVAL_);
+      if (!state.find(req_id)) return Sys::fail(d::ENOENT_);
+      const auto counts = orbit_route::stats(state.route);
+      if (!copy_out(buf_addr, &counts, sizeof counts)) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
     }
     case 18:  // REMOVE_FLOW
       state.nflows = std::remove_if(flows.begin(), flows.end(),

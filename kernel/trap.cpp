@@ -153,6 +153,8 @@ static void call(ucontext_t* uc) {
         break;
       default: break;
     }
+    if (n == gen::B_necp_client_action)
+      orbit_trace::emit(orbit_trace::NetworkAction, r.err, a[1] <= 27 ? static_cast<unsigned>(a[1]) : 0u);
     if (r.err == 1 || r.err == 13 || r.err == 30 || r.err == 45 || r.err == 78)
       orbit_trace::emit(orbit_trace::SysFailure, r.err, static_cast<unsigned>(n));
   }
