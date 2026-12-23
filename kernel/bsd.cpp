@@ -3785,6 +3785,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int err = guest_sigaltstack(c.th, a[0], a[1]);
       return err ? Sys::fail(err) : Sys::ok();
     }
+    case B___disable_threadsignal:
+      // Darwin bsd/kern/kern_sig.c: a terminating pthread no longer
+      // accepts asynchronous guest signals. Keep internal host signals
+      // usable via the same mapping as pthread_sigmask. This runtime
+      // has no independent pthread cancellation delivery queue.
+      if (!c.th) return Sys::fail(d::ESRCH_);
+      guest_signals_set_mask(c.th, 0x7fffffffu);
+      return Sys::ok();
     case B___sigwait:
       return Sys::ok();
     case B_kill: return proc::kill(c, a);

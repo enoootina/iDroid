@@ -21,6 +21,32 @@ int main() {
   using namespace idroid;
   using namespace idroid::orbit_trace;
   {
+    // Synthetic plistlib fixtures: a direct error and an archived UID domain.
+    const std::vector<uint8_t> direct{98,112,108,105,115,116,48,48,210,1,2,3,4,86,78,83,67,111,100,101,88,78,83,68,111,109,97,105,110,19,255,255,255,255,255,255,228,165,93,65,75,69,114,114,111,114,68,111,109,97,105,110,8,13,20,29,38,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,52};
+    const std::vector<uint8_t> keyed{98,112,108,105,115,116,48,48,210,1,2,3,4,89,36,97,114,99,104,105,118,101,114,88,36,111,98,106,101,99,116,115,95,16,15,78,83,75,101,121,101,100,65,114,99,104,105,118,101,114,163,5,6,7,85,36,110,117,108,108,95,16,16,78,83,85,82,76,69,114,114,111,114,68,111,109,97,105,110,210,8,9,10,11,86,78,83,67,111,100,101,88,78,83,68,111,109,97,105,110,19,255,255,255,255,255,255,252,23,128,1,8,13,23,32,50,54,60,79,84,91,100,109,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,12,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,111};
+    auto read = [](const std::vector<uint8_t>& v) {
+      return error_hint("akd", peer("Preferences"), v.data(), v.size());
+    };
+    assert(read(direct).code == -7003 && read(keyed).code == -1001);
+    assert(reply_route("accountsd", peer("appleaccountd")));
+    assert(reply_route("appleaccountd", peer("accountsd")));
+    assert(account_shape(keyed.data(), keyed.size()) == 31);
+    assert(!account_shape(nullptr,0));
+    assert(account_shape(direct.data(),32769) == 32);
+    for (size_t i = 0; i < direct.size(); ++i)
+      assert(!error_hint("akd",peer("Preferences"),direct.data(),i).code);
+    auto broken = keyed;
+    broken.back() = 255;
+    assert(!read(broken).code);
+    std::vector<uint8_t> framed(16);
+    uint32_t len = direct.size();
+    memcpy(framed.data()+12,&len,4);
+    framed.insert(framed.end(),direct.begin(),direct.end());
+    assert(read(framed).code == -7003);
+    framed[15] = 255;
+    assert(!read(framed).code);
+  }
+  {
     using namespace idroid::trap;
     using namespace idroid::trap::orbit_route;
     NetworkRoute route{};

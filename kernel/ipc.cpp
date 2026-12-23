@@ -4225,6 +4225,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     int32_t kpid = -1;
     unsigned account_peer = 0;
     unsigned key_op = 0;
+    int account_format = 0;
+    auto account_event = orbit_trace::Count;
     orbit_trace::ErrorHint hint{};
     auto coverage = orbit_trace::Count;
     uint64_t send_err = MACH_MSG_SUCCESS;
@@ -4304,6 +4306,12 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                   if (receiver >= 0 && receiver < static_cast<int>(kMaxTasks) && g->tasks[receiver].used)
                     account_peer = orbit_trace::peer(g->tasks[receiver].comm);
                   hint = orbit_trace::message_hint(orbit_trace::role, account_peer, *m, coverage);
+                  if (coverage != orbit_trace::Count &&
+                      (!strcmp(orbit_trace::role, "akd") || !strcmp(orbit_trace::role, "accountsd") ||
+                       !strcmp(orbit_trace::role, "appleaccountd"))) {
+                    account_event = right == R_SEND_ONCE ? orbit_trace::AccountResponse : orbit_trace::AccountRequest;
+                    account_format = orbit_trace::account_shape(m->body, m->body_len);
+                  }
                 }
                 enqueue(dest_id, m);
               } else {
@@ -4364,6 +4372,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         const auto result = orbit_trace::key_result(hint);
         orbit_trace::emit(result, result == orbit_trace::KeyUnknown ? 0 : hint.code, key_op);
       }
+      if (account_event != orbit_trace::Count && !send_err)
+        orbit_trace::emit(account_event, account_format, account_peer);
       if (coverage != orbit_trace::Count && !send_err)
         orbit_trace::emit(coverage, 0, account_peer);
       if (hint.domains && !send_err)

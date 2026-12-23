@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "orbit_trace.h"
+#include "orbit_archive.h"
 #include <string_view>
 
 namespace idroid::orbit_trace {
@@ -25,11 +26,23 @@ inline bool reply_route(const char* from, unsigned to) {
       !strcmp(from, "AppleAccountUIService")) return ui || to == peer("akd");
   if (!strcmp(from, "nsurlsessiond")) return to == peer("akd") || to == peer("accountsd");
   if (!strcmp(from, "akd")) return ui || to == peer("accountsd") || to == peer("appleaccountd");
-  if (!strcmp(from, "accountsd") || !strcmp(from, "appleaccountd"))
-    return ui || to == peer("akd");
+  if (!strcmp(from, "accountsd")) return ui || to == peer("akd") || to == peer("appleaccountd");
+  if (!strcmp(from, "appleaccountd")) return ui || to == peer("akd") || to == peer("accountsd");
   if (!strcmp(from, "mobileactivationd")) return to == peer("cdpd") || to == peer("akd");
   return to == peer("akd") && (!strcmp(from, "ctkd") || !strcmp(from, "securityd") ||
          !strcmp(from, "adid") || !strcmp(from, "cdpd") || !strcmp(from, "trustd"));
+}
+// Fixed presence flags only. Never log the body or infer sign-in success.
+inline int account_shape(const uint8_t* bytes, size_t n) {
+  if (!bytes || !n) return 0;
+  if (n > 32768) return 32;
+  std::string_view view(reinterpret_cast<const char*>(bytes),n);
+  int shape = 1;
+  if (view.find("bplist") != view.npos) shape |= 2;
+  if (view.find("NSError") != view.npos || view.find("NSDomain") != view.npos) shape |= 4;
+  if (view.find("NSCode") != view.npos || view.find("errorCode") != view.npos) shape |= 8;
+  if (view.find("NSKeyedArchiver") != view.npos) shape |= 16;
+  return shape;
 }
 // Archived NSError domains may be UTF-16BE in a binary plist. Look only
 // for the same fixed domain names, without decoding any archived values.
@@ -55,19 +68,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
     bit <<= 1;
   }
   if (!h.domains) return h;
-  // Same aligned XPC 64-bit integer encoding as ipc.cpp. Only classify
-  // explicit code fields, never adjacent arbitrary integers or userInfo.
-  for (size_t i = 0; i + 20 <= len; i += 4) {
-    size_t off = 0;
-    if (!memcmp(bytes+i, "NSCode", 7) || !memcmp(bytes+i, "code", 5)) off = i+8;
-    else if (!memcmp(bytes+i, "ErrorCode", 10) || !memcmp(bytes+i, "errorCode", 10)) off = i+12;
-    else continue;
-    if (off + 12 > len) continue;
-    uint32_t type;
-    int64_t value;
-    memcpy(&type, bytes+off, 4);
-    if (type != 0x3000 && type != 0x4000) continue;
-    memcpy(&value, bytes+off+4, 8);
+  auto accept = [&](int64_t value) {
     switch (value) {
       case -50: case -25291: case -25293: case -25300: case -25308:
       case -26275: case -34018: case -1001: case -1003: case -1004:
@@ -82,6 +83,35 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
         break;
       default: h.filtered = true;
     }
+  };
+  if (archive) {
+    auto visit = [&](unsigned domain, int64_t value) {
+      if (domain == h.domains) accept(value);
+      else h.ambiguous = true;
+    };
+    // Only whole archives or a checked length-prefixed object qualify.
+    size_t pos = body.find("bplist00");
+    if (pos == 0) ErrorArchive(bytes,len).inspect(domains,visit);
+    else if (pos != std::string_view::npos && pos >= 4) {
+      uint32_t size;
+      memcpy(&size, bytes+pos-4, 4);
+      if (size <= len-pos) ErrorArchive(bytes+pos,size).inspect(domains,visit);
+    }
+  }
+  // Same aligned XPC 64-bit integer encoding as ipc.cpp. Only classify
+  // explicit code fields, never adjacent arbitrary integers or userInfo.
+  for (size_t i = 0; i + 20 <= len; i += 4) {
+    size_t off = 0;
+    if (!memcmp(bytes+i, "NSCode", 7) || !memcmp(bytes+i, "code", 5)) off = i+8;
+    else if (!memcmp(bytes+i, "ErrorCode", 10) || !memcmp(bytes+i, "errorCode", 10)) off = i+12;
+    else continue;
+    if (off + 12 > len) continue;
+    uint32_t type;
+    int64_t value;
+    memcpy(&type, bytes+off, 4);
+    if (type != 0x3000 && type != 0x4000) continue;
+    memcpy(&value, bytes+off+4, 8);
+    accept(value);
   }
   if ((h.domains & (h.domains - 1)) || (h.filtered && h.code)) h.ambiguous = true;
   if (h.ambiguous || h.filtered) h.code = 0;

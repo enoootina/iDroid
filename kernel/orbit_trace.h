@@ -11,7 +11,7 @@ namespace idroid::orbit_trace {
 // key data, file names, network peers, identifiers or request parameters.
 inline bool enabled = false;
 inline const char* role = nullptr;
-enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, NetworkAction, ReplyInline, ReplyExternal, ReplyPartial, KeyMiss, KeyError, KeyUnknown, Count };
+enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, NetworkAction, ReplyInline, ReplyExternal, ReplyPartial, AccountRequest, AccountResponse, KeyMiss, KeyError, KeyUnknown, Count };
 inline std::atomic<uint64_t> budgets[Count * 2 + 48 + 64]{};
 
 inline void emit(Event event, int code, unsigned method = 0) {
@@ -48,8 +48,14 @@ inline void emit(Event event, int code, unsigned method = 0) {
              role, label, method, code);
         break;
       }
-      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","kt4-profile","necp-action","reply-inline","reply-external","reply-partial","keychain-miss","keychain-error","keychain-unresolved"};
+      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","kt4-profile","necp-action","reply-inline","reply-external","reply-partial","account-send","account-send-once","keychain-miss","keychain-error","keychain-unresolved"};
       static_assert(sizeof(names) / sizeof(*names) == Count);
+      if (event == AccountRequest || event == AccountResponse) {
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=%s peer=%u format=%d",
+             static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
+             role, names[event], method, code);
+        break;
+      }
       if (event >= KeyMiss) {
         constexpr const char* ops[] = {"unknown", "add", "copy-matching", "update", "delete"};
         const char* op = method <= 4 ? ops[method] : ops[0];
