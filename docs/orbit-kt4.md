@@ -27,7 +27,18 @@ The Android-local backend uses a separate random alias per new key, validates
 StrongBox origin and purposes on reload, and discards new candidates with
 non-representable public points. The limit is eight attempts. No retry on
 provider failures. Cleanup failure stops creation and may leave an orphan.
-The current caller is OrbitKeyProbe.lifecycle. There is no guest API, no
+OrbitKeyProbe.lifecycle reopens its own key across launches. A 52-byte
+record in Android no-backup storage contains a format marker, UUID and
+compact public point. The file is local to the app. It is not a guest
+credential or proof of hardware identity. Only initial enrollment writes
+a record. A damaged record or a missing key fails closed. Removing the
+record manually can orphan the old key and start fresh enrollment.
+
+The restart fixture runs two enrollment processes and a read-only process
+using disposable software keys in a private temporary directory. Hardware
+behavior on an Android filesystem still requires device verification.
+
+ There is no guest API, no
 persistent guest handle mapping, and no change to AppleKeyStore selector 43
 or to attestation. Type 4 remains unsupported for guest calls.
 

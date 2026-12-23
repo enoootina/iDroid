@@ -75,19 +75,17 @@ final class OrbitKeyProbe {
         // Independent, locally generated challenges only. No guest key material.
         if (strong && Build.VERSION.SDK_INT >= 31)
             report += "\nstrongbox-sign-ecdh=" + test(c, true, enroll, true, true);
-        if (enroll && strong && Build.VERSION.SDK_INT >= 31)
-            report += "\nstrongbox-lifecycle=" + lifecycle();
+        if (strong && Build.VERSION.SDK_INT >= 31)
+            report += "\nstrongbox-compact=" + lifecycle(c, enroll);
         return report;
     }
 
-    // Never use guest names, persistent probe aliases or a software fallback.
-    // Exercise a new StrongBox key independently of previously pinned keys.
-    private static String lifecycle() {
+    // Keep the host-only compact key across process restarts. Export is read-only.
+    private static String lifecycle(Context c, boolean enroll) {
         OrbitCompactStore store = new OrbitCompactStore(new OrbitStrongBox());
-        OrbitCompactStore.Ref ref = null;
-        String step = "generate", result;
+        String step = "open", result;
         try {
-            ref = store.create();
+            OrbitCompactStore.Ref ref = store.persistent(c.getNoBackupFilesDir().toPath(), enroll);
             step = "reload";
             java.security.KeyPair pair = store.reopen(ref);
             java.security.PublicKey restored = OrbitP256.expandCompactPublicKey(ref.publicBytes());
@@ -100,11 +98,6 @@ final class OrbitKeyProbe {
             result = "verified";
         } catch (Exception | LinkageError failure) {
             result = "failed-at-" + step;
-        } finally {
-            if (ref != null) {
-                try { store.remove(ref); }
-                catch (Exception | LinkageError failure) { result = "cleanup-failed"; }
-            }
         }
         return result;
     }

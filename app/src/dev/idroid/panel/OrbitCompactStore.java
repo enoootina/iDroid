@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.InvalidKeyException;
 import java.security.KeyPair;
 import java.security.MessageDigest;
@@ -23,6 +32,85 @@ final class OrbitCompactStore {
             this.compact = compact.clone();
         }
         byte[] publicBytes() { return compact.clone(); }
+    }
+
+    // Host-only continuity record. A missing backend key or a changed public
+    // point must never trigger automatic re-enrollment.
+    private static final int MAGIC = 0x4f434b01;
+    private static final int SIZE = 4 + 16 + 32;
+    private static final Object gate = new Object();
+
+    private static Ref read(Path path) throws Exception {
+        ByteBuffer data = ByteBuffer.allocate(SIZE);
+        try (FileChannel in = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            if (in.size() != SIZE) throw new IOException("Wrong record length");
+            while (data.hasRemaining())
+                if (in.read(data) <= 0) throw new IOException("Incomplete record");
+        }
+        data.flip();
+        if (data.getInt() != MAGIC) throw new IOException("Unsupported record version");
+        UUID id = new UUID(data.getLong(), data.getLong());
+        if (id.version() != 4 || id.variant() != 2) throw new IOException("Invalid key ID");
+        byte[] point = new byte[32];
+        data.get(point);
+        OrbitP256.expandCompactPublicKey(point);
+        return new Ref(id, point);
+    }
+
+    Ref persistent(Path home, boolean enroll) throws Exception {
+        synchronized (gate) {
+            Path record = home.resolve("orbit-compact-v1.ref");
+            if (!enroll) {
+                Ref ref = read(record);
+                reopen(ref);
+                return ref;
+            }
+            try (FileChannel channel = FileChannel.open(home.resolve("orbit-compact-v1.lock"),
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+                    FileLock lock = channel.lock()) {
+                if (!lock.isValid()) throw new IOException("Lock lost");
+                Ref old;
+                try {
+                    old = read(record);
+                } catch (NoSuchFileException missing) {
+                    if (!Files.notExists(record, LinkOption.NOFOLLOW_LINKS)) throw missing;
+                    return enroll(home, record);
+                }
+                reopen(old);
+                return old;
+            }
+        }
+    }
+
+    private Ref enroll(Path home, Path record) throws Exception {
+        Path tmp = Files.createTempFile(home, "orbit-compact-", ".tmp");
+        Ref ref = null;
+        boolean published = false;
+        try {
+            ref = create();
+            ByteBuffer data = ByteBuffer.allocate(SIZE);
+            data.putInt(MAGIC).putLong(ref.id.getMostSignificantBits())
+                .putLong(ref.id.getLeastSignificantBits()).put(ref.compact);
+            data.flip();
+            try (FileChannel out = FileChannel.open(tmp, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                while (data.hasRemaining())
+                    if (out.write(data) <= 0) throw new IOException("Stalled write");
+                out.force(true);
+            }
+            // Publish without ever replacing a record, even on a writer race.
+            Files.createLink(record, tmp);
+            published = true;
+            Files.delete(tmp);
+            try (FileChannel dir = FileChannel.open(home, StandardOpenOption.READ)) {
+                dir.force(true);
+            }
+            return ref;
+        } finally {
+            if (!published) {
+                try { Files.deleteIfExists(tmp); }
+                finally { if (ref != null) remove(ref); }
+            }
+        }
     }
 
     static final int LIMIT = 8;

@@ -2,6 +2,7 @@
 package dev.idroid.panel;
 
 import java.security.*;
+import java.nio.file.*;
 import java.security.spec.ECGenParameterSpec;
 import java.util.*;
 
@@ -41,6 +42,52 @@ public final class OrbitCompactStoreTest {
         throw new AssertionError("Unexpected success");
     }
 
+    private static void checkRecord(KeyPair good, KeyPair other) throws Exception {
+        Path home = Files.createTempDirectory("orbit-home");
+        Path path = home.resolve("orbit-compact-v1.ref");
+        Path lock = home.resolve("orbit-compact-v1.lock");
+        TestStore db = new TestStore();
+        OrbitCompactStore store = new OrbitCompactStore(db);
+        try {
+            fails(NoSuchFileException.class, () -> store.persistent(home,false));
+            assert !Files.exists(lock) && db.creates==0;
+            db.queue.add(good);
+            OrbitCompactStore.Ref initial = store.persistent(home,true);
+            byte[] written = Files.readAllBytes(path);
+            assert written.length==52;
+            assert Arrays.equals(initial.publicBytes(), Arrays.copyOfRange(written,20,52));
+            assert Arrays.equals(initial.publicBytes(),
+                new OrbitCompactStore(db).persistent(home,false).publicBytes());
+            assert Arrays.equals(initial.publicBytes(),store.persistent(home,true).publicBytes());
+            assert db.creates==1 && db.removes==0;
+            for (int n : new int[]{0,1,51,53,1024}) {
+                Files.write(path, Arrays.copyOf(written,n));
+                fails(java.io.IOException.class, () -> store.persistent(home,true));
+                assert Files.size(path)==n;
+            }
+            byte[] wrong=written.clone();
+            wrong[0]^=1;
+            Files.write(path,wrong);
+            fails(java.io.IOException.class, () -> store.persistent(home,true));
+            Files.write(path,written);
+            db.replace=other;
+            fails(InvalidKeyException.class, () -> store.persistent(home,true));
+            db.replace=null;
+            db.keys.clear();
+            fails(InvalidKeyException.class, () -> store.persistent(home,true));
+            assert Arrays.equals(Files.readAllBytes(path),written);
+            Files.delete(path);
+            Files.createSymbolicLink(path,home.resolve("absent"));
+            fails(java.io.IOException.class, () -> store.persistent(home,true));
+            assert Files.isSymbolicLink(path) && db.creates==1 && db.removes==0;
+            System.out.println("Record, read-only, missing, changed, damaged and symlink checks passed");
+        } finally {
+            Files.deleteIfExists(path);
+            Files.deleteIfExists(lock);
+            Files.delete(home);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         KeyPairGenerator gen = KeyPairGenerator.getInstance("EC");
         gen.initialize(new ECGenParameterSpec("secp256r1"));
@@ -58,6 +105,7 @@ public final class OrbitCompactStoreTest {
         OrbitCompactStore store = new OrbitCompactStore(db);
         UUID keep = UUID.randomUUID();
         db.keys.put(keep, other);
+        checkRecord(good, other);
         db.queue.add(high);
         db.queue.add(good);
         OrbitCompactStore.Ref ref = store.create();
