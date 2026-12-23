@@ -18,12 +18,19 @@ Run the Java host tests from the repository root with:
 
 ```sh
 d=$(mktemp -d)
-javac --release 8 -d "$d" app/src/dev/idroid/panel/OrbitP256.java tests/host/OrbitP256Test.java
+javac --release 8 -d "$d" app/src/dev/idroid/panel/OrbitP256.java app/src/dev/idroid/panel/OrbitCompactStore.java tests/host/OrbitP256Test.java tests/host/OrbitCompactStoreTest.java
 java -ea -cp "$d" dev.idroid.panel.OrbitP256Test
+java -ea -cp "$d" dev.idroid.panel.OrbitCompactStoreTest
 ```
 
-This branch only implements public-key conversion. It does not expose
-Android aliases to guest code, implement a StrongBox provider for selector
-43, change reference-key access controls or attest device identity.
-Existing type 4 requests still return unsupported. No claim is made about
-the cause of AuthKit or ADI errors.
+The Android-local backend uses a separate random alias per new key, validates
+StrongBox origin and purposes on reload, and discards new candidates with
+non-representable public points. The limit is eight attempts. No retry on
+provider failures. Cleanup failure stops creation and may leave an orphan.
+The current caller is OrbitKeyProbe.lifecycle. There is no guest API, no
+persistent guest handle mapping, and no change to AppleKeyStore selector 43
+or to attestation. Type 4 remains unsupported for guest calls.
+
+Host tests use a test store and Java EC keys. Only Android can validate
+the hardware provider, and only a guest integration test can validate
+the iOS account flow.

@@ -10,8 +10,9 @@ if [ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ] && [ ! -f "$ANDRO
 fi
 # Android-independent profile and JCA tests. Hardware status is device-only.
 probe_classes="$(mktemp -d)"
-javac --release 8 -Xlint:-options -d "$probe_classes" app/src/dev/idroid/panel/OrbitP256.java tests/host/OrbitP256Test.java
+javac --release 8 -Xlint:-options -d "$probe_classes" app/src/dev/idroid/panel/OrbitP256.java app/src/dev/idroid/panel/OrbitCompactStore.java tests/host/OrbitP256Test.java tests/host/OrbitCompactStoreTest.java
 java -ea -cp "$probe_classes" dev.idroid.panel.OrbitP256Test
+java -ea -cp "$probe_classes" dev.idroid.panel.OrbitCompactStoreTest
 scripts/build.sh
 scripts/build-fwprep.sh android
 # Keep Java and native class paths intact. Give the app and its providers a private namespace.

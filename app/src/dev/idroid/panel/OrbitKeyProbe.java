@@ -83,48 +83,27 @@ final class OrbitKeyProbe {
     // Never use guest names, persistent probe aliases or a software fallback.
     // Exercise a new StrongBox key independently of previously pinned keys.
     private static String lifecycle() {
-        String alias = "orbit.selftest.transient." + java.util.UUID.randomUUID();
-        KeyStore store = null;
-        boolean created = false;
-        String step = "open", result;
+        OrbitCompactStore store = new OrbitCompactStore(new OrbitStrongBox());
+        OrbitCompactStore.Ref ref = null;
+        String step = "generate", result;
         try {
-            store = KeyStore.getInstance("AndroidKeyStore");
-            store.load(null);
-            if (store.containsAlias(alias)) return "collision";
-            int required = KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_AGREE_KEY;
-            step = "generate";
-            KeyPairGenerator gen = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
-            gen.initialize(new KeyGenParameterSpec.Builder(alias, required | KeyProperties.PURPOSE_VERIFY)
-                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
-                .setDigests(KeyProperties.DIGEST_SHA256).setIsStrongBoxBacked(true).build());
-            java.security.PublicKey original = gen.generateKeyPair().getPublic();
-            created = true;
+            ref = store.create();
             step = "reload";
-            KeyStore reopened = KeyStore.getInstance("AndroidKeyStore");
-            reopened.load(null);
-            PrivateKey key = (PrivateKey) reopened.getKey(alias, null);
-            java.security.PublicKey pub = reopened.getCertificate(alias).getPublicKey();
-            step = "profile";
-            KeyInfo info = KeyFactory.getInstance("EC", "AndroidKeyStore").getKeySpec(key, KeyInfo.class);
-            if (!OrbitP256.profile(info.getSecurityLevel(), KeyProperties.SECURITY_LEVEL_STRONGBOX,
-                    info.getKeySize(), info.getPurposes(), required) || key.getFormat() != null ||
-                    !OrbitP256.compatible(pub) || !MessageDigest.isEqual(original.getEncoded(), pub.getEncoded()))
-                throw new java.security.InvalidKeyException();
+            java.security.KeyPair pair = store.reopen(ref);
+            java.security.PublicKey restored = OrbitP256.expandCompactPublicKey(ref.publicBytes());
             step = "agreement";
-            if (!OrbitP256.matchesPeer(new java.security.KeyPair(pub,key))) throw new java.security.InvalidKeyException();
+            if (!OrbitP256.matchesPeer(new java.security.KeyPair(restored, pair.getPrivate())))
+                throw new java.security.InvalidKeyException();
             step = "signature";
-            if (!OrbitP256.localSignature(key,pub)) throw new java.security.SignatureException();
+            if (!OrbitP256.localSignature(pair.getPrivate(), restored))
+                throw new java.security.SignatureException();
             result = "verified";
         } catch (Exception | LinkageError failure) {
             result = "failed-at-" + step;
         } finally {
-            if (created) {
-                try {
-                    store.deleteEntry(alias);
-                    if (store.containsAlias(alias)) result = "cleanup-incomplete";
-                } catch (Exception | LinkageError failure) {
-                    result = "cleanup-failed";
-                }
+            if (ref != null) {
+                try { store.remove(ref); }
+                catch (Exception | LinkageError failure) { result = "cleanup-failed"; }
             }
         }
         return result;

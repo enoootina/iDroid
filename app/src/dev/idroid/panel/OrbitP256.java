@@ -76,6 +76,11 @@ final class OrbitP256 {
         return decoded.getW().equals(key.getW());
     }
 
+    static final class NonCompactPoint extends InvalidKeyException {
+        private static final long serialVersionUID = 1L;
+        NonCompactPoint() { super("No lossless compact representation"); }
+    }
+
     // Apple corecrypto CCEC_FORMAT_COMPACT uses a 32-byte unsigned X and
     // reconstructs the smaller Y. Never silently change the signing identity.
     // Accept public data only. No private-key access or alternate-key fallback.
@@ -85,9 +90,9 @@ final class OrbitP256 {
         ECPoint point = key.getW();
         BigInteger p = ((ECFieldFp)key.getParams().getCurve().getField()).getP();
         BigInteger x = point.getAffineX(), y = point.getAffineY();
-        if (x.signum() < 0 || x.compareTo(p) >= 0 || y.signum() < 0 ||
-                y.compareTo(p.subtract(y)) > 0)
-            throw new InvalidKeyException("No lossless compact representation");
+        if (x.signum() < 0 || x.compareTo(p) >= 0 || y.signum() < 0 || y.compareTo(p) >= 0)
+            throw new InvalidKeyException("Coordinates outside field");
+        if (y.compareTo(p.subtract(y)) > 0) throw new NonCompactPoint();
         byte[] raw = x.toByteArray();
         byte[] encoded = new byte[32];
         int count = Math.min(raw.length, encoded.length);
