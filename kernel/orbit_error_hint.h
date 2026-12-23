@@ -238,7 +238,18 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
         if (!size) size = prefix;
       }
       if (size < 42 || size > len-pos || size > left) continue;
-      ErrorArchive(bytes+pos,size).inspect(domains,visit);
+      // Track adjacent levels only on the explicit, bounded root path of
+      // this single archive. Never link errors across replies or archives.
+      unsigned parent_level = 0;
+      auto archive_visit = [&](unsigned domain, int64_t value, unsigned level, std::string_view name = {}) {
+        if (name == "AKUnderlyingADIErrors" && value == -43004) {
+          records.fields.adi_domain = true;
+          if (parent_level && level == parent_level+1) records.fields.adi_link = true;
+        }
+        parent_level = (name == "AKAnisetteError" || domain == (1u << 12)) && value == -8004 ? level : 0;
+        visit(domain,value,level,name);
+      };
+      ErrorArchive(bytes+pos,size).inspect(domains,archive_visit);
       left -= size;
       cursor = pos+size;
     }
@@ -250,6 +261,7 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
         record.cause_domain = nested.domains;
         record.cause_code = nested.filtered ? 0 : nested.code;
       }
+      record.fields.include(records.fields);
       record.include(records);
       return record;
     }

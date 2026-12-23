@@ -13,6 +13,10 @@ namespace idroid::orbit_trace {
 struct AccountFields {
   unsigned http = 0, phases = 0;
   bool adi_error = false;
+  bool adi_domain = false, adi_link = false;
+  unsigned flags() const {
+    return phases | ((adi_error || adi_domain) ? 4u : 0u) | (adi_domain ? 8u : 0u) | (adi_link ? 16u : 0u);
+  }
   void status(uint64_t n) {
     if (n < 100 || n > 599 || (http && http != n)) http = 600;
     else http = static_cast<unsigned>(n);
@@ -21,6 +25,8 @@ struct AccountFields {
     if (other.http) status(other.http);
     phases |= other.phases;
     adi_error |= other.adi_error;
+    adi_domain |= other.adi_domain;
+    adi_link |= other.adi_link;
   }
 };
 class Plist17 {
@@ -111,7 +117,7 @@ class Plist17 {
     unsigned domain{};
     uint16_t domainPos{}, domainLen{};
     int64_t code{};
-    bool has_code{};
+    bool has_code{}, adi{}, anisette{};
   };
  public:
   explicit Plist17(const uint8_t* bytes) : b(bytes) {}
@@ -152,8 +158,15 @@ class Plist17 {
           else if (matches(item,"HTTPStatusCode") || matches(item,"httpStatusCode") ||
                    matches(item,"NSHTTPStatusCode") || matches(item,"HTTPResponseStatusCode")) f.field = 5;
           else if (matches(item,"operation") || matches(item,"selector") || matches(item,"method")) f.field = 6;
+          else if (matches(item,"NSDebugDescription") || matches(item,"NSLocalizedDescription")) f.field = 8;
           else if (matches(item,"ADIErrorCode") || matches(item,"adiErrorCode")) f.field = 7;
           else f.field = 0;
+        } else if (f.field == 8) {
+          // Exact public diagnostic strings only. No text is copied to the trace.
+          if (matches(item,"ADIProvisioningEnd failed. Error: -43004")) {
+            parsed.phases |= 2;
+            parsed.adi_error = true;
+          }
         } else if (f.field == 5) {
           parsed.status(item.kind == 1 ? le(item.data,item.size) : 0);
         } else if (f.field == 6) {
@@ -164,6 +177,8 @@ class Plist17 {
           if (le(item.data,item.size) == expected) parsed.adi_error = true;
         } else if (f.field == 1 && (item.kind == 6 || item.kind == 7) && item.size) {
           if (r.domain) return 5;
+          r.adi = matches(item,"AKUnderlyingADIErrors");
+          r.anisette = matches(item,"AKAnisetteError") || matches(item,"AKAnisetteErrorDomain");
           r.domainPos = static_cast<uint16_t>(item.data);
           r.domainLen = static_cast<uint16_t>(item.size);
           r.domain = 1u << 16;
@@ -196,10 +211,12 @@ class Plist17 {
     } while (true);
     consumed = root.end;
     auto cause_of = [&](const Record& r) {
-      if (r.cause) return r.cause;
-      if (r.info) for (size_t k = 0; k < nr; ++k)
-        if (records[k].at == r.info) return records[k].cause;
-      return size_t(0);
+      if (r.info) for (size_t k = 0; k < nr; ++k) {
+        if (records[k].at != r.info || !records[k].cause) continue;
+        if (r.cause && r.cause != records[k].cause) return size_t(0);
+        return records[k].cause;
+      }
+      return r.cause;
     };
     // Follow explicit links only. Precompute them once and bound all walks.
     int child[48];
@@ -207,12 +224,15 @@ class Plist17 {
     for (size_t j = 0; j < nr; ++j) {
       child[j] = -1;
       if (!records[j].domain || !records[j].has_code) continue;
+      if (records[j].adi && records[j].code == -43004) parsed.adi_domain = true;
       const auto next = cause_of(records[j]);
       if (!next) continue;
       for (size_t k = 0; k < nr; ++k) {
         if (records[k].at == next && records[k].domain && records[k].has_code) {
           child[j] = static_cast<int>(k);
           linked[k] = true;
+          if (records[j].anisette && records[j].code == -8004 &&
+              records[k].adi && records[k].code == -43004) parsed.adi_link = true;
           break;
         }
       }

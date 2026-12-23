@@ -142,6 +142,7 @@ inline constexpr const char* domain_labels[] = {
     "NSFileProviderErrorDomain",
     "AKAnisetteError",
     "AKAnisetteProvisioningError",
+    "AKUnderlyingADIErrors",
     "AKADIError",
     "AKADIErrorDomain",
     "ADIError",
@@ -206,10 +207,10 @@ inline void emit(Event event, int code, unsigned method = 0, unsigned tag = 0, u
       static_assert(sizeof(names) / sizeof(*names) == Count);
       if (event == AccountFieldsEvent) {
         constexpr const char* phases[] = {"unknown","start","end","multiple"};
-        logf("OrbitIOS t=%lld.%03ld role=%s stage=account-fields peer=%u ticket=%u phase=%s http=%d http-conflict=%u adi-43004=%u",
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=account-fields peer=%u ticket=%u phase=%s http=%d http-conflict=%u adi-43004=%u adi-domain-43004=%u linked-8004-43004=%u",
              static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000), role,
              method, ticket, phases[tag & 3], code >= 100 && code <= 599 ? code : 0,
-             unsigned(code == 600), unsigned((tag & 4) != 0));
+             unsigned(code == 600), unsigned((tag & 4) != 0), unsigned((tag & 8) != 0), unsigned((tag & 16) != 0));
         break;
       }
       if (event == FlowBegin || event == FlowEnd) {

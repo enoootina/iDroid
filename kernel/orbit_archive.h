@@ -76,9 +76,20 @@ class ErrorArchive {
     // link establishes a nested cause.
     size_t primary = object(root);
     if (objects) primary = resolve(field(field(primary, "$top"), "root"), objects);
-    size_t info = resolve(field(primary, "NSUserInfo"), objects);
-    size_t cause = resolve(field(info, "NSUnderlyingError"), objects);
-    if (!cause) cause = resolve(field(primary, "NSUnderlyingError"), objects);
+    // Do not infer parentage from object-table order. Keep explicit
+    // underlying links only, including the alternate key spelling.
+    auto cause_of = [&](size_t p) {
+      auto link = [&](size_t container) {
+        size_t first = resolve(field(container,"NSUnderlyingError"),objects);
+        size_t second = resolve(field(container,"NSUnderlyingErrorKey"),objects);
+        if (first && second && first != second) return size_t(0);
+        return first ? first : second;
+      };
+      const size_t direct = link(p);
+      const size_t nested = link(resolve(field(p,"NSUserInfo"),objects));
+      if (direct && nested && direct != nested) return size_t(0);
+      return direct ? direct : nested;
+    };
     auto inspect_record = [&](size_t dict, unsigned depth) {
       if (!dict || (b[dict] >> 4) != 13) return;
       size_t code = field(dict,"NSCode");
@@ -97,14 +108,25 @@ class ErrorArchive {
         if (equals(domain, name)) { visit(bit,value,depth); return; }
         bit <<= 1;
       }
+      for (std::string_view label : {"AKUnderlyingADIErrors","AKAnisetteError","AKAuthenticationError"}) {
+        if (equals(domain,label)) { visit(1u << 16,value,depth,label); return; }
+      }
       visit(1u << 16,value,depth); // unlisted domain, never expose its text
     };
-    inspect_record(primary,1);
-    if (cause && cause != primary) inspect_record(cause,2);
+    size_t path[8]{};
+    unsigned used = 0;
+    for (size_t p = primary; p && used < 8; p = cause_of(p)) {
+      for (unsigned j = 0; j < used; ++j) if (path[j] == p) return;
+      path[used++] = p;
+    }
+    for (unsigned j = 0; j < used; ++j) inspect_record(path[j],j+1);
     unsigned budget = 32;
     for (size_t j = 0; j < count && budget; ++j) {
       const auto dict = object(j);
-      if (!dict || dict == primary || dict == cause || (b[dict] >> 4) != 13) continue;
+      if (!dict || (b[dict] >> 4) != 13) continue;
+      bool known = false;
+      for (unsigned k=0; k<used; ++k) if (dict == path[k]) known = true;
+      if (known) continue;
       --budget;
       inspect_record(dict,0);
     }
