@@ -224,6 +224,29 @@ int main() {
           !bags.lookup(handles[0], 8), "all bound aliases track relock and unload");
   }
 
+  {
+    MacBags bags{};
+    uint64_t other = 0, bound = 0, staged = 0;
+    check(!bags.begin(9, nullptr, 0, other) && !bags.begin(8, nullptr, 0, bound) &&
+          !bags.bind(8, bound, 501) && !bags.change(12, bound, 8) &&
+          !bags.begin(8, nullptr, 0, staged), "mixed owners before exit");
+    bags.release_process(8);
+    bags.release_process(8);  // reaper may repeat cleanup
+    check(!bags.lookup(bound, 8) && !bags.lookup(staged, 8) &&
+          bags.bind(8, staged, 502) == kReturnBadArgument &&
+          bags.access(501, uint64_t(-501)) == 0 && bags.lookup(other, 9),
+          "exit drops only owner handles and preserves registered bag");
+    bool ok = true;
+    for (int32_t pid = 10; pid < 140; ++pid) {
+      uint64_t handle = 0;
+      for (int i = 0; i < 63; ++i)
+        ok = ok && !bags.begin(pid, nullptr, 0, handle) && handle > staged;
+      ok = ok && bags.begin(pid, nullptr, 0, handle) != 0;
+      bags.release_process(pid);
+    }
+    check(ok && !bags.bind(9, other, 502), "repeated owner exits recover every available slot");
+  }
+
   // 1. Empty-flag ACL ({"dacl": true}) create -> blob inspection -> encrypt -> decrypt -> delete
   const auto empty_acl = make_dict({{"dacl", der_bool(true)}});
   const auto ed_empty = make_ed_with_acl(empty_acl);

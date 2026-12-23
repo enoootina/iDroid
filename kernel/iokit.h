@@ -13,7 +13,7 @@ namespace idroid::iokit {
 // Allocates the shared input queue before guest processes fork.
 void init_input();
 
-// An exiting or reaped guest process may still own the display digitizer.
+// An exiting or reaped guest process may still own digitizer or macOS keybag handles.
 void release_process(int32_t pid);
 
 // Built-in panel geometry reported by IOMobileFramebufferShim and touch rim detection

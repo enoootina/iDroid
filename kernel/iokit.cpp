@@ -5226,7 +5226,12 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 }  // namespace
 
 void release_process(int32_t pid) {
-  if (!g_buttons || pid <= 0) return;
+  if (pid <= 0) return;
+  if (g_mac_bags) {
+    shm::Hold guard(g_mac_bags->lock);
+    g_mac_bags->bags.release_process(pid);
+  }
+  if (!g_buttons) return;
   shm::Hold hold(g_buttons->lock);
   g_buttons->touches.release_process(pid, [] { shm::wake_all(&g_buttons->changed); });
 }

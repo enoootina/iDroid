@@ -436,6 +436,10 @@ struct MacBags {
     if (valid(uid)) for (auto& user : users) if (user.uid == uid) return &user;
     return nullptr;
   }
+  void release_process(int32_t pid) {
+    // Drop staged handles and bound aliases, keeping registered user bags.
+    for (auto& tx : pending) if (tx.owner == pid) tx = {};
+  }
   Transaction* transaction(uint64_t raw, int32_t pid) {
     if (!raw || raw > INT32_MAX || pid <= 0) return nullptr;
     for (auto& tx : pending) if (tx.handle == raw && tx.owner == pid) return &tx;
