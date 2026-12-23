@@ -153,6 +153,97 @@ static void call(ucontext_t* uc) {
         break;
       default: break;
     }
+    if (!strcmp(orbit_trace::role,"adid")) {
+      switch (n) {
+        case gen::B_read:
+        case gen::B_write:
+        case gen::B_open:
+        case gen::B_close:
+        case gen::B_unlink:
+        case gen::B_access:
+        case gen::B_readlink:
+        case gen::B_msync:
+        case gen::B_fcntl:
+        case gen::B_fsync:
+        case gen::B_readv:
+        case gen::B_writev:
+        case gen::B_rename:
+        case gen::B_flock:
+        case gen::B_mkdir:
+        case gen::B_rmdir:
+        case gen::B_pread:
+        case gen::B_pwrite:
+        case gen::B_statfs:
+        case gen::B_fstatfs:
+        case gen::B_fdatasync:
+        case gen::B_stat:
+        case gen::B_fstat:
+        case gen::B_lstat:
+        case gen::B_mmap:
+        case gen::B_truncate:
+        case gen::B_ftruncate:
+        case gen::B_open_dprotected_np:
+        case gen::B_openat_dprotected_np:
+        case gen::B_getattrlist:
+        case gen::B_setattrlist:
+        case gen::B_fgetattrlist:
+        case gen::B_fsetattrlist:
+        case gen::B_getxattr:
+        case gen::B_fgetxattr:
+        case gen::B_setxattr:
+        case gen::B_fsetxattr:
+        case gen::B_open_extended:
+        case gen::B_stat_extended:
+        case gen::B_lstat_extended:
+        case gen::B_fstat_extended:
+        case gen::B_access_extended:
+        case gen::B_mkdir_extended:
+        case gen::B_stat64:
+        case gen::B_fstat64:
+        case gen::B_lstat64:
+        case gen::B_stat64_extended:
+        case gen::B_lstat64_extended:
+        case gen::B_fstat64_extended:
+        case gen::B_statfs64:
+        case gen::B_fstatfs64:
+        case gen::B_read_nocancel:
+        case gen::B_write_nocancel:
+        case gen::B_open_nocancel:
+        case gen::B_close_nocancel:
+        case gen::B_msync_nocancel:
+        case gen::B_fcntl_nocancel:
+        case gen::B_fsync_nocancel:
+        case gen::B_readv_nocancel:
+        case gen::B_writev_nocancel:
+        case gen::B_pread_nocancel:
+        case gen::B_pwrite_nocancel:
+        case gen::B_guarded_open_np:
+        case gen::B_getattrlistbulk:
+        case gen::B_openat:
+        case gen::B_openat_nocancel:
+        case gen::B_renameat:
+        case gen::B_faccessat:
+        case gen::B_fstatat:
+        case gen::B_fstatat64:
+        case gen::B_unlinkat:
+        case gen::B_readlinkat:
+        case gen::B_mkdirat:
+        case gen::B_getattrlistat:
+        case gen::B_openbyid_np:
+        case gen::B_guarded_open_dprotected_np:
+        case gen::B_renameatx_np:
+        case gen::B_setattrlistat:
+        case gen::B_preadv:
+        case gen::B_pwritev:
+        case gen::B_preadv_nocancel:
+        case gen::B_pwritev_nocancel:
+          if ((n != gen::B_write && n != gen::B_write_nocancel && n != gen::B_writev &&
+               n != gen::B_writev_nocancel && n != gen::B_read && n != gen::B_read_nocancel) || fd > 2)
+            orbit_trace::emit(orbit_trace::StateIO,r.err,static_cast<unsigned>(n));
+          break;
+        default: break;
+      }
+    }
     if (n == gen::B_necp_client_action)
       orbit_trace::emit(orbit_trace::NetworkAction, r.err, a[1] <= 27 ? static_cast<unsigned>(a[1]) : 0u);
     if (r.err == 1 || r.err == 13 || r.err == 30 || r.err == 45 || r.err == 78)

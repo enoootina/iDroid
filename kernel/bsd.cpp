@@ -1008,6 +1008,14 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
                 : checked_write_open(open_name, lflags, create_mode, creating);
   if (orbit_trace::role) {
     const int saved = errno;
+    if (!strcmp(orbit_trace::role,"adid")) {
+      const unsigned area = strstr(host_path,"/Library/adi/") ? 1 :
+          strstr(host_path,"/adi/") ? 2 : strstr(host_path,"/Library/Caches/") ? 3 :
+          strstr(host_path,"/containers/Data/System/") ? 4 :
+          strstr(host_path,"/Library/") ? 5 : strstr(host_path,"/private/var/") ? 6 : 7;
+      orbit_trace::emit(orbit_trace::StateOpen,fd < 0 ? d::err(saved) : 0,
+          area*10 + ((lflags & O_CREAT) ? 3 : (lflags & O_ACCMODE) == O_RDONLY ? 1 : 2));
+    }
     if (strstr(host_path, "/Keychains/")) orbit_trace::emit(orbit_trace::Keychain, fd < 0 ? d::err(saved) : 0);
     else if (strstr(host_path, "/Accounts/")) orbit_trace::emit(orbit_trace::Accounts, fd < 0 ? d::err(saved) : 0);
     errno = saved;
@@ -2949,6 +2957,19 @@ static void adi_notice(const iovec* v,int n) {
   else if (has("Anisette")) stage=18;
   else if (has("-43004")) stage=19;
   if (stage) orbit_trace::emit(orbit_trace::ProvisionStage,has("-43004")?-43004:0,stage);
+  const bool end = has("End provisioning") || has("end provisioning") ||
+      has("endProvisioning") || has("EndProvisioning") || has("end-provisioning");
+  const auto pos=line.find("response code: ");
+  if (pos!=line.npos && pos+18<=line.size()) {
+    const auto code=line.substr(pos+15,3);
+    if (code[0]>='1' && code[0]<='5' && code[1]>='0' && code[1]<='9' && code[2]>='0' && code[2]<='9')
+      orbit_trace::emit(orbit_trace::ProvisionStage,(code[0]-'0')*100+(code[1]-'0')*10+code[2]-'0',
+                        end?25:has("Start provisioning")?26:27);
+  }
+  if (end) orbit_trace::emit(orbit_trace::ProvisionStage,0,28);
+  if (has("No response body")) orbit_trace::emit(orbit_trace::ProvisionStage,0,29);
+  if (has("Error A")) orbit_trace::emit(orbit_trace::ProvisionStage,0,30);
+  if (has("provisioning response")) orbit_trace::emit(orbit_trace::ProvisionStage,0,31);
 }
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
