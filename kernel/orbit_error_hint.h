@@ -19,25 +19,27 @@ struct ErrorHint {
   unsigned plist17 = 0;
   // Only allowlisted codes cross the IPC lock. Group identical diagnostic
   // tuples, never infer that two unlisted domains represent the same service.
-  struct Detail { unsigned domain; int code; unsigned level; unsigned repeats; };
+  struct Detail { unsigned domain; int code; unsigned level; unsigned repeats; unsigned group; unsigned tag; };
   Detail details[8]{};
   unsigned used = 0;
   bool overflow = false;
-  void add(unsigned domain, int value, unsigned level, unsigned repeats = 1) {
+  void add(unsigned domain, int value, unsigned level, unsigned repeats = 1, unsigned group = 0, unsigned tag = 0) {
     for (unsigned j = 0; j < used; ++j) {
       auto& row = details[j];
-      if (row.domain == domain && row.code == value && row.level == level) {
+      if (row.domain == domain && row.code == value && row.level == level &&
+          row.group == group && (group || (value && domain != 65536))) {
         row.repeats += repeats;
         return;
       }
     }
     if (used == 8) { overflow = true; return; }
-    details[used++] = {domain,value,level,repeats};
+    details[used++] = {domain,value,level,repeats,group,tag};
   }
   void include(const ErrorHint& other) {
+    const unsigned offset = used;
     for (unsigned j = 0; j < other.used; ++j) {
       const auto& d = other.details[j];
-      add(d.domain,d.code,d.level,d.repeats);
+      add(d.domain,d.code,d.level,d.repeats,d.group ? offset+j+1 : 0,d.tag ? offset+d.tag : 0);
     }
     overflow |= other.overflow;
   }
@@ -57,6 +59,8 @@ inline bool reply_route(const char* from, unsigned to) {
   if (!strcmp(from, "akd")) return ui || to == peer("accountsd") || to == peer("appleaccountd");
   if (!strcmp(from, "accountsd")) return ui || to == peer("akd") || to == peer("appleaccountd");
   if (!strcmp(from, "appleaccountd")) return ui || to == peer("akd") || to == peer("accountsd");
+  if (!strcmp(from, "securityd")) return to == peer("akd") || to == peer("accountsd") ||
+      to == peer("appleaccountd") || to == peer("ctkd") || ui;
   if (!strcmp(from, "mobileactivationd")) return to == peer("cdpd") || to == peer("akd");
   return to == peer("akd") && (!strcmp(from, "ctkd") || !strcmp(from, "securityd") ||
          !strcmp(from, "adid") || !strcmp(from, "cdpd") || !strcmp(from, "trustd"));
@@ -101,6 +105,9 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
   }
   auto accept = [](ErrorHint& h, int64_t value) {
     switch (value) {
+      case -4: case -34: case -36: case -108: case -128:
+      case -25243: case -25256: case -25299: case -25304: case -25307:
+      case -25311: case -25316: case -25320: case -25294:
       case -50: case -25291: case -25293: case -25300: case -25308:
       // Diagnostic statuses reported in upstream iDroid issue #1454.
       case -45059: case -26276: case -26275: case -34018: case -1001: case -1003: case -1004:
@@ -118,11 +125,42 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
   };
   if (archive) {
     ErrorHint main{}, nested{}, other{}, records{};
-    auto visit = [&](unsigned domain, int64_t value, unsigned depth) {
+    // Compare before redaction. These views and values live only while
+    // parsing this segment. IDs have no meaning outside one message.
+    struct Local { std::string_view name; int64_t value; unsigned domain, level; };
+    Local seen[8]{};
+    unsigned distinct = 0;
+    auto visit = [&](unsigned domain, int64_t value, unsigned depth, std::string_view name = {}) {
       auto& record = depth == 1 ? main : depth == 2 ? nested : other;
       ErrorHint safe{};
       accept(safe,value);
-      records.add(domain,safe.code,depth);
+      unsigned group = 0;
+      if (!safe.code || domain == 65536) {
+        for (unsigned j = 0; j < distinct; ++j) {
+          const auto& prev = seen[j];
+          if (prev.domain == domain && prev.level == depth && prev.value == value &&
+              (domain != 65536 || (!name.empty() && name == prev.name))) {
+            ++records.details[j].repeats;
+            return;
+          }
+        }
+        group = distinct+1;
+      }
+      const auto before = records.used;
+      unsigned tag = 0;
+      if (domain == 65536) {
+        tag = distinct+1;
+        for (unsigned k=0; k<distinct; ++k)
+          if (!name.empty() && seen[k].name == name && seen[k].domain == domain) {
+            tag = records.details[k].tag;
+            break;
+          }
+      }
+      records.add(domain,safe.code,depth,1,group,tag);
+      if (records.used != before) {
+        seen[before] = {name,value,domain,depth};
+        distinct = records.used;
+      }
       if (record.domains && (record.domains != domain || !safe.code ||
           record.code != safe.code || domain == (1u << 16))) record.ambiguous = true;
       record.domains |= domain;
@@ -286,6 +324,39 @@ inline unsigned key_operation(const Message& msg) {
     if ((d.type == 1 || d.type == 3) && !visit(d.data, d.size)) return 0;
   }
   return result;
+}
+// Match only fixed class labels in an encoded keychain query. An absent
+// or conflicting class is unknown. Never read or log item contents.
+inline unsigned item_class_hint(const uint8_t* b, size_t n) {
+  if (!b || n > 32768) return 0;
+  unsigned result = 0;
+  constexpr const char* labels[] = {"genp","inet","cert","keys","idnt"};
+  for (size_t j = 0; j+13 <= n; ++j) {
+    if (memcmp(b+j,"\x0c\x05" "class" "\x0c\x04",9)) continue;
+    for (unsigned k = 0; k < 5; ++k) if (!memcmp(b+j+9,labels[k],4)) {
+      if (result && result != k+1) return 0;
+      result = k+1;
+    }
+  }
+  return result;
+}
+// XPC result hints, not a general XPC decoder. SecuritydXPC.c uses
+// "status" for kSecXPCKeyResult. Never infer success from an empty reply.
+inline unsigned key_status(const uint8_t* b, size_t n) {
+  if (!b || n > 32768) return 0;
+  unsigned found = 0;
+  for (size_t j = 0; j+16 <= n; j+=4) {
+    if (!memcmp(b+j,"error",6)) return 0;
+    if (memcmp(b+j,"status",7)) continue;
+    if (found) return 0;
+    uint32_t type, value;
+    memcpy(&type,b+j+8,4);
+    memcpy(&value,b+j+12,4);
+    if (type == 0x2000 && value <= 1) found = value ? 1 : 2;
+    else if (type == 0x8000 && value && value <= n-j-16) found = 3;
+    else return 0;
+  }
+  return found;
 }
 inline Event key_result(const ErrorHint& h) {
   if (h.domains != 4 || h.event() != ErrorDomainHint) return KeyUnknown;

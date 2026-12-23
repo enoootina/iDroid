@@ -94,6 +94,7 @@ class Plist17 {
   struct Record {
     size_t at{}, info{}, cause{};
     unsigned domain{};
+    uint16_t domainPos{}, domainLen{};
     int64_t code{};
     bool has_code{};
   };
@@ -135,6 +136,8 @@ class Plist17 {
           else f.field = 0;
         } else if (f.field == 1 && (item.kind == 6 || item.kind == 7) && item.size) {
           if (r.domain) return 5;
+          r.domainPos = static_cast<uint16_t>(item.data);
+          r.domainLen = static_cast<uint16_t>(item.size);
           r.domain = 1u << 16;
           unsigned bit = 1;
           for (auto name : domains) {
@@ -193,16 +196,21 @@ class Plist17 {
         pos = child[pos];
       }
     }
+    auto report = [&](const Record& row, unsigned level) {
+      // Only a transient view during comparison. No guest text leaves inspect.
+      visit(row.domain,row.code,level,std::string_view(
+          reinterpret_cast<const char*>(b + row.domainPos),row.domainLen));
+    };
     unsigned total = 0;
     for (size_t j = 0; j < nr; ++j) {
       const auto& r = records[j];
       if (!r.domain || !r.has_code) continue;
       if (linked[j]) continue;
       ++total;
-      visit(r.domain,r.code,1u);
+      report(r,1u);
       unsigned level = 2;
       for (int k = child[j]; k >= 0; k = child[k])
-        visit(records[k].domain,records[k].code,level++);
+        report(records[k],level++);
     }
     return total ? 4 : 1;
   }

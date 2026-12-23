@@ -10,11 +10,13 @@ namespace idroid::orbit_trace {
 // Enabled only on a real iOS boot. Never print guest strings, buffers,
 // key data, file names, network peers, identifiers or request parameters.
 inline bool enabled = false;
+inline std::atomic<unsigned> kt4_failures{0};
+inline std::atomic<unsigned> token_calls{0};
 inline const char* role = nullptr;
-enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, NetworkAction, ArchiveRoot, ArchiveCause, PlistStatus, ErrorDetail, ReplyInline, ReplyExternal, ReplyPartial, AccountRequest, AccountResponse, KeyMiss, KeyError, KeyUnknown, Count };
+enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, NetworkAction, ArchiveRoot, ArchiveCause, PlistStatus, ErrorDetail, FlowBegin, FlowEnd, KeyOutcome, ReplyInline, ReplyExternal, ReplyPartial, AccountRequest, AccountResponse, KeyMiss, KeyError, KeyUnknown, Count };
 inline std::atomic<uint64_t> budgets[Count * 2 + 48 + 64]{};
 
-inline void emit(Event event, int code, unsigned method = 0) {
+inline void emit(Event event, int code, unsigned method = 0, unsigned tag = 0) {
   if (!role) return;
   const int saved = errno;
   timespec ts{};
@@ -37,7 +39,7 @@ inline void emit(Event event, int code, unsigned method = 0) {
     const bool burst = (role && (!strcmp(role, "akd") || !strcmp(role, "ctkd"))) &&
         (event == Tx || event == Rx || event == RefType || event == RefCreate || event == AKS ||
          (event == Ipc && (method == 2 || method == 13 || method == 17)));
-    const unsigned limit = event == KeyMiss || event == KeyUnknown ? 192 : burst || event >= ErrorDomainHint ? 32 : 8;
+    const unsigned limit = event == KeyMiss || event == KeyUnknown || event == KeyOutcome ? 192 : burst || event >= ErrorDomainHint ? 32 : 8;
     while (old < window + limit + unsigned(mark)) {
       auto next = old < window ? window + 1 : old + 1;
       if (!slot.compare_exchange_weak(old, next, std::memory_order_relaxed)) continue;
@@ -48,8 +50,26 @@ inline void emit(Event event, int code, unsigned method = 0) {
              role, label, method, code);
         break;
       }
-      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","kt4-profile","necp-action","archive-root","archive-cause","plist17","error-record","reply-inline","reply-external","reply-partial","account-send","account-send-once","keychain-miss","keychain-error","keychain-unresolved"};
+      constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type","error-domain-hint","error-code-missing","error-code-filtered","error-code-ambiguous","kt4-profile","necp-action","archive-root","archive-cause","plist17","error-record","flow-begin","flow-end","keychain-outcome","reply-inline","reply-external","reply-partial","account-send","account-send-once","keychain-miss","keychain-error","keychain-unresolved"};
       static_assert(sizeof(names) / sizeof(*names) == Count);
+      if (event == FlowBegin || event == FlowEnd) {
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=%s ticket=%u peer=%u window=%d",
+             static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
+             role, names[event], method >> 5, method & 31u, code);
+        break;
+      }
+      if (event == KeyOutcome) {
+        constexpr const char* ops[] = {"unknown","add","copy-matching","update","delete"};
+        constexpr const char* cats[] = {"unknown","genp","inet","cert","keys","idnt"};
+        constexpr const char* results[] = {"unknown","bool-true","bool-false","status-data",
+            "missing","error","filtered","ambiguous","partial"};
+        unsigned op = method & 7, cat = (method >> 3) & 7;
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=keychain-outcome peer=%u op=%s class-hint=%s result=%s",
+             static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000), role,
+             method >> 6, ops[op <= 4 ? op : 0], cats[cat <= 5 ? cat : 0],
+             results[code >= 0 && code <= 8 ? code : 0]);
+        break;
+      }
       if (event == ErrorDetail) {
         if (!method) {
           logf("OrbitIOS t=%lld.%03ld role=%s stage=error-record-limit",
@@ -59,13 +79,13 @@ inline void emit(Event event, int code, unsigned method = 0) {
         const unsigned level = (method >> 17) & 63u;
         const unsigned count = method >> 23;
         if (code)
-          logf("OrbitIOS t=%lld.%03ld role=%s stage=error-record depth=%u domains=%u repeats=%u rc=%d",
+          logf("OrbitIOS t=%lld.%03ld role=%s stage=error-record depth=%u domains=%u repeats=%u rc=%d tag=%u",
                static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
-               role, level, method & 131071u, count, code);
+               role, level, method & 131071u, count, code, tag);
         else
-          logf("OrbitIOS t=%lld.%03ld role=%s stage=error-record depth=%u domains=%u repeats=%u code=filtered",
+          logf("OrbitIOS t=%lld.%03ld role=%s stage=error-record depth=%u domains=%u repeats=%u code=filtered tag=%u",
                static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
-               role, level, method & 131071u, count);
+               role, level, method & 131071u, count, tag);
         break;
       }
       if (event == PlistStatus) {

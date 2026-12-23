@@ -35,8 +35,10 @@ inline Event unsupported_family(aks::DerView request) {
   if (!aks::dict_find(request, "o", op) || !aks::read_exact_tlv(op, aks::kTagUtf8, name))
     return RefOther;
   if (aks::str_eq(name, "oc")) {
-    if (type_bucket(request) == 4)
+    if (type_bucket(request) == 4) {
+      if (role && !strcmp(role, "ctkd")) kt4_failures.fetch_add(1, std::memory_order_relaxed);
       emit(RefProfile, aks::kReturnUnsupported, request_profile(request));
+    }
     return RefCreate;
   }
   if (aks::str_eq(name, "ocwe") || aks::str_eq(name, "ocww")) return RefCombined;
