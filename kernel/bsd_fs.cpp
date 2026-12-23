@@ -2670,9 +2670,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_unlink: case B_unlinkat: {
       // Only a fixed failure site, never the path or file name.
-      auto note = [](unsigned site, int error) {
+      auto note = [&](unsigned site, int error) {
         if (error == d::EPERM_ || error == d::EACCES_ || error == d::EISDIR_)
-          orbit_trace::emit(orbit_trace::UnlinkFailure, error, site);
+          {
+            // The low digit is the original failure site. No guest names or paths.
+            unsigned area = 0;
+            if (site != 1) {
+              if (strstr(hp, "/Keychains/")) area = 1;
+              else if (strstr(hp, "/Accounts/")) area = 2;
+              else if (strstr(hp, "/Library/Caches/")) area = 3;
+              else if (strstr(hp, "/tmp/")) area = 4;
+              else if (strstr(hp, "/containers/Data/System/")) area = 5;
+              else if (strstr(hp, "/Library/Preferences/")) area = 6;
+              else if (strstr(hp, "/Library/")) area = 7;
+              else if (strstr(hp, "/private/var/")) area = 8;
+              else area = 9;
+            }
+            orbit_trace::emit(orbit_trace::UnlinkFailure, error, site + 10 * area);
+          }
       };
       bool isat = n == B_unlinkat;
       const bool no_links = isat && (a[2] & d::AT_SYMLINK_NOFOLLOW_ANY_);
