@@ -4342,7 +4342,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       }
       deallocs.run();
       if (hint.domains && !send_err)
-        orbit_trace::emit(orbit_trace::ErrorDomainHint, hint.code, hint.domains);
+        orbit_trace::emit(hint.event(), hint.code, hint.domains);
       if (account_peer || send_err)
         orbit_trace::emit(orbit_trace::Ipc, static_cast<int>(send_err), account_peer);
       if (send_err) return send_err;
