@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: macOS account preparation tests
+on:
+  push:
+    branches: [check-mac-account-on-demand]
+permissions:
+  contents: read
+jobs:
+  fwprep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Test migration and on-demand policy
+        working-directory: tools/fwprep
+        run: |
+          gofmt -d macos.go launchd_test.go | head -80
+          ./with-apfs.sh test -v -run '^TestMacAccountServicesOnDemand$' .
+      - name: Vet and test
+        working-directory: tools/fwprep
+        run: |
+          ./with-apfs.sh vet ./...
+          ./with-apfs.sh test ./...
