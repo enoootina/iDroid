@@ -27,6 +27,9 @@ cc -fPIC -shared -Wall -Wextra -Werror tests/host/orbit_no_link.c -o "$probe_cla
   wait "$first"
   wait "$second"
   java -ea -cp "$probe_classes" dev.idroid.panel.OrbitRestartTest "$home" read
+  mv "$home/orbit-compact-v1.ref" "$home/original.test"
+  java -ea -cp "$probe_classes" dev.idroid.panel.OrbitRestartTest "$home" enroll
+  cmp "$home/original.test" "$home/orbit-compact-v1.ref"
 )
 scripts/build.sh
 scripts/build-fwprep.sh android

@@ -19,6 +19,7 @@ import java.util.UUID;
 // Android-local handles only. The store is never selected by a guest request.
 final class OrbitCompactStore {
     interface Backend {
+        boolean hasStoredKey() throws Exception;
         PublicKey generate(UUID id) throws Exception;
         KeyPair load(UUID id) throws Exception;
         void remove(UUID id, PublicKey expected) throws Exception;
@@ -76,25 +77,45 @@ final class OrbitCompactStore {
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
                     FileLock lock = channel.lock()) {
                 if (!lock.isValid()) throw new IOException("Lock lost");
-                Ref old;
-                try {
-                    old = read(record);
-                } catch (NoSuchFileException missing) {
-                    if (!Files.notExists(record, LinkOption.NOFOLLOW_LINKS)) throw missing;
-                    return enroll(home, record);
+                Path copy = home.resolve("orbit-compact-v1.copy");
+                Ref old = readIfPresent(record);
+                Ref saved = readIfPresent(copy);
+                if (old == null && saved == null) {
+                    // Neither an interrupted enrollment nor a missing local file
+                    // grants permission to replace a hardware identity.
+                    if (backend.hasStoredKey())
+                        throw new InvalidKeyException("Unidentified compact key preserved");
+                    Ref fresh = create();
+                    publish(home, record, fresh, true);
+                    publish(home, copy, fresh, false);
+                    return fresh;
                 }
-                reopen(old);
-                return old;
+                if (old != null && saved != null && (!old.id.equals(saved.id) ||
+                        !MessageDigest.isEqual(old.compact,saved.compact)))
+                    throw new InvalidKeyException("Conflicting compact records");
+                Ref ref = old != null ? old : saved;
+                reopen(ref);
+                if (old == null) publish(home, record, ref, false);
+                if (saved == null) publish(home, copy, ref, false);
+                return ref;
             }
         }
     }
 
-    private Ref enroll(Path home, Path record) throws Exception {
-        Path tmp = Files.createTempFile(home, "orbit-compact-", ".tmp");
-        Ref ref = null;
-        boolean published = false;
+    private static Ref readIfPresent(Path path) throws Exception {
         try {
-            ref = create();
+            return read(path);
+        } catch (NoSuchFileException missing) {
+            if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) throw missing;
+            return null;
+        }
+    }
+
+    private void publish(Path home, Path record, Ref ref, boolean fresh) throws Exception {
+        boolean published = false;
+        Path tmp = null;
+        try {
+            tmp = Files.createTempFile(home, "orbit-compact-", ".tmp");
             ByteBuffer data = ByteBuffer.allocate(SIZE);
             data.putInt(MAGIC).putLong(ref.id.getMostSignificantBits())
                 .putLong(ref.id.getLeastSignificantBits()).put(ref.compact);
@@ -104,17 +125,13 @@ final class OrbitCompactStore {
                     if (out.write(data) <= 0) throw new IOException("Stalled write");
                 out.force(true);
             }
-            // Android's untrusted_app policy denies hard links. All Orbit writers
-            // hold the same lock. Move within this directory without REPLACE_EXISTING.
             Files.move(tmp, record);
             published = true;
-            // Do not roll back a live key after the record becomes visible.
             backend.syncDirectory(home);
-            return ref;
         } finally {
             if (!published) {
-                try { Files.deleteIfExists(tmp); }
-                finally { if (ref != null) remove(ref); }
+                try { if (tmp != null) Files.deleteIfExists(tmp); }
+                finally { if (fresh) remove(ref); }
             }
         }
     }

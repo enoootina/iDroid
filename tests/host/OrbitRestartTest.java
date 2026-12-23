@@ -12,6 +12,10 @@ public final class OrbitRestartTest implements OrbitCompactStore.Backend {
     private final Path home;
     private OrbitRestartTest(Path home) { this.home = home; }
 
+    @Override public boolean hasStoredKey() {
+        return Files.exists(home.resolve("created"));
+    }
+
     @Override public PublicKey generate(UUID id) throws Exception {
         KeyPairGenerator gen = KeyPairGenerator.getInstance("EC");
         gen.initialize(new ECGenParameterSpec("secp256r1"));

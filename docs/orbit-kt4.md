@@ -30,9 +30,11 @@ provider failures. Cleanup failure stops creation and may leave an orphan.
 OrbitKeyProbe.lifecycle reopens its own key across launches. A 52-byte
 record in Android no-backup storage contains a format marker, UUID and
 compact public point. The file is local to the app. It is not a guest
-credential or proof of hardware identity. Only initial enrollment writes
-a record. A damaged record or a missing key fails closed. Removing the
-record manually can orphan the old key and start fresh enrollment.
+credential or proof of hardware identity. Starting in 1.36, enrollment stores a second copy of this public
+record. A missing copy is restored under lock after checking the remaining
+record against the Android key. Enrollment stops if the two records
+disagree, if either is malformed, or if both are missing but the namespace
+still contains a key. Export never repairs or creates records.
 
 The restart fixture runs two enrollment processes and a read-only process
 using disposable software keys in a private temporary directory. Hardware

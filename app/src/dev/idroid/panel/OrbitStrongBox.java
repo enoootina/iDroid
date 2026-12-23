@@ -40,6 +40,13 @@ final class OrbitStrongBox implements OrbitCompactStore.Backend {
         finally { android.system.Os.close(fd); }
     }
 
+    @Override public boolean hasStoredKey() throws Exception {
+        java.util.Enumeration<String> names = open().aliases();
+        while (names.hasMoreElements())
+            if (names.nextElement().startsWith("orbit.compact.v1.")) return true;
+        return false;
+    }
+
     @Override public PublicKey generate(UUID id) throws Exception {
         String name = alias(id);
         if (open().containsAlias(name)) throw new KeyStoreException("Alias collision");

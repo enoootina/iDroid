@@ -17,6 +17,7 @@ public final class OrbitCompactStoreTest {
             if (failSync) throw new java.io.IOException("Simulated directory sync failure");
             OrbitCompactStore.Backend.super.syncDirectory(home);
         }
+        public boolean hasStoredKey() throws Exception { return !keys.isEmpty(); }
         KeyPair replace;
         public PublicKey generate(UUID id) throws Exception {
             creates++;
@@ -91,6 +92,7 @@ public final class OrbitCompactStoreTest {
             fails(java.io.IOException.class, () -> store.persistent(home,true));
             assert Files.isSymbolicLink(path) && db.creates==1 && db.removes==0;
             Files.delete(path);
+            Files.delete(home.resolve("orbit-compact-v1.copy"));
             db.competingRecord=path;
             db.queue.add(good);
             fails(FileAlreadyExistsException.class, () -> store.persistent(home,true));
@@ -108,7 +110,51 @@ public final class OrbitCompactStoreTest {
             System.out.println("Record, read-only, missing, changed, damaged and symlink checks passed");
         } finally {
             Files.deleteIfExists(path);
+            Files.deleteIfExists(home.resolve("orbit-compact-v1.copy"));
             Files.deleteIfExists(lock);
+            Files.delete(home);
+        }
+    }
+
+    private static void continuity(KeyPair good, KeyPair other) throws Exception {
+        Path home = Files.createTempDirectory("orbit-continuity");
+        Path primary = home.resolve("orbit-compact-v1.ref");
+        Path backup = home.resolve("orbit-compact-v1.copy");
+        TestStore db = new TestStore();
+        db.queue.add(good);
+        db.queue.add(other);
+        try {
+            OrbitCompactStore.Ref initial = new OrbitCompactStore(db).persistent(home,true);
+            byte[] written = Files.readAllBytes(primary);
+            Files.delete(primary);
+            OrbitCompactStore.Ref next = new OrbitCompactStore(db).persistent(home,true);
+            assert db.creates==1 && !next.created : "Unexpected second StrongBox key";
+            assert Arrays.equals(initial.publicBytes(), next.publicBytes());
+            assert Arrays.equals(written, Files.readAllBytes(primary));
+            Files.delete(backup);
+            new OrbitCompactStore(db).persistent(home,false);
+            assert Files.notExists(backup);
+            new OrbitCompactStore(db).persistent(home,true);
+            assert Arrays.equals(written,Files.readAllBytes(backup));
+            byte[] changed = written.clone();
+            changed[4]^=1;
+            Files.write(backup,changed);
+            fails(InvalidKeyException.class, () -> new OrbitCompactStore(db).persistent(home,true));
+            Files.write(backup,written);
+            Files.delete(primary);
+            db.replace=other;
+            fails(InvalidKeyException.class, () -> new OrbitCompactStore(db).persistent(home,true));
+            assert Files.notExists(primary);
+            db.replace=null;
+            Files.delete(backup);
+            fails(InvalidKeyException.class, () -> new OrbitCompactStore(db).persistent(home,true));
+            assert db.creates==1 && db.removes==0;
+            assert Files.notExists(primary) && Files.notExists(backup);
+            System.out.println("Missing record, migration, conflicting copies and orphan preservation passed");
+        } finally {
+            Files.deleteIfExists(primary);
+            Files.deleteIfExists(backup);
+            Files.deleteIfExists(home.resolve("orbit-compact-v1.lock"));
             Files.delete(home);
         }
     }
@@ -130,6 +176,7 @@ public final class OrbitCompactStoreTest {
         OrbitCompactStore store = new OrbitCompactStore(db);
         UUID keep = UUID.randomUUID();
         db.keys.put(keep, other);
+        continuity(good,other);
         checkRecord(good, other);
         db.queue.add(high);
         db.queue.add(good);
