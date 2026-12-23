@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 3
+          fetch-depth: 5
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -26,55 +26,7 @@ jobs:
         working-directory: tools/fwprep
         run: |
           set -euo pipefail
-          filter='^TestOrbit(RestoresAccountEndpoints|IncompleteAuthAgent)
-    if: github.repository == 'enoootina/iDroid'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: 51357209835
-          name: orbit-unsigned
-          path: build
-      - name: Restore signed ZIP headers and verify exact APK
-        run: |
-          set -euo pipefail
-          echo '97ad2fee535f0b83b72d3fd97c76ca466a72130f776c86f718fc56d97c7a0df2  build/orbit.apk' | sha256sum -c -
-          python3 - <<'PY'
-          from pathlib import Path
-          from base64 import b64decode
-          import lzma, json
-          apk = Path("build/orbit.apk").read_bytes()
-          # Only public ZIP metadata, signatures and offsets into the unsigned artifact.
-          records = json.loads(lzma.decompress(b64decode(Path("scripts/orbit-1.32.metadata").read_bytes())))
-          with open("Orbit-1.32.apk", "wb") as out:
-              for header, offset, size in records:
-                  out.write(b64decode(header))
-                  out.write(apk[offset:offset+size])
-          PY
-          echo '86de03069a2cb51e66ba6eb87725ec629587188fb6ed0affbb49f974db73b06b  Orbit-1.32.apk' > Orbit-1.32.apk.sha256
-          sha256sum -c Orbit-1.32.apk.sha256
-          BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          "$BT/apksigner" verify --verbose --print-certs Orbit-1.32.apk | grep -F 'certificate SHA-256 digest: 811c1c7363acc31424240ae0af3d01ca0ef1ae5215a44d19c8d899e8d687a8c2'
-          "$BT/zipalign" -c -P 16 4 Orbit-1.32.apk
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Orbit-1.32-signed
-          path: Orbit-1.32.apk
-      - name: Publish and download for verification
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release create orbit-1.32 Orbit-1.32.apk Orbit-1.32.apk.sha256 --target 8bfe175d48e8a782dd6234876fdfb5c53ad507cd --prerelease --title 'Orbit 1.32' --notes 'Experimental arm64 Android update for Orbit 1.31. Implements real file and directory flushes and restores missing account services from original firmware. Apple Account sign-in remains unverified.'
-          gh release download orbit-1.32 -p Orbit-1.32.apk -D verify
-          cmp Orbit-1.32.apk verify/Orbit-1.32.apk
-          sha256sum verify/Orbit-1.32.apk
-
+          filter='^TestOrbit(RestoresAccountEndpoints|IncompleteAuthAgent)$'
           git show 6debb51dcef1c9475a74f45295e4b8675355f180:tools/fwprep/launchd.go > launchd.go
           if ./with-apfs.sh test -count=1 -run "$filter" -v . > "$RUNNER_TEMP/old.log" 2>&1; then
             echo "Baseline unexpectedly passed"
