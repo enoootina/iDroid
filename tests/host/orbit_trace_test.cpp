@@ -56,6 +56,13 @@ int main() {
   assert(output.find("rc=51") != std::string::npos);
   output.clear();
   assert(peer("akd") == 2 && !peer("akd-secret"));
+  for (int i = 0; i < 32; ++i) emit(Ipc, 0, 13);
+  assert(output.find("stage=ipc-limit method=13 rc=0") != std::string::npos);
+  emit(Ipc, 268435459, 13);
+  assert(output.find("stage=ipc method=13 rc=268435459") != std::string::npos);
+  emit(Ipc, 0, 20);
+  assert(output.find("stage=ipc method=20 rc=0") != std::string::npos);
+  output.clear();
   assert(!begin(-1) && !begin(1024));
   unsigned first = begin(3);
   assert(first && active(3) == first);

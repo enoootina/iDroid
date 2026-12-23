@@ -12,7 +12,7 @@ namespace idroid::orbit_trace {
 inline bool enabled = false;
 inline const char* role = nullptr;
 enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, Count };
-inline std::atomic<uint64_t> budgets[Count * 2 + 20]{};
+inline std::atomic<uint64_t> budgets[Count * 2 + 40]{};
 
 inline void emit(Event event, int code, unsigned method = 0) {
   if (!role) return;
@@ -20,12 +20,19 @@ inline void emit(Event event, int code, unsigned method = 0) {
   timespec ts{};
   if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
     // Separate success/error budgets per process and category. Reset each 15s.
-    auto& slot = budgets[event == Ipc && method && method <= 20 ? Count * 2 + method - 1 : event * 2 + (code != 0)];
+    auto& slot = budgets[event == Ipc && method && method <= 20 ? Count * 2 + (method - 1) * 2 + (code != 0) : event * 2 + (code != 0)];
     const uint64_t window = static_cast<uint64_t>(ts.tv_sec / 15) << 8;
     auto old = slot.load(std::memory_order_relaxed);
-    while (old < window + 8) {
+    // Record the first dropped IPC event once per bucket without its payload.
+    while (old < window + (event == Ipc ? 9 : 8)) {
       auto next = old < window ? window + 1 : old + 1;
       if (!slot.compare_exchange_weak(old, next, std::memory_order_relaxed)) continue;
+      if (next == window + 9) {
+        logf("OrbitIOS t=%lld.%03ld role=%s stage=ipc-limit method=%u rc=%d",
+             static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
+             role, method, code);
+        break;
+      }
       constexpr const char* names[] = {"start","connect4","connect6","so_error","keychain-open","accounts-open","aks","acm","tx","rx","eof","tcp-close","ipc","sys-error","ref-async","ref-create","ref-combined","ref-blob","ref-other","unlink-failure","ref-type"};
       logf("OrbitIOS t=%lld.%03ld role=%s stage=%s method=%u rc=%d",
            static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
