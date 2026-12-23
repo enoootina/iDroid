@@ -19,7 +19,11 @@ struct ErrorHint {
 };
 inline bool reply_route(const char* from, unsigned to) {
   if (!from || !to) return false;
-  const bool ui = to == peer("Preferences");
+  const bool ui = to == peer("Preferences") || to == peer("AuthKitUIService") ||
+                  to == peer("AuthenticationServicesAgent") || to == peer("AppleAccountUIService");
+  if (!strcmp(from, "AuthKitUIService") || !strcmp(from, "AuthenticationServicesAgent") ||
+      !strcmp(from, "AppleAccountUIService")) return ui || to == peer("akd");
+  if (!strcmp(from, "nsurlsessiond")) return to == peer("akd") || to == peer("accountsd");
   if (!strcmp(from, "akd")) return ui || to == peer("accountsd") || to == peer("appleaccountd");
   if (!strcmp(from, "accountsd") || !strcmp(from, "appleaccountd"))
     return ui || to == peer("akd");
@@ -34,7 +38,8 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
   constexpr std::string_view domains[] = {"AKAuthenticationErrorDomain", "AKErrorDomain",
       "NSOSStatusErrorDomain", "NSURLErrorDomain", "TKErrorDomain", "NSCocoaErrorDomain",
       "AAErrorDomain", "ACErrorDomain", "AKAppleIDAuthenticationErrorDomain",
-      "CDPErrorDomain", "MobileActivationErrorDomain", "NSPOSIXErrorDomain"};
+      "CDPErrorDomain", "MobileActivationErrorDomain", "NSPOSIXErrorDomain",
+      "AKAnisetteErrorDomain", "kCFErrorDomainCFNetwork", "NSMachErrorDomain", "ASAuthorizationError"};
   unsigned bit = 1;
   for (auto domain : domains) {
     if (body.find(domain) != std::string_view::npos) h.domains |= bit;
@@ -57,6 +62,9 @@ inline ErrorHint error_hint(const char* from, unsigned to, const uint8_t* bytes,
     switch (value) {
       case -50: case -25291: case -25293: case -25300: case -25308:
       case -26275: case -34018: case -1001: case -1003: case -1004:
+      case -999: case -1000: case -1002: case -1006: case -1007: case -1008:
+      case -1011: case -1012: case -1013: case -1015: case -1016: case -1017:
+      case -1201: case -1203: case -1204: case -1205: case -1206:
       case -1005: case -1009: case -1200: case -1202: case -536870201:
       case -7001: case -7003: case -7005: case -7006: case -7026:
       case -7091: case -7092: case -7101: case -7114:

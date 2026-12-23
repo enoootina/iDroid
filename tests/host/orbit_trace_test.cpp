@@ -40,6 +40,15 @@ int main() {
       assert(coverage == ReplyExternal);
     }
     assert(message_hint("securityd", peer("akd"), msg, coverage).code == -25308);
+    for (auto target : {"AuthKitUIService", "AuthenticationServicesAgent", "AppleAccountUIService"}) {
+      assert(peer(target) && message_hint("akd", peer(target), msg, coverage).code == -25308);
+    }
+    assert(peer("AuthKitUIServic") == peer("AuthKitUIService"));
+    assert(!peer("AuthKitUIServiceX"));
+    int64_t tls = -1201;
+    memcpy(bytes.data()+12, &tls, 8);
+    assert(message_hint("nsurlsessiond", peer("akd"), msg, coverage).code == -1201);
+    memcpy(bytes.data()+12, &value, 8);
     Message partial{bytes.data(), 64, 1, {{1, 32768, nullptr}, {}}};
     assert(!message_hint("akd", peer("Preferences"), partial, coverage).domains);
     assert(coverage == ReplyPartial);
@@ -166,6 +175,15 @@ int main() {
   assert(output.find("stage=ipc method=13 rc=268435459") != std::string::npos);
   emit(Ipc, 0, 20);
   assert(output.find("stage=ipc method=20 rc=0") != std::string::npos);
+  output.clear();
+  for (int i = 0; i < 50; ++i) {
+    emit(ErrorDomainHint, -25300, 4);
+    emit(SysFailure, 45, 38);
+  }
+  output.clear();
+  emit(ErrorDomainHint, -1201, 8);
+  emit(SysFailure, 13, 10);
+  assert(output.find("rc=-1201") != std::string::npos && output.find("rc=13") != std::string::npos);
   output.clear();
   assert(!begin(-1) && !begin(1024));
   unsigned first = begin(3);

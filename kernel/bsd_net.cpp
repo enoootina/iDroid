@@ -2057,8 +2057,10 @@ Sys lo_connected(int fd, const Address& dst, Sys r) {
   return r;
 }
 
-int message_flags(uint32_t flags) {
-  return ((flags & 0x1) ? MSG_OOB : 0) | ((flags & 2) ? MSG_PEEK : 0) |
+// Darwin sys/socket.h MSG_DONTROUTE (0x4) is a per-send option.
+int message_flags(uint32_t flags, bool sending = false) {
+  const int route = sending && (flags & 4) ? MSG_DONTROUTE : 0;
+  return route | ((flags & 0x1) ? MSG_OOB : 0) | ((flags & 2) ? MSG_PEEK : 0) |
          ((flags & 0x40) ? MSG_WAITALL : 0) | ((flags & 0x80) ? MSG_DONTWAIT : 0);
 }
 
@@ -3865,17 +3867,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       timeval ltv{dtv.sec, dtv.usec};
       return host(setsockopt(fd, level, opt, &ltv, sizeof ltv));
     }
-    socklen_t len = 0;
-    if (!copy_in(&len, a[4], sizeof len)) return Sys::fail(d::EFAULT_);
-    if (len < sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
+    // Return the requested prefix, as for other fixed-size socket options.
     timeval ltv{};
     socklen_t llen = sizeof ltv;
     if (getsockopt(fd, level, opt, &ltv, &llen) < 0) return Sys::fail(d::err(errno));
     DarwinTimeval dtv{ltv.tv_sec, static_cast<int32_t>(ltv.tv_usec), 0};
-    len = sizeof dtv;
-    if (!copy_out(a[3], &dtv, sizeof dtv) || !copy_out(a[4], &len, sizeof len))
-      return Sys::fail(d::EFAULT_);
-    return Sys::ok();
+    return option_result(a, dtv);
   }
   if (!get) return host_setsockopt_guest(fd, level, opt, a[3], a[4]);
   if (route_type) {
@@ -5341,7 +5338,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
         std::vector<uint8_t> flat(a[2]);
         if (a[2] && !copy_in(flat.data(), a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
-        int sflags = MSG_NOSIGNAL | message_flags(a[3]);
+        int sflags = MSG_NOSIGNAL | message_flags(a[3], true);
         ssize_t sr;
         {
           threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
@@ -5361,7 +5358,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool dgram = !e && local_dgram(fd);
       std::vector<uint8_t> control;
       if (!e && a[4] && !dgram) e = route_carplay(fd, addr, &control);
-      int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
+      int sflags = MSG_NOSIGNAL | message_flags(a[3], true) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
       auto send = [&] {
         if (!control.empty()) {
           iovec vec{reinterpret_cast<void*>(a[1]), a[2]};
@@ -5391,7 +5388,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      *out = socket_message(fd, a[1], message_flags(a[2]), recv);
+      *out = socket_message(fd, a[1], message_flags(a[2], !recv), recv);
       return true;
     }
     case B_recvmsg_x: case B_sendmsg_x: {
@@ -5409,7 +5406,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(count ? d::EFAULT_ : d::EINVAL_);
         return true;
       }
-      int flags = message_flags(a[3]);
+      int flags = message_flags(a[3], !receive);
       uint64_t done = 0;
       for (; done < count; ++done) {
         uint64_t m = a[1] + done * kSize;

@@ -12,7 +12,7 @@ namespace idroid::orbit_trace {
 inline bool enabled = false;
 inline const char* role = nullptr;
 enum Event : unsigned { Start, Connect4, Connect6, Completion, Keychain, Accounts, AKS, ACM, Tx, Rx, End, TcpClose, Ipc, SysFailure, RefAsync, RefCreate, RefCombined, RefBlob, RefOther, UnlinkFailure, RefType, ErrorDomainHint, MissingCode, HiddenCode, MixedCode, RefProfile, ReplyInline, ReplyExternal, ReplyPartial, Count };
-inline std::atomic<uint64_t> budgets[Count * 2 + 40]{};
+inline std::atomic<uint64_t> budgets[Count * 2 + 48 + 64]{};
 
 inline void emit(Event event, int code, unsigned method = 0) {
   if (!role) return;
@@ -20,11 +20,19 @@ inline void emit(Event event, int code, unsigned method = 0) {
   timespec ts{};
   if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
     // Separate success/error budgets per process and category. Reset each 15s.
-    auto& slot = budgets[event == Ipc && method && method <= 20 ? Count * 2 + (method - 1) * 2 + (code != 0) : event * 2 + (code != 0)];
+    unsigned bucket = event;
+    if (event == Ipc && method && method <= 24) bucket = Count + method - 1;
+    // Keep frequent keychain misses and startup probes from hiding later failures.
+    if (event == ErrorDomainHint && code == -25300) bucket = Count + 24;
+    if (event == SysFailure && (method == 38 || method == 381 || method == 550))
+      bucket = Count + 25 + (method == 38 ? 0 : method == 381 ? 1 : 2);
+    if (event >= ReplyInline && event <= ReplyPartial && method && method <= 24)
+      bucket = Count + 28 + method - 1;
+    auto& slot = budgets[bucket * 2 + (code != 0)];
     const uint64_t window = static_cast<uint64_t>(ts.tv_sec / 15) << 8;
     auto old = slot.load(std::memory_order_relaxed);
     // Record the first dropped event once per bucket without its payload.
-    const bool mark = event == Ipc || event == RefType || event == Rx || event == Tx;
+    const bool mark = event == SysFailure || event == ErrorDomainHint || event == Ipc || event == RefType || event == Rx || event == Tx;
     // Short bursts at sign-in exhaust the normal budget before the UI reply.
     const bool burst = (role && (!strcmp(role, "akd") || !strcmp(role, "ctkd"))) &&
         (event == Tx || event == Rx || event == RefType || event == RefCreate || event == AKS ||
@@ -34,7 +42,7 @@ inline void emit(Event event, int code, unsigned method = 0) {
       auto next = old < window ? window + 1 : old + 1;
       if (!slot.compare_exchange_weak(old, next, std::memory_order_relaxed)) continue;
       if (next == window + limit + 1) {
-        const char* label = event == Ipc ? "ipc" : event == RefType ? "ref-type" : event == Rx ? "rx" : "tx";
+        const char* label = event == SysFailure ? "sys-error" : event == ErrorDomainHint ? "error-domain-hint" : event == Ipc ? "ipc" : event == RefType ? "ref-type" : event == Rx ? "rx" : "tx";
         logf("OrbitIOS t=%lld.%03ld role=%s stage=%s-limit method=%u rc=%d",
              static_cast<long long>(ts.tv_sec), static_cast<long>(ts.tv_nsec / 1000000),
              role, label, method, code);
@@ -97,31 +105,33 @@ inline unsigned detach(int fd) {
 }
 inline unsigned forget(int fd) { return detach(fd) >> 3; }
 inline void transfer_event(int fd, bool read, int code, bool empty) {
-  if (!active(fd) || code == 35 || code == 4) return; // Darwin EAGAIN/EINTR
+  if (!role || static_cast<unsigned>(fd) >= 1024 || code == 35 || code == 4) return; // Darwin EAGAIN/EINTR
   auto kind = read ? (!code && empty ? End : Rx) : Tx;
   const unsigned bit = kind == End ? 4 : read ? 2 : 1;
   auto state = sockets[fd].load(std::memory_order_relaxed);
   const unsigned ticket = (state & ~last_rx) >> 3;
   if (!ticket) return;
-  if (!code) {
+  while (!code) {
     // Only akd needs direction changes on reused connections. A change
     // indicates traffic, never a request boundary or authentication result.
     const bool track = kind != End && !strcmp(role, "akd");
     if ((state & bit) && (!track || bool(state & last_rx) == read)) return;
     unsigned next = state | bit;
     if (track) next = read ? next | last_rx : next & ~last_rx;
-    if (!sockets[fd].compare_exchange_strong(state, next, std::memory_order_relaxed)) return;
+    if (sockets[fd].compare_exchange_strong(state, next, std::memory_order_relaxed)) break;
+    if (((state & ~last_rx) >> 3) != ticket) return;
   }
   emit(kind, code, ticket);
 }
 inline unsigned peer(const char* comm) {
   constexpr const char* names[] = {"launchd","akd","adid","accountsd","appleaccountd",
       "securityd","trustd","apsd","cdpd","amsaccountsd","mobileactivation","identityservices",
-      "ctkd","devicecheckd","transparencyd","appleidsetupd","Preferences","followupd"};
+      "ctkd","devicecheckd","transparencyd","appleidsetupd","Preferences","followupd",
+      "AuthKitUIService","AuthenticationServicesAgent","AppleAccountUIService","nsurlsessiond"};
   unsigned i = 0;
   for (auto name : names) {
     ++i;
-    if (!strncmp(comm, name, 17)) return i;
+    if (!strncmp(comm, name, 17) || (strlen(name) > 16 && !strncmp(comm, name, 16) && !comm[16]) || (strlen(name) >= 15 && !strncmp(comm, name, 15) && !comm[15])) return i;
   }
   return 0;
 }
