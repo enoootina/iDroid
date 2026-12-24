@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: macOS iCloud Drive preparation tests
+on:
+  push:
+    branches: [check-macos-icloud-drive-140]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fwprep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Test fresh and migrated macOS images
+        working-directory: tools/fwprep
+        run: ./with-apfs.sh test -v -run '^TestMacAccountServicesOnDemand$' .
+      - name: Run fwprep suite
+        working-directory: tools/fwprep
+        run: ./with-apfs.sh test ./...
