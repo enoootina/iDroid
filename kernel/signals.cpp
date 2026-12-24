@@ -1586,7 +1586,11 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
-  if (sig == SIGILL && si->si_code == ILL_ILLOPC && (m.pc & 3) == 0 && vm::range_in_guest(m.pc, 4)) {
+  timespec when{};
+  if (clock_gettime(CLOCK_REALTIME, &when) == 0)
+    logf("  host time %lld.%03ld UTC (epoch)", static_cast<long long>(when.tv_sec), when.tv_nsec / 1000000);
+  if ((sig == SIGSEGV || sig == SIGBUS || (sig == SIGILL && si->si_code == ILL_ILLOPC)) &&
+      (m.pc & 3) == 0 && vm::range_in_guest(m.pc, 4)) {
     uint32_t insn = 0;
     if (read_guest(m.pc, &insn, sizeof insn))
       logf("  insn %#010x", insn);

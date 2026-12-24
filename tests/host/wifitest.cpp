@@ -798,6 +798,10 @@ void test_scans_and_commands() {
   check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
         "SCAN_RESULT returns EIO after last AP");
 
+  check(recv_kev(fd_80211, &msg, 200) && msg.event_code == 10,
+        "deferred scan update is announced after the old cursor returns EIO");
+  check(!recv_kev(fd_80211, &msg, 40), "only one notification for the pending table");
+
   // 4. Next SCAN_REQ adopts the single-AP batch (ap3); IDWS updates arriving before the first
   //    SCAN_RESULT and between the last result and EIO must keep the snapshot pinned.
   check(!a80211_set(10, nullptr, 0).err, "next SCAN_REQ succeeds");
@@ -816,6 +820,10 @@ void test_scans_and_commands() {
   check(!recv_kev(fd_80211, &msg, 60), "no duplicate SCAN_DONE when IDWS arrives before EIO");
   check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
         "single-AP SCAN_RESULT still terminates with EIO despite IDWS before EIO");
+
+  check(recv_kev(fd_80211, &msg, 200) && msg.event_code == 10,
+        "deferred scan update is announced after the old cursor returns EIO");
+  check(!recv_kev(fd_80211, &msg, 40), "only one notification for the pending table");
 
   // 5. Following EIO, the next SCAN_REQ snapshots the newest cached batch (ap2).
   check(!a80211_set(10, nullptr, 0).err, "post-EIO SCAN_REQ succeeds");

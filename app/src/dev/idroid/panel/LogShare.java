@@ -56,6 +56,11 @@ final class LogShare {
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
             logcat(out);
+            if (guest == Device.MAC) {
+                File root = new File(home, "root").getCanonicalFile();
+                macReports(out, root, "Library/Logs/DiagnosticReports", "system");
+                macReports(out, root, "Users/darwin/Library/Logs/DiagnosticReports", "darwin");
+            }
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         });
     }
@@ -348,6 +353,23 @@ final class LogShare {
     }
 
     /** The newest of iOS's crash reports in a directory. */
+    private static void macReports(ZipOutputStream out, File root, String path, String scope) throws IOException {
+        File dir = new File(root, path);
+        if (!dir.equals(dir.getCanonicalFile())) return;
+        File[] reports = dir.listFiles(f -> {
+            String name = f.getName();
+            return (name.endsWith(".ips") || name.endsWith(".crash") || name.endsWith(".hang"))
+                    && (name.startsWith("opendirectoryd-") || name.startsWith("authd-")
+                        || name.startsWith("coreauthd-") || name.startsWith("Safari-")
+                        || name.startsWith("com.apple.WebKit."))
+                    && java.nio.file.Files.isRegularFile(f.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        });
+        if (reports == null) return;
+        Arrays.sort(reports, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        for (int i = 0; i < Math.min(reports.length, CRASH_REPORTS); i++)
+            tail(out, "crash/mac-" + scope + "/" + reports[i].getName(), reports[i], CRASH_TAIL);
+    }
+
     private static void crashReports(ZipOutputStream out, File dir) throws IOException {
         File[] files = dir.listFiles(File::isFile);
         if (files == null || files.length == 0) return;

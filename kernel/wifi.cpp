@@ -817,11 +817,13 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
           uint32_t idx = g_shared->scan_index++;
           have_entry = assoc && matches && idx == 0;
         }
-        // The first Android batch may have arrived while the guest was
-        // reading only the associated network. End that fallback with EIO
-        // before offering the real table as a separate enumeration.
-        if (!have_entry && g_shared->scan_enumerating && !use_scan_table &&
-            g_shared->has_latest_scans && !g_shared->guest_off) {
+        // A refresh can arrive during any enumeration, including one based on an
+        // older nonempty table. Finish the old cursor before advertising new data.
+        if (!have_entry && g_shared->scan_enumerating && g_shared->has_latest_scans &&
+            !g_shared->guest_off &&
+            (g_shared->latest_scan_count != g_shared->active_scan_count ||
+             memcmp(g_shared->latest_scans, g_shared->active_scans,
+                    g_shared->latest_scan_count * sizeof(ScanEntry)) != 0)) {
           snapshot_scans_locked();
           push_80211_event_locked(kEvtScanDone);
           wake_scan = true;
