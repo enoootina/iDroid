@@ -108,6 +108,7 @@ bool mac() { return g_test_mac; }
 bool homeview() { return g_test_homeview; }
 bool tv() { return g_test_tv || homeview(); }
 bool phone() { return !g_test_mac && !tv(); }
+bool ios() { return phone(); }
 const Identity& get() {
   static Identity i;
   return i;
