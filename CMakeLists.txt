@@ -23,6 +23,10 @@ add_executable(ikernel
   kernel/cred.cpp
   kernel/vm.cpp
   kernel/loader.cpp
+  kernel/duo_boot.cpp
+  kernel/duo_image.cpp
+  kernel/duo_placement.cpp
+  kernel/duo_dispatch.cpp
   kernel/duo_rebase.cpp
   kernel/duo_return.cpp
   kernel/duo_return_host.cpp

@@ -16,10 +16,14 @@ using CdHash = std::array<uint8_t, 20>;
 class CodePages {
  public:
   bool load(const CachePart& part, CdHash& id, std::string& error);
+  // All signed offsets are relative to the selected Mach-O slice; cache files
+  // use the same format at base zero.
+  bool load_slice(int fd, uint64_t base, uint64_t signature_offset, uint64_t signature_size,
+                  CdHash& id, std::string& error);
   bool read(int fd, uint64_t offset, std::span<uint8_t> out, std::string& error) const;
   bool check_all(int fd, std::string& error) const;
  private:
-  uint64_t limit_ = 0;
+  uint64_t base_ = 0, limit_ = 0;
   size_t page_size_ = 0;
   std::vector<std::array<uint8_t, 32>> hashes_;
 };

@@ -36,7 +36,7 @@ Bytes primary_directory(Bytes blob) {
   return primary;
 }
 
-bool slot_layout(Bytes cd, const CachePart& part, Bytes& slots, uint32_t& page_size,
+bool slot_layout(Bytes cd, uint64_t signature_offset, Bytes& slots, uint32_t& page_size,
                  std::string& error) {
   if (cd.size() < 44) { error = "missing or truncated CodeDirectory"; return false; }
   const uint32_t version = be32(cd.data() + 8);
@@ -61,7 +61,7 @@ bool slot_layout(Bytes cd, const CachePart& part, Bytes& slots, uint32_t& page_s
     }
   }
   const uint32_t special = be32(cd.data() + 24);
-  if (limit == 0 || limit != part.signature_offset || count != 1 + (limit - 1) / page_size ||
+  if (limit == 0 || limit != signature_offset || count != 1 + (limit - 1) / page_size ||
       first < header_size || first > cd.size() || special > (first - header_size) / 32 ||
       count > (cd.size() - first) / 32) {
     error = "CodeDirectory does not cover the complete cache prefix";
@@ -73,33 +73,41 @@ bool slot_layout(Bytes cd, const CachePart& part, Bytes& slots, uint32_t& page_s
 }  // namespace
 
 bool CodePages::load(const CachePart& part, CdHash& directory_id, std::string& error) {
+  return load_slice(part.fd, 0, part.signature_offset, part.signature_size, directory_id, error);
+}
+
+bool CodePages::load_slice(int fd, uint64_t base, uint64_t signature_offset,
+                           uint64_t signature_size, CdHash& directory_id, std::string& error) {
+  base_ = 0;
   limit_ = 0;
   page_size_ = 0;
   hashes_.clear();
   directory_id = {};
   uint8_t header[12];
-  if (part.signature_size < sizeof header ||
-      !pread_all(part.fd, header, sizeof header, part.signature_offset)) {
+  if (base > INT64_MAX || signature_offset > INT64_MAX - base ||
+      signature_size > INT64_MAX - base - signature_offset || signature_size < sizeof header ||
+      !pread_all(fd, header, sizeof header, base + signature_offset)) {
     error = "unreadable cache signature";
     return false;
   }
   const size_t n = be32(header + 4);
-  if (n < sizeof header || n > kMaxSigBytes || n > part.signature_size) {
+  if (n < sizeof header || n > kMaxSigBytes || n > signature_size) {
     error = "invalid cache signature length";
     return false;
   }
   std::vector<uint8_t> blob(n);
-  if (!pread_all(part.fd, blob.data(), n, part.signature_offset)) {
+  if (!pread_all(fd, blob.data(), n, base + signature_offset)) {
     error = "truncated cache signature";
     return false;
   }
   const Bytes cd = primary_directory(blob);
   Bytes slots;
   uint32_t page_size;
-  if (!slot_layout(cd, part, slots, page_size, error)) return false;
+  if (!slot_layout(cd, signature_offset, slots, page_size, error)) return false;
   hashes_.resize(slots.size() / 32);
   memcpy(hashes_.data(), slots.data(), slots.size());
-  limit_ = part.signature_offset;
+  base_ = base;
+  limit_ = signature_offset;
   page_size_ = page_size;
   uint8_t digest[32];
   sha256(cd.data(), cd.size(), digest);
@@ -122,7 +130,7 @@ bool CodePages::read(int fd, uint64_t offset, std::span<uint8_t> out, std::strin
     const size_t within = pos % page_size_;
     const uint64_t start = pos - within;
     const size_t length = std::min<uint64_t>(page_size_, limit_ - start);
-    if (!pread_all(fd, page.data(), length, start))
+    if (!pread_all(fd, page.data(), length, base_ + start))
       return reject("short cache page at offset " + std::to_string(start));
     std::array<uint8_t, 32> hash;
     sha256(page.data(), length, hash.data());

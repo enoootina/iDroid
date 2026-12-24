@@ -11,6 +11,7 @@
 #include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "duo_boot.h"
 #include "panel_clients.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -1509,6 +1510,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
+  if (identity::iphone_duo()) duo::enter_bootstrap(dyld.entry, sp, lo, hi);
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;

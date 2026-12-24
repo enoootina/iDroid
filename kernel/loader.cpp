@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "duo_boot.h"
 #include "duo_cache.h"
-#include "duo_segments.h"
-#include "duo_pages.h"
 #include "identity.h"
 #include "isa_compat.h"
 
@@ -1005,35 +1004,10 @@ void map_shared_cache(const char* guest_dir) {
   // This mapper accepts preprocessed arm64e files only. In mixed roots an
   // ordinary-phone cache must never be used to execute a Duo program.
   if (identity::iphone_duo()) {
-    char host[path::kMax];
-    if (path::resolve(guest_dir, true, host) != 0) fatal("Duo cache directory %s", guest_dir);
-    char trust_path[path::kMax];
-    if (path::resolve(duo::system_trust_path, true, trust_path) != 0)
-      fatal("Duo system trust cache: cannot resolve staged release metadata");
-    int trust_fd = open(trust_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (trust_fd < 0) fatal("Duo system trust cache: %s", strerror(errno));
-    duo::SystemTrustCache trust;
-    bool pinned = trust.load(trust_fd);
-    close(trust_fd);
-    if (!pinned) fatal("Duo system trust cache: release digest mismatch or invalid format");
-    int dir = open(host, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (dir < 0) fatal("Duo cache directory %s: %s", guest_dir, strerror(errno));
-    duo::CacheSet cache;
-    std::string error;
-    bool opened = duo::open_verified_cache_set(dir, trust, cache, error);
-    close(dir);
-    if (!opened) fatal("Duo shared cache: %s", error.c_str());
-    for (const auto& part : cache.parts) {
-      if (!part.pages.check_all(part.fd, error))
-        fatal("Duo cache %s: %s", part.name.c_str(), error.c_str());
-    }
-    std::vector<duo::Segment> segments;
-    if (!duo::stage_segments(cache, segments, error)) fatal("Duo shared cache: %s", error.c_str());
-    if (!duo::rebase_segments(cache, segments, error)) {
-      for (const auto& seg : segments) vm::release(seg.address, seg.size);
-      fatal("Duo shared cache: %s", error.c_str());
-    }
-    fatal("Duo cache rebased; guest authenticated return execution unavailable");
+    g_nknown = 0;
+    g_cache_ready = false;
+    duo::prepare_boot_cache(guest_dir, g_cache);
+    return;
   }
   g_nknown = 0;
   g_cache = SharedCache{};
@@ -1198,6 +1172,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
          g_nro_ranges, g_nwr_maps, g_nwr_files);
     return;
   }
+  duo::reset_boot();
   vm::reset();
   vm::clear_ro_cache_dirty();
   map_shared_cache(guest_dir);
@@ -1327,6 +1302,7 @@ static void flush_word(uint32_t* word) {
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+  if (identity::iphone_duo()) return duo::open_boot_image(guest_path, filetype, *out, kMainStackGuard);
   *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
@@ -1646,7 +1622,12 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   *stack_hi = kTop;
 
   uint64_t rnd[6];
-  if (getrandom(rnd, sizeof rnd, 0) != sizeof rnd) memset(rnd, 0, sizeof rnd);
+  ssize_t received;
+  do { received = getrandom(rnd, sizeof rnd, 0); } while (received < 0 && errno == EINTR);
+  if (received != sizeof rnd) {
+    if (identity::iphone_duo()) fatal("Duo: cannot initialize guest stack entropy");
+    memset(rnd, 0, sizeof rnd);
+  }
   // XNU populates apple[0] executable_path from vn_getpath(imgp->ip_vp) — the canonical
   // symlink-resolved path (e.g. /private/var/containers/...) rather than the unresolved
   // caller path (/var/containers/...). Frameworks such as Meta's PNGraphQLModel match
