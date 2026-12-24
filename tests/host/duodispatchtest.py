@@ -27,6 +27,8 @@ extern "C" {
   uint32_t guest_words[96];
   uint32_t fetch_count, word_count, cancel_after;
   uint32_t access_mode, access_count, retired_count;
+  uint32_t use_guard, seed_depth, final_depth;
+  uint64_t seed_records[CheckedCallStack::capacity];
   uint64_t retired_pc[64];
   unsigned char initial_stack[64];
   char diagnostic[256];
@@ -102,14 +104,31 @@ static bool memory(void*, uint64_t address, void* bytes, size_t count, bool writ
 static void retired(void*, uint64_t pc) {
     if (retired_count < 64) retired_pc[retired_count++] = pc;
 }
-extern "C" uint32_t dispatch_test() {
+static CheckedCallStack guard;
+extern "C" bool consume_test_record(uint64_t expected) { return guard.check_and_pop(expected); }
+static uint32_t dispatch_frame(ReturnFrame& frame, CheckedCallStack& stack) {
     used = fetch_count = access_count = retired_count = 0;
     std::string error;
-    bool ok = run_bootstrap(test_frame, nullptr, fetch, error, access_mode ? memory : nullptr, retired);
+    bool ok = run_bootstrap(frame, nullptr, fetch, error, access_mode ? memory : nullptr, retired,
+                            use_guard ? &stack : nullptr);
+    final_depth = stack.depth();
     auto n = error.copy(diagnostic, sizeof(diagnostic) - 1);
     diagnostic[n] = 0;
     return ok;
 }
+extern "C" uint32_t dispatch_test() {
+    new (&guard) CheckedCallStack;
+    for (uint32_t i = 0; i < seed_depth; ++i)
+        if (!guard.push(seed_records[i])) __builtin_trap();
+    return dispatch_frame(test_frame, guard);
+}
+extern "C" uint32_t dispatch_fresh_exec() {
+    BootstrapThread thread(test_frame.pc, test_frame.sp, test_frame.btype);
+    bool ok = dispatch_frame(thread.frame, thread.call_stack);
+    test_frame = thread.frame;
+    return ok;
+}
+static_assert(ReturnFrame{}.guarded_stack == GuardMode::unknown && !ReturnFrame{}.host_pac_context);
 int main() { __builtin_trap(); }  // Unicorn enters dispatch_test directly.
 """
 
@@ -192,6 +211,30 @@ signed_frame:
     mov x30, xzr
     ldp x29, x30, [sp], #16
 signed_frame_return: retabsppc .Lsign_frame
+.global nested_start, nested_done, outer_sign, outer_call, outer_resume, outer_ret, inner_sign, inner_ret
+nested_start: bl outer_sign
+nested_done: brk #0
+outer_sign:
+.Louter_sign: paciasppc
+    stp x29, x30, [sp, #-16]!
+outer_call: bl inner_sign
+outer_resume: ldp x29, x30, [sp], #16
+outer_ret: retaasppc .Louter_sign
+inner_sign:
+.Linner_sign: pacibsppc
+inner_ret: retabsppc .Linner_sign
+.global plain_ret, register_ret
+plain_ret: ret
+register_ret: ret x12
+.global fresh_call, fresh_done, fresh_wrong, fresh_wrong_target, fresh_auth
+fresh_call: bl plain_ret
+fresh_done: brk #0
+fresh_wrong: bl fresh_wrong_target
+    brk #0
+fresh_wrong_target: adr x12, marker
+    ret x12
+fresh_auth: bl signed_ret
+    brk #0
 program_end:
 """
 
@@ -206,7 +249,8 @@ def build(cpu, tmp):
     subprocess.run([
         compiler, "-std=c++20", "-O2", "-fno-exceptions", "-fno-rtti", "-fno-stack-protector",
         "-march=armv8.3-a", "-fptrauth-intrinsics", "-static", "-ffunction-sections",
-        "-Wl,--gc-sections,-u,begin,-Ttext=0x100000,-e,dispatch_test", "-I", fixture.KERNEL, wrapper, asm,
+        "-Wl,--gc-sections,-u,begin,-u,consume_test_record,-u,dispatch_fresh_exec,-Ttext=0x100000,-e,dispatch_test",
+        "-I", fixture.KERNEL, wrapper, asm,
         "-Wl,--wrap=memcpy,--wrap=memmove,--wrap=strlen",
         fixture.KERNEL / "duo_dispatch.cpp", fixture.KERNEL / "duo_return.cpp", "-o", output,
     ], check=True)
@@ -250,16 +294,30 @@ class DispatchTest(unittest.TestCase):
     def frame(self, label):
         return [0x100 + i for i in range(31)] + [fixture.GUEST_SP, self.addr(label), False, 0, True]
 
-    def run_guest(self, frame, length=None, cancel=0, access=0):
+    def run_guest(self, frame, length=None, cancel=0, access=0, guard=None, fresh=False):
         self.cpu.mem_write(self.symbol["test_frame"], fixture.FRAME.pack(*frame))
         count = len(self.program) // 4 if length is None else length
         self.cpu.mem_write(self.symbol["word_count"], struct.pack("<I", count))
         self.cpu.mem_write(self.symbol["cancel_after"], struct.pack("<I", cancel))
         self.cpu.mem_write(self.symbol["access_mode"], struct.pack("<I", access))
-        self.assertEqual(self.call("dispatch_test"), 0)
+        self.cpu.mem_write(self.symbol["use_guard"], struct.pack("<I", guard is not None))
+        records = guard or ()
+        self.assertLessEqual(len(records), 256)
+        self.cpu.mem_write(self.symbol["seed_depth"], struct.pack("<I", len(records)))
+        if records:
+            self.cpu.mem_write(self.symbol["seed_records"], struct.pack(f"<{len(records)}Q", *records))
+        if fresh:
+            self.assertFalse(records, "fresh exec starts with its own empty call stack")
+        self.assertEqual(self.call("dispatch_fresh_exec" if fresh else "dispatch_test"), 0)
         saved = list(fixture.FRAME.unpack(self.cpu.mem_read(self.symbol["test_frame"], fixture.FRAME.size)))
         error = bytes(self.cpu.mem_read(self.symbol["diagnostic"], 256)).split(b"\0")[0].decode()
         return saved, error
+
+    def assert_records(self, expected):
+        depth, = struct.unpack("<I", self.cpu.mem_read(self.symbol["final_depth"], 4))
+        self.assertEqual(depth, len(expected))
+        for pc in reversed(expected):
+            self.assertTrue(self.call("consume_test_record", pc), hex(pc))
 
     def retirements(self):
         n = struct.unpack("<I", self.cpu.mem_read(self.symbol["retired_count"], 4))[0]
@@ -286,14 +344,19 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(saved[32], self.addr("marker"))
         self.assertIn(hex(saved[32]), error)
         self.assertIn("0xd4200000", error)
-        for case in ("GCS", "nonexec"):
+        for case in ("unknown policy", "nonexec"):
             with self.subTest(case=case):
                 initial = frame.copy()
-                initial[33] = case == "GCS"
+                if case == "unknown policy":
+                    initial[33] = fixture.GUARD_UNKNOWN
                 limit = (self.addr("bl_target") - BASE) // 4 if case == "nonexec" else None
                 saved, error = self.run_guest(initial, limit)
-                self.assertEqual(saved, initial)
-                self.assertIn("guarded" if case == "GCS" else "not executable", error)
+                expected = initial.copy()
+                if case == "nonexec":
+                    expected[30], expected[32] = initial[32] + 4, self.addr("bl_target")
+                self.assertEqual(saved, expected)
+                self.assertEqual(self.retirements(), [initial[32]] if case == "nonexec" else [])
+                self.assertIn("guard" if case == "unknown policy" else "not executable", error)
 
     def test_authenticated_returns(self):
         for label, signer, reg in (("signed_ret", "sign_ia", 17), ("denied_ret", "sign_ib", 15)):
@@ -311,8 +374,10 @@ class DispatchTest(unittest.TestCase):
                     if case == "accepted":
                         expected[0] += 7
                         expected[32] = self.addr("marker")
-                    self.assertEqual(self.retirements(), [frame[32], self.addr("bl_target")]
-                                     if case == "accepted" else [])
+                    if case == "nonexec":
+                        expected[32] = self.addr("bl_target")
+                    retired = {"accepted": [frame[32], self.addr("bl_target")], "nonexec": [frame[32]]}
+                    self.assertEqual(self.retirements(), retired.get(case, []))
                     self.assertEqual(saved, expected)
                     self.assertIn({"accepted": "unsupported instruction", "bad signature": "fault",
                                    "context": "unsupported authenticated", "nonexec": "not executable"}[case], error)
@@ -340,6 +405,139 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(saved, frame)
         self.assertEqual(self.retirements(), [])
         self.assertIn("signing context", error)
+
+    def test_nested_guarded_authenticated_returns(self):
+        frame = self.frame("nested_start")
+        frame[31] += 32
+        frame[33] = fixture.GUARD_CHECKED
+        saved, error = self.run_guest(frame, access=1, guard=[])
+        expected = frame.copy()
+        expected[32] = self.addr("nested_done")
+        expected[30] = self.call("sign_ia", expected[32], frame[31], self.addr("outer_sign"))
+        self.assertEqual(saved, expected)
+        self.assertIn("0xd4200000", error)
+        self.assertEqual(self.retirements(), [
+            frame[32], self.addr("outer_sign"), self.addr("outer_sign") + 4,
+            self.addr("outer_call"), self.addr("inner_sign"), self.addr("inner_ret"),
+            self.addr("outer_resume"), self.addr("outer_ret"),
+        ])
+        self.assert_records([])
+
+    def test_fresh_exec_checked_calls(self):
+        wrong = self.addr("fresh_wrong_target")
+        for label, storage, final_pc, depth, retired, why in (
+            ("fresh_call", True, self.addr("fresh_done"), 0,
+             [self.addr("fresh_call"), self.addr("plain_ret")], "0xd4200000"),
+            ("plain_ret", True, self.addr("plain_ret"), 0, [], "underflow"),
+            ("fresh_wrong", True, wrong + 4, 1, [self.addr("fresh_wrong"), wrong], "mismatch"),
+            ("fresh_call", False, self.addr("fresh_call"), 0, [], "guarded call record unavailable"),
+        ):
+            with self.subTest(label=label, storage=storage):
+                initial = self.frame(label)
+                # The production constructor receives only the verified entry,
+                # SP and BTYPE. The synthetic input's permissive flags must
+                # never be inherited from a preceding program.
+                saved, error = self.run_guest(initial, guard=[] if storage else None, fresh=True)
+                expected = [0] * 31 + [initial[31], final_pc, fixture.GUARD_CHECKED, 0, False]
+                if retired:
+                    expected[30] = initial[32] + 4
+                if label == "fresh_wrong":
+                    expected[12] = self.addr("marker")
+                self.assertEqual(saved, expected)
+                self.assertEqual(self.retirements(), retired)
+                self.assertIn(why, error)
+                self.assertEqual(self.cpu.mem_read(self.symbol["final_depth"], 4), struct.pack("<I", depth))
+
+    def test_fresh_exec_keeps_pac_context_unknown(self):
+        for label, operation, why in (("call_signed_frame", "signed_frame", "signing context"),
+                                      ("fresh_auth", "signed_ret", "guest PAC context unverified")):
+            with self.subTest(label=label):
+                initial = self.frame(label)
+                saved, error = self.run_guest(initial, guard=[], fresh=True)
+                expected = [0] * 31 + [initial[31], self.addr(operation), fixture.GUARD_CHECKED, 0, False]
+                expected[30] = initial[32] + 4
+                self.assertEqual(saved, expected)
+                self.assertIn(why, error)
+                self.assertEqual(self.retirements(), [initial[32]])
+                self.assertEqual(self.cpu.mem_read(self.symbol["final_depth"], 4), struct.pack("<I", 1))
+
+        # A nonzero verified entry BTYPE also survives new-thread construction.
+        initial = self.frame("fresh_call")
+        initial[34] = 2
+        saved, error = self.run_guest(initial, guard=[], fresh=True)
+        self.assertEqual(saved, [0] * 31 + [initial[31], initial[32], fixture.GUARD_CHECKED, 2, False])
+        self.assertIn("branch-target protection state", error)
+        self.assertEqual(self.retirements(), [])
+        self.assertEqual(self.cpu.mem_read(self.symbol["final_depth"], 4), bytes(4))
+
+    def test_guarded_call_fault_order(self):
+        frame = self.frame("bl_start")
+        frame[33] = fixture.GUARD_CHECKED
+        # Refuse the next fetch. A full record stack faults at BL; a successful
+        # BL has already pushed PC+4 and updated LR when that fetch faults.
+        full = [BASE + 4 * i for i in range(256)]
+        for seed, full_stack in ((full, True), ([self.addr("marker")], False)):
+            with self.subTest(full_stack=full_stack):
+                saved, error = self.run_guest(frame, guard=seed, cancel=1)
+                expected, records = frame.copy(), seed.copy()
+                if full_stack:
+                    self.assertIn("guard", error)
+                else:
+                    self.assertIn("cancelled", error)
+                    expected[30], expected[32] = frame[32] + 4, self.addr("bl_target")
+                    records.append(expected[30])
+                self.assertEqual(saved, expected)
+                self.assertEqual(self.retirements(), [] if full_stack else [frame[32]])
+                self.assertEqual(self.cpu.mem_read(self.symbol["fetch_count"], 4),
+                                 struct.pack("<I", 1 if full_stack else 2))
+                self.assert_records(records)
+
+    def test_guarded_return_fault_order(self):
+        target = self.addr("marker")
+        # The authenticated address and the deliberately mismatching top both
+        # identify executable guest words. Only the checked stack rejects it.
+        different = self.addr("bl_target")
+        for case, seed in (("bad signature", []), ("underflow", []), ("mismatch", [different]),
+                           ("match", [different, target])):
+            with self.subTest(case=case):
+                frame = self.frame("signed_ret")
+                frame[33], frame[17] = fixture.GUARD_CHECKED, BASE
+                frame[30] = self.call("sign_ia", target, frame[31], frame[17])
+                if case == "bad signature":
+                    frame[30] ^= 1 << 54
+                saved, error = self.run_guest(frame, guard=seed, cancel=1)
+                expected = frame.copy()
+                if case == "match":
+                    expected[32] = target
+                self.assertEqual(saved, expected)
+                self.assertIn({"bad signature": "authentication fault", "underflow": "guard",
+                               "mismatch": "guard", "match": "cancelled"}[case], error)
+                self.assertEqual(self.retirements(), [frame[32]] if case == "match" else [])
+                self.assertEqual(self.cpu.mem_read(self.symbol["fetch_count"], 4),
+                                 struct.pack("<I", 2 if case == "match" else 1))
+                self.assert_records(seed[:-1] if case == "match" else seed)
+
+    def test_guard_policy_and_plain_returns(self):
+        target = self.addr("marker")
+        for opcode, reg in (("plain_ret", 30), ("register_ret", 12)):
+            for mode, seed, success in (
+                (fixture.GUARD_UNKNOWN, [target], False),
+                (fixture.GUARD_CHECKED, None, False),
+                (fixture.GUARD_CHECKED, [target], True),
+                (fixture.GUARD_DISABLED, None, True),
+                (fixture.GUARD_DISABLED, [BASE], False),
+            ):
+                with self.subTest(opcode=opcode, mode=mode, seed=seed):
+                    frame = self.frame(opcode)
+                    frame[33], frame[reg] = mode, target
+                    saved, error = self.run_guest(frame, guard=seed)
+                    expected = frame.copy()
+                    if success:
+                        expected[32] = target
+                    self.assertEqual(saved, expected)
+                    self.assertIn("0xd4200000" if success else "guard", error)
+                    self.assertEqual(self.retirements(), [frame[32]] if success else [])
+                    self.assert_records([] if success else seed or [])
 
     def test_fail_closed(self):
         for label, btype, why in (("stop_hint", 0, "unsupported instruction"),

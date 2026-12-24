@@ -18,13 +18,14 @@ from unicorn.arm64_const import (
 
 
 KERNEL = Path(__file__).resolve().parents[2] / "kernel"
-FRAME = struct.Struct("<33Q?B?5x")
+FRAME = struct.Struct("<33QBB?5x")
 DATA = 0x1000000
 STOP = DATA + 0xffc
 HOST_SP = DATA + 0x4000
 TARGET = 0x1800101a8
 GUEST_SP = 0x16bdec9a0
-OTHER, UNSUPPORTED, AUTHENTICATION_FAULT, RETURNED = range(4)
+OTHER, UNSUPPORTED, AUTHENTICATION_FAULT, RETURNED, GUARD_FAULT = range(5)
+GUARD_DISABLED, GUARD_UNKNOWN, GUARD_CHECKED = range(3)
 SIGNED_LR = 2  # SignResult::signed_lr
 
 WRAPPER = """
@@ -40,6 +41,9 @@ static_assert(sizeof(ReturnFrame) == 272 && offsetof(ReturnFrame, x) == 0 &&
               offsetof(ReturnFrame, sp) == 248 && offsetof(ReturnFrame, pc) == 256 &&
               offsetof(ReturnFrame, guarded_stack) == 264 && offsetof(ReturnFrame, btype) == 265 &&
               offsetof(ReturnFrame, host_pac_context) == 266);
+static_assert(static_cast<unsigned>(GuardMode::disabled) == 0 &&
+              static_cast<unsigned>(GuardMode::unknown) == 1 &&
+              static_cast<unsigned>(GuardMode::checked) == 2);
 extern "C" uint32_t duo_test_step(uint32_t insn, ReturnFrame *frame) {
     return static_cast<uint32_t>(step_qarma_return(insn, *frame));
 }
@@ -203,12 +207,12 @@ class DuoReturnTest(unittest.TestCase):
     def test_signing_guards(self):
         for label in ("pac_a", "pac_b"):
             pc = self.symbol[label] + 0x1560000000
-            frame = [0] * 31 + [GUEST_SP, pc, False, 0, True]
+            frame = [0] * 31 + [GUEST_SP, pc, GUARD_DISABLED, 0, True]
             frame[30] = TARGET
             for field, value in (
                 (30, 0xfffffffc), (30, 0x1800000000), (30, TARGET + 2),
                 (30, TARGET | (1 << 60)), (32, pc + 1), (32, 0xfffffffc),
-                (33, True), (34, 1), (34, 2), (34, 3), (34, 0xff), (35, False),
+                (33, GUARD_UNKNOWN), (33, 0xff), (34, 1), (34, 2), (34, 3), (34, 0xff), (35, False),
             ):
                 with self.subTest(op=label, field=field, value=value):
                     changed = frame.copy()
@@ -266,7 +270,9 @@ class DuoReturnTest(unittest.TestCase):
                 ("stack", 31, GUEST_SP ^ 0x400, AUTHENTICATION_FAULT),
                 ("source", source_field, frame[source_field] + 0x200, AUTHENTICATION_FAULT),
                 ("key", 30, self.call(wrong_key, TARGET, GUEST_SP, site), AUTHENTICATION_FAULT),
-                ("guarded stack", 33, True, UNSUPPORTED),
+                ("unknown guard policy", 33, GUARD_UNKNOWN, UNSUPPORTED),
+                ("required guard not supplied", 33, GUARD_CHECKED, UNSUPPORTED),
+                ("invalid guard policy", 33, 0xff, UNSUPPORTED),
                 ("BTYPE 1", 34, 1, UNSUPPORTED),
                 ("BTYPE 2", 34, 2, UNSUPPORTED),
                 ("BTYPE 3", 34, 3, UNSUPPORTED),

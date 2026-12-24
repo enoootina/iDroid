@@ -13,7 +13,9 @@ bool guest_instruction_address(uint64_t address) {
 }
 
 bool supported_context(const ReturnFrame& frame) {
-  return frame.host_pac_context && !frame.guarded_stack && frame.btype == 0 &&
+  return frame.host_pac_context &&
+         (frame.guarded_stack == GuardMode::disabled || frame.guarded_stack == GuardMode::checked) &&
+         frame.btype == 0 &&
          guest_instruction_address(frame.pc) && return_keys_available();
 }
 
@@ -48,7 +50,7 @@ bool authenticate(uint64_t lr, uint64_t modifier, uint64_t& target) {
 }
 }  // namespace
 
-ReturnResult step_qarma_return(uint32_t instruction, ReturnFrame& frame) {
+ReturnResult step_qarma_return(uint32_t instruction, ReturnFrame& frame, CheckedCallStack* stack) {
   bool key_b;
   uint64_t second;
   // Arm A64 RETAASPPC / RETABSPPC, immediate and register encodings.
@@ -65,14 +67,22 @@ ReturnResult step_qarma_return(uint32_t instruction, ReturnFrame& frame) {
   } else {
     return ReturnResult::other;
   }
-  if (!supported_context(frame)) return ReturnResult::unsupported;
+  if (!supported_context(frame) || !guard_configured(frame.guarded_stack, stack))
+    return ReturnResult::unsupported;
 
   uint64_t modifier = qarma_modifier(frame.sp, second);
   uint64_t target;
   bool ok = key_b ? authenticate<ptrauth_key_asib>(frame.x[30], modifier, target)
                   : authenticate<ptrauth_key_asia>(frame.x[30], modifier, target);
   if (!ok) return ReturnResult::authentication_fault;
-  if (!guest_instruction_address(target)) return ReturnResult::unsupported;
+  if (stack) {
+    // Recorded PCs in the bootstrap come from BL and are plain, low addresses.
+    // PAC failure above has priority over the record check. Once the check
+    // succeeds, target fetch is a distinct instruction, including its faults.
+    if (!stack->check_and_pop(target)) return ReturnResult::guard_fault;
+  } else if (!guest_instruction_address(target)) {
+    return ReturnResult::unsupported;
+  }
   frame.pc = target;
   return ReturnResult::returned;
 }

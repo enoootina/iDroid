@@ -209,14 +209,11 @@ int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& re
       sp < stack_lo || sp >= stack_hi || (sp & 15)) fatal("Duo: invalid initial guest stack");
   session->stack_lo = stack_lo;
   session->stack_hi = stack_hi;
-  ReturnFrame frame{};
-  frame.pc = entry_pc;
-  frame.sp = sp;
-  // Use only the branch type from the verified initial thread state. The
-  // executable does not establish a guest GCS policy or PAC key/address format.
-  frame.btype = session->linker.image.initial_btype();
+  // exec creates a new main thread. Its checked call stack starts empty. The
+  // verified Mach-O provides BTYPE; the native PAC context is independent.
+  BootstrapThread thread(entry_pc, sp, session->linker.image.initial_btype());
   std::string error;
-  run_bootstrap(frame, session.get(), fetch, error, access_memory, note_retired);
+  run_bootstrap(thread.frame, session.get(), fetch, error, access_memory, note_retired, &thread.call_stack);
   fatal("Duo bootstrap stopped: %s", error.c_str());
 }
 }  // namespace idroid::duo

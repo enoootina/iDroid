@@ -8,6 +8,21 @@
 
 namespace idroid::duo {
 
+// A new guest exec enters dyld directly, with no pending userspace calls.
+// The virtual kernel establishes checked calls/returns for this thread.
+// Restoring a suspended thread would also require its existing records.
+struct BootstrapThread {
+  BootstrapThread(uint64_t entry_pc, uint64_t sp, uint8_t btype) {
+    frame.pc = entry_pc;
+    frame.sp = sp;
+    frame.btype = btype;
+    frame.guarded_stack = GuardMode::checked;
+  }
+
+  ReturnFrame frame{};
+  CheckedCallStack call_stack;
+};
+
 // Fetch one instruction from a verified executable guest mapping. The caller
 // can report cancellation here, including when a guest branches to itself.
 using FetchInstruction = bool (*)(void*, uint64_t pc, uint32_t& word, std::string& error);
@@ -21,6 +36,7 @@ using InstructionRetired = void (*)(void*, uint64_t source_pc);
 // Interpret the bootstrap subset until it encounters a fault or an instruction
 // it cannot execute. Such a stop returns false and leaves frame at the fault.
 bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, std::string& error,
-                   AccessMemory memory = nullptr, InstructionRetired retired = nullptr);
+                   AccessMemory memory = nullptr, InstructionRetired retired = nullptr,
+                   CheckedCallStack* stack = nullptr);
 
 }  // namespace idroid::duo

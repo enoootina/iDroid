@@ -142,7 +142,7 @@ bool transfer_pair(uint32_t word, ReturnFrame& frame, void* context, AccessMemor
 }  // namespace
 
 bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, std::string& error,
-                   AccessMemory memory, InstructionRetired retired) {
+                   AccessMemory memory, InstructionRetired retired, CheckedCallStack* stack) {
   uint32_t word = 0;
   if (!read_instruction(fetch, context, frame.pc, word, error)) {
     error = "instruction fetch at PC " + hex(frame.pc) + " (opcode unavailable): " + error;
@@ -175,47 +175,56 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
         case SignResult::signed_lr: advanced = true; break;
       }
     }
-    if (advanced) {
-      if (retired) retired(context, source_pc);
-      uint32_t next_word = 0;
-      if (!read_instruction(fetch, context, frame.pc, next_word, error)) {
-        error = "instruction fetch at PC " + hex(frame.pc) + " after PC " + hex(source_pc) +
-                " instruction " + hex(word) + ": " + error;
-        return false;
+    if (!advanced && (word & 0x7c000000u) == 0x14000000u) {  // B or BL (immediate).
+      if (word >> 31) {
+        if (!guard_configured(frame.guarded_stack, stack))
+          return stop("guarded call record unavailable");
+        const uint64_t return_pc = frame.pc + 4;
+        if (stack && !stack->push(return_pc)) return stop("guarded call stack full");
+        frame.x[30] = return_pc;
       }
-      word = next_word;
-      continue;
+      frame.pc += sign_extend(word & 0x03ffffffu, 26) << 2;
+      advanced = true;
     }
-
-    uint64_t target;
-    bool link = false;
-    if ((word & 0x7c000000u) == 0x14000000u) {  // B or BL (immediate).
-      link = (word >> 31) != 0;
-      if (link && frame.guarded_stack) return stop("guarded call record unavailable");
-      target = frame.pc + (sign_extend(word & 0x03ffffffu, 26) << 2);
-    } else {
-      ReturnFrame candidate = frame;
-      switch (step_qarma_return(word, candidate)) {
+    if (!advanced && (word & 0xfffffc1fu) == 0xd65f0000u) {  // Plain RET Xn.
+      if (!guard_configured(frame.guarded_stack, stack))
+        return stop("guarded return record unavailable");
+      const unsigned rn = (word >> 5) & 31;
+      const uint64_t target = rn == 31 ? 0 : frame.x[rn];
+      if (stack) {
+        // Compare the unmodified register to the recorded PC before any
+        // BranchAddr processing. BL records plain lower guest addresses.
+        if (!stack->check_and_pop(target)) return stop("guarded return record mismatch or underflow");
+      } else if (target >> 55) {
+        return stop("unsupported return address format");
+      }
+      frame.pc = target;
+      advanced = true;
+    }
+    if (!advanced) {
+      switch (step_qarma_return(word, frame, stack)) {
         case ReturnResult::other: return stop("unsupported instruction");
         case ReturnResult::unsupported:
           if (!frame.host_pac_context)
             return stop("unsupported authenticated return (guest PAC context unverified)");
-          if (frame.guarded_stack)
+          if (!guard_configured(frame.guarded_stack, stack))
             return stop("unsupported authenticated return (guarded stack unavailable)");
           return stop("unsupported authenticated return");
         case ReturnResult::authentication_fault: return stop("return address authentication fault");
-        case ReturnResult::returned: target = candidate.pc; break;
+        case ReturnResult::guard_fault: return stop("guarded return record mismatch or underflow");
+        case ReturnResult::returned: break;
       }
     }
 
-    // Only commit the branch (and BL's link register) after its destination
-    // has passed executable fetch. Dispatch that exact word on the next step.
-    uint32_t next_word = 0;
-    if (!read_instruction(fetch, context, target, next_word, error))
-      return stop("target " + hex(target) + ": " + error);
-    if (link) frame.x[30] = frame.pc + 4;
-    frame.pc = target;
+    // PAC or record faults above leave the source instruction current. Once it
+    // retires, fetching the next instruction can fault independently of it.
     if (retired) retired(context, source_pc);
+    uint32_t next_word = 0;
+    if (!read_instruction(fetch, context, frame.pc, next_word, error)) {
+      error = "instruction fetch at PC " + hex(frame.pc) + " after PC " + hex(source_pc) +
+              " instruction " + hex(word) + ": " + error;
+      return false;
+    }
     word = next_word;
   }
 }
