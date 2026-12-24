@@ -674,7 +674,7 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.mobileassetd":                     true,
 	"com.apple.wifid":                            true,
 	"com.apple.wifiFirmwareLoader":               true,
-	"com.apple.bluetoothd":                       true,
+	// bluetoothd and BlueTool serve the virtual H4 serial device on demand.
 	"com.apple.CommCenter":                       true,
 	"com.apple.locationd":                        true,
 	"com.apple.backupd":                          true,
@@ -884,7 +884,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-store-21\n"
+const macLaunchdPruneVersion = "mac-store-22\n"
 
 const macStoreCheck = `#!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -1117,7 +1117,7 @@ func pruneMacSystemLibraryTreeState(doc map[string]any) {
 }
 
 // disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
-// HAL scan directory because com.apple.bluetoothd is pruned on macOS: otherwise the
+// HAL scan directory until the Mac bridge supports the Bluetooth audio HAL: otherwise the
 // plugin spins at ~40% CPU and leaks XPC objects retrying bluetoothd with zero backoff.
 func disableMacBluetoothAudioPlugin(root string) error {
 	src := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")

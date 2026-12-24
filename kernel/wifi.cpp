@@ -26,6 +26,7 @@
 #include <new>
 #include <vector>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "identity.h"
 #include "log.h"
@@ -68,6 +69,7 @@ constexpr uint32_t kEvtBssidChanged = 3;
 constexpr uint32_t kEvtLinkChanged = 4;
 constexpr uint32_t kEvtAssocDone = 9;
 constexpr uint32_t kEvtScanDone = 10;
+constexpr uint32_t kEvtScanCacheUpdated = 15;
 
 // Apple80211 channel flags.
 constexpr uint32_t kChanFlag20MHz = 0x0002;
@@ -510,7 +512,10 @@ Sys fill_scan_entry(const A80211Req& req, const ScanEntry& e) {
   if (!req.req_data || req.req_len < 0x90) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
 
-  uint8_t buf[0x8c + 1024]{};
+  // macOS 27 CoreWiFi reads a continuous-clock timestamp at 0x8d0.
+  // Wire contract: OnePlus Pad port, WifiApple80211.h (f28ed30).
+  constexpr size_t kTimestampOffset = 0x8d0;
+  uint8_t buf[kTimestampOffset + sizeof(uint64_t)]{};
   uint16_t caller_ie_room = 0;
   if (!trap::copy_in(&caller_ie_room, req.req_data + 0x8a, sizeof caller_ie_room))
     return Sys::fail(d::EFAULT_);
@@ -551,6 +556,10 @@ Sys fill_scan_entry(const A80211Req& req, const ScanEntry& e) {
   uint16_t ie_len16 = static_cast<uint16_t>(ie_len);
   memcpy(buf + 0x8a, &ie_len16, 2);
 
+  if (identity::mac() && req.req_len >= sizeof buf) {
+    const uint64_t ns = commpage::ticks_to_ns_saturating(commpage::absolute_time());
+    memcpy(buf + kTimestampOffset, &ns, sizeof ns);
+  }
   return give_guest(req, buf, sizeof buf) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
@@ -819,15 +828,17 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
         }
         // A refresh can arrive during any enumeration, including one based on an
         // older nonempty table. Finish the old cursor before advertising new data.
-        if (!have_entry && g_shared->scan_enumerating && g_shared->has_latest_scans &&
+        if (!have_entry && g_shared->scan_enumerating && (identity::mac() || g_shared->has_latest_scans) &&
             !g_shared->guest_off &&
             (g_shared->latest_scan_count != g_shared->active_scan_count ||
              memcmp(g_shared->latest_scans, g_shared->active_scans,
                     g_shared->latest_scan_count * sizeof(ScanEntry)) != 0)) {
           snapshot_scans_locked();
-          push_80211_event_locked(kEvtScanDone);
+          push_80211_event_locked(identity::mac() ? kEvtScanCacheUpdated : kEvtScanDone);
           wake_scan = true;
         }
+        // A separate CoreWLAN client may enumerate the held table again.
+        if (!have_entry && identity::mac()) g_shared->scan_index = 0;
         g_shared->scan_enumerating = have_entry;
       }
       if (wake_scan) shm::futex_wake_all(&g_shared->event_seq);
@@ -902,6 +913,16 @@ Sys handle_set_a80211(const A80211Req& req) {
     case 10:   // SCAN_REQ
     case 86: { // SCAN_REQ_MULTIPLE
       if (!powered()) return Sys::fail(d::ENXIO_);
+      // A type-3 macOS scan consumes the held table. It owes no completion
+      // event and must not consume Android's limited live-scan budget.
+      bool held = false;
+      const uint32_t type_at = req.req_type == 10 ? 0x34 : 0x200;
+      if (identity::mac() && req.req_data && req.req_len >= type_at + sizeof(uint32_t)) {
+        uint32_t type;
+        if (!vm::range_in_guest(req.req_data, req.req_len) ||
+            !trap::copy_in(&type, req.req_data + type_at, sizeof type)) return Sys::fail(d::EFAULT_);
+        held = type == 3;
+      }
       uint32_t ch_count = 0;
       uint32_t ch_list[kMaxScanChannels]{};
       // SCAN_REQ (10) carries the channel count at +0x44 and 12-byte A80211Channel entries from +0x48.
@@ -929,6 +950,7 @@ Sys handle_set_a80211(const A80211Req& req) {
           g_shared->scan_enumerating = true;
           g_shared->scan_channel_count = ch_count;
           if (ch_count) memcpy(g_shared->scan_channels, ch_list, ch_count * sizeof(uint32_t));
+          if (held) return Sys::ok();
           // Always emit SCAN_DONE so guest scan requests complete even when Android denies scan
           // access (falling back to the associated network), and debounce kCmdScan uniformly.
           push_80211_event_locked(kEvtScanDone);
@@ -1253,6 +1275,9 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
   bool wake_evt = false;
   {
     shm::Hold hold(g_shared->lock);
+    const bool mac = identity::mac();
+    const bool changed = n != g_shared->latest_scan_count ||
+        (n && memcmp(entries, g_shared->latest_scans, n * sizeof(ScanEntry)) != 0);
     g_shared->latest_scan_seq = scan_seq;
     g_shared->latest_scan_count = static_cast<uint32_t>(n);
     g_shared->has_latest_scans = (n > 0);
@@ -1260,18 +1285,23 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
 
     // Keep an active SCAN_RESULT enumeration pinned from SCAN_REQ through the terminating EIO;
     // only replace active_scans and announce SCAN_DONE when no enumeration is in progress.
+    if (mac && !changed) return;
     if (g_shared->scan_enumerating && !g_shared->has_active_scans &&
         !g_shared->scan_index && n > 0) {
       // The associated-network fallback has not been read. Let the outstanding
       // request return real neighbors on its first GET, using its original
       // SCAN_DONE. Once any entry has been read the cursor must stay pinned.
       snapshot_scans_locked();
+      if (mac && !g_shared->guest_off) {
+        push_80211_event_locked(kEvtScanCacheUpdated);
+        wake_evt = true;
+      }
     } else if (!g_shared->scan_enumerating) {
       snapshot_scans_locked();
       // The results are kept for when the guest turns Wi-Fi on; while it has it off it asked
       // for no scan, and is told of none.
-      if (n > 0 && !g_shared->guest_off) {
-        push_80211_event_locked(kEvtScanDone);
+      if ((mac || n > 0) && !g_shared->guest_off) {
+        push_80211_event_locked(mac ? kEvtScanCacheUpdated : kEvtScanDone);
         wake_evt = true;
       }
     }

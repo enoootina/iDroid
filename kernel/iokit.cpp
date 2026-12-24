@@ -737,6 +737,8 @@ void add_package_services() {
   }
 }
 
+void set_prop(Value& dict, const char* key, Value val);
+
 void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
@@ -772,7 +774,30 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
-  if (bluetooth::socket_path) {
+  if (bluetooth::socket_path && identity::mac()) {
+    // OSData wire properties for macOS's POSIX H4 transport (OnePlus
+    // Sm8750Bluetooth::publishRadio). Android keeps control of the physical radio.
+    auto data = [](const void* p, size_t n) {
+      Value v;
+      v.t = Value::kData;
+      v.s.assign(static_cast<const char*>(p), n);
+      return v;
+    };
+    const uint32_t encoding = 3, speed = 3200000;
+    for (auto& n : g_nodes) {
+      if (!(n.planes & 2) || n.name != "bluetooth") continue;
+      set_prop(n.props, "transport-encoding", data(&encoding, 4));
+      set_prop(n.props, "transport-speed", data(&speed, 4));
+      set_prop(n.props, "local-mac-address", data(device_id::mac_bt(), 6));
+    }
+    Node radio;
+    radio.name = "bluetooth";
+    radio.cls = "IOService";
+    radio.chain = {"IOService", "IORegistryEntry", "OSObject"};
+    radio.props.dict = {{"device_type", str("bluetooth")}, {"transport-encoding", data(&encoding, 4)},
+                        {"transport-speed", data(&speed, 4)}, {"local-mac-address", data(device_id::mac_bt(), 6)}};
+    publish(std::move(radio));
+  } else if (bluetooth::socket_path) {
     // iPhone14,7 / 24B156 service matches and HWIdentifiers reported in
     // tiann/iDroid#1684. The firmware selects its own radio image.
     auto service = [&](const char* cls, const char* base = nullptr) -> Node& {

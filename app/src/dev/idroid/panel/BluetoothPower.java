@@ -133,7 +133,7 @@ final class BluetoothPower {
     private boolean finish(int request) {
         if (pending != request) return false;
         pending = 0;
-        if (Kernel.generation() == boot && Device.current(activity) == Device.PHONE
+        if (Kernel.generation() == boot && BluetoothLink.supportsGuest(Device.current(activity))
                 && !activity.isFinishing() && !activity.isDestroyed()) return true;
         if (link != null) link.accessResult(false);
         return false;

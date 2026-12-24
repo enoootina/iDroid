@@ -44,7 +44,11 @@ final class BluetoothLink {
     private final BluetoothDiscovery offers = new BluetoothDiscovery();
 
     static File path(Context c) {
-        return new File(Device.PHONE.home(c), "discovery.sock");
+        return new File(Device.current(c).home(c), "discovery.sock");
+    }
+
+    static boolean supportsGuest(Device device) {
+        return device == Device.PHONE || device == Device.MAC;
     }
 
     static boolean supported(Context c) {
@@ -79,7 +83,7 @@ final class BluetoothLink {
     }
 
     static BluetoothLink open(Activity c, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing) {
-        if (!supported(c) || Device.current(c) != Device.PHONE) return null;
+        if (!supported(c) || !supportsGuest(Device.current(c))) return null;
         try {
             return new BluetoothLink(c, powerOn, reconcile, pairing);
         } catch (ErrnoException | IOException | RuntimeException e) {
@@ -214,7 +218,8 @@ final class BluetoothLink {
         BluetoothDiscovery.Request request = discovery.request(now);
         BluetoothDiscovery.Request search = inquiry.request(now);
         BluetoothDiscovery.Request offer = offers.request(now);
-        if (!HomeReady.isSince(activity, 0)) return false;
+        final boolean mac = Device.current(activity) == Device.MAC;
+        if (!mac && !HomeReady.isSince(activity, 0)) return false;
         StructPollfd p = new StructPollfd();
         p.fd = fd;
         p.events = (short) OsConstants.POLLIN;
@@ -288,6 +293,10 @@ final class BluetoothLink {
             }
             if (msg[0] != 'I' || !search.hasInput() || Os.poll(fds, 350) != 0) return false;
         }
+        // The Mac opens its serial endpoint before the desktop appears.
+        // Ask for Nearby devices only on a discovery following user input.
+        if (mac && (explicit ? search : request).hasInput() && scanner(activity) == null)
+            requestAccess();
         synchronized (this) {
             if (closed) return false;
             if (explicit) {

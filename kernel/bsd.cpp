@@ -42,6 +42,7 @@
 
 #include "avc.h"
 #include "bluetooth.h"
+#include "device_id.h"
 #include "video_surface.h"
 #include "bsd_aio.h"
 #include "bsd_lock.h"
@@ -956,7 +957,11 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
     return open_bridge(lflags, "folder.sock", 0);
   }
-  if (bluetooth::socket_path &&
+  if (bluetooth::socket_path && identity::mac() && !strcmp(host_path, bluetooth::kMacTty)) {
+    if (!bluetooth::mac_tty_client(g_exe_path)) return Sys::fail(d::EACCES_);
+    return host(bluetooth::open_mac_tty(lflags, device_id::mac_bt()));
+  }
+  if (bluetooth::socket_path && identity::phone() &&
       (!strcmp(host_path, bluetooth::kCommands) || !strcmp(host_path, bluetooth::kEvents))) {
     bool commands = !strcmp(host_path, bluetooth::kCommands);
     if (!bluetooth::daemon(g_exe_path) || (lflags & O_ACCMODE) != (commands ? O_WRONLY : O_RDONLY))
@@ -3450,6 +3455,29 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const uint32_t req = static_cast<uint32_t>(a[1]);
       const int fd = static_cast<int>(a[0]);
       if (req == avc::kVideoSurface) return send_video_surface(fd, a[2]);
+      if (bluetooth::socket_path && identity::mac() && bluetooth::is_mac_tty(fd)) {
+        // BlueTool configures a UART before sending H4. The PTY has real
+        // queues and exclusivity, while byte delivery is independent of baud.
+        if (req == 0x2000740du || req == 0x2000740eu)
+          return host(ioctl(fd, req == 0x2000740du ? TIOCEXCL : TIOCNXCL));
+        if (req == 0x2000745eu) return host(tcdrain(fd));
+        if (req == 0x80085402u) {
+          uint64_t speed = 0;
+          if (!copy_in(&speed, a[2], sizeof speed)) return Sys::fail(d::EFAULT_);
+          return speed ? Sys::ok() : Sys::fail(d::EINVAL_);
+        }
+        if (req == 0x40047473u) {
+          int pending;
+          if (ioctl(fd, TIOCOUTQ, &pending)) return Sys::fail(d::err(errno));
+          return copy_out(a[2], &pending, sizeof pending) ? Sys::ok() : Sys::fail(d::EFAULT_);
+        }
+        if (req == 0x80047410u) {
+          int queue;
+          if (!copy_in(&queue, a[2], sizeof queue)) return Sys::fail(d::EFAULT_);
+          if (queue & ~3) return Sys::fail(d::EINVAL_);
+          return host(tcflush(fd, queue == 1 ? TCIFLUSH : queue == 2 ? TCOFLUSH : TCIOFLUSH));
+        }
+      }
       if (req == 0x40487413u || req == 0x80487414u || req == 0x80487415u || req == 0x80487416u)
         return do_ioctl_termios(fd, req, a[2]);
       if (req == 0x4004741au || req == 0x8004741bu)  // TIOCGETD, TIOCSETD

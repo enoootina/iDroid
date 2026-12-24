@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <cstdint>
 
 namespace idroid::bluetooth {
 
@@ -18,6 +19,12 @@ inline constexpr char kTransport[] = "BT_HCI_TRANSPORT=VIRT:VIRT:/dev/idroid-hci
 inline constexpr char kCommands[] = "/dev/idroid-hci-in";
 inline constexpr char kEvents[] = "/dev/idroid-hci-out";
 
+inline constexpr char kMacTty[] = "/dev/cu.BLTH";
+inline bool mac_tty_client(const char* exe) {
+  return daemon(exe) || !strcmp(exe, "/usr/sbin/BlueTool");
+}
+bool is_mac_tty(int fd);
+int open_mac_tty(int flags, const uint8_t address[6]);
 int open_endpoint(bool commands, int flags);
 
 }  // namespace idroid::bluetooth

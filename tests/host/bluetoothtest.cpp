@@ -48,6 +48,34 @@ static Bytes event(int fd) {
   return data;
 }
 
+static void test_mac_serial() {
+  assert(supported("MacBookAir10,1", "26B131", "/tmp/bt"));
+  assert(!supported("MacBookAir10,1", "other", "/tmp/bt"));
+  assert(mac_tty_client("/usr/sbin/BlueTool") && mac_tty_client("/usr/sbin/bluetoothd"));
+  assert(!mac_tty_client("/tmp/BlueTool"));
+  uint8_t address[6]{1, 2, 3, 4, 5, 6};
+  assert(open_mac_tty(O_RDONLY, address) < 0 && errno == EACCES);
+  int fd = open_mac_tty(O_RDWR, address);
+  assert(fd >= 0 && isatty(fd) && is_mac_tty(fd));
+  assert(open_mac_tty(O_RDWR, address) < 0 && errno == EBUSY);
+  send_bytes(fd, {1});
+  send_bytes(fd, {3,12,0});
+  assert(event(fd) == Bytes({4,14,4,1,3,12,0}));
+  send_bytes(fd, {1,9,16,0});
+  assert(event(fd) == Bytes({4,14,10,1,9,16,0,6,5,4,3,2,1}));
+  close(fd);
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    fd = open_mac_tty(O_RDWR, address);
+    if (fd >= 0) break;
+    assert(errno == EBUSY);
+    usleep(10000);
+  }
+  assert(fd >= 0);
+  send_bytes(fd, {1,3,12,0});
+  assert(event(fd) == Bytes({4,14,4,1,3,12,0}));
+  close(fd);
+}
+
 int main() {
   signal(SIGPIPE, SIG_IGN);
   assert(!socket_path && daemon("/usr/sbin/bluetoothd") && !daemon("/tmp/bluetoothd"));
@@ -724,6 +752,10 @@ int main() {
   close(rx);
   close(tx);
   close(server);
-  assert(!unlink(socket_path) && !rmdir(dir));
+  assert(!unlink(socket_path));
+  test_mac_serial();
+  char lease[160];
+  snprintf(lease, sizeof lease, "%s.serial-lock", socket_path);
+  assert(!unlink(lease) && !rmdir(dir));
   puts("bluetoothtest: ok");
 }

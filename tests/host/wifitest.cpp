@@ -40,7 +40,12 @@
 #include "../../kernel/wifi.h"
 
 namespace idroid {
-namespace identity { bool mac() { return false; } bool phone() { return true; } }
+namespace identity {
+bool mac_guest = false;
+bool mac() { return mac_guest; }
+bool phone() { return !mac_guest; }
+}
+namespace commpage { uint64_t absolute_time() { return 240000000; } }
 bool g_carplay = false;
 char g_exe_path[1024]{};
 
@@ -854,6 +859,38 @@ void test_scans_and_commands() {
   close(fd_80211);
 }
 
+void test_mac_scan_cache() {
+  identity::mac_guest = true;
+  int fd = open_filtered_kev(6, 1);
+  KevMsg event{};
+  while (recv_kev(fd, &event, 30)) {}
+  wifi::ScanEntry neighbor{};
+  neighbor.frequency = 5180;
+  neighbor.ssid_len = 4;
+  memcpy(neighbor.ssid, "Test", 4);
+  wifi::report_scans(30, &neighbor, 1);
+  check(recv_kev(fd, &event, 200) && event.event_code == 15, "macOS scan cache updated");
+  wifi::report_scans(31, &neighbor, 1);
+  check(!recv_kev(fd, &event, 30), "unchanged cache emits no event");
+  uint8_t held[0x48]{};
+  held[0x34] = 3;
+  check(!a80211_set(10, held, sizeof held).err, "read held macOS scan table");
+  check(!recv_kev(fd, &event, 30), "held scan does not complete another live request");
+  for (int pass = 0; pass < 2; ++pass) {
+    uint8_t record[2280]{};
+    check(!a80211_get(11, record, sizeof record).err, "enumerate cached network again");
+    uint64_t timestamp;
+    memcpy(&timestamp, record + 0x8d0, sizeof timestamp);
+    check(timestamp == 10000000000ULL, "CoreWiFi timestamp uses guest continuous nanoseconds");
+    check(a80211_get(11, record, sizeof record).err == darwin::EIO_, "macOS cache enumeration ends");
+  }
+  wifi::report_scans(32, nullptr, 0);
+  check(recv_kev(fd, &event, 200) && event.event_code == 15, "empty macOS scan cache invalidates previous results");
+  wifi::on_fd_closed(fd);
+  close(fd);
+  identity::mac_guest = false;
+}
+
 // Android's end is a Unix listener in a private directory. Verify the
 // descriptor identity, the five wire bytes and both reply outcomes.
 void test_carplay_bind(const wifi::CarPlayLink& link) {
@@ -1152,6 +1189,7 @@ int main() {
   test_socket_and_security();
   test_events_and_handover();
   test_scans_and_commands();
+  test_mac_scan_cache();
   test_carplay();
   test_bad_guest_pointers();
 

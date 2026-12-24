@@ -7,6 +7,11 @@
 #include "bluetooth.h"
 
 #include <fcntl.h>
+#include <cstdlib>
+#include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <termios.h>
 #include <poll.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -26,7 +31,9 @@
 namespace idroid::bluetooth {
 
 bool supported(const char* machine, const char* build, const char* socket) {
-  return !strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156") &&
+  const bool phone = !strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156");
+  const bool mac = !strcmp(machine, "MacBookAir10,1") && !strcmp(build, "26B131");
+  return (phone || mac) &&
          socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
 }
 
@@ -793,13 +800,19 @@ struct Central {
   }
 };
 
-struct Transport { int commands, events; };
+std::atomic<dev_t> mac_slave_device{0};
+
+struct Transport {
+  int commands, events, lease = -1;
+  uint8_t mac_address[6]{};
+};
 
 void* serve(void* opaque) {
   auto* transport = static_cast<Transport*>(opaque);
-  const auto [commands, events] = *transport;
-  delete transport;
+  const int commands = transport->commands, events = transport->events, lease = transport->lease;
   Controller state;
+  if (lease >= 0) std::reverse_copy(transport->mac_address, transport->mac_address + 6, state.address);
+  delete transport;
   // On 24B156 Settings off resets and closes the transport. A subsequent
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
@@ -1033,11 +1046,55 @@ void* serve(void* opaque) {
   if (visibility >= 0) close(visibility);
   central.reset();
   close(commands);
-  close(events);
+  if (events != commands) close(events);
+  if (lease >= 0) { mac_slave_device.store(0); close(lease); }
   return nullptr;
 }
 
 }  // namespace
+
+bool is_mac_tty(int fd) {
+  const dev_t device = mac_slave_device.load();
+  struct stat st{};
+  return device && !fstat(fd, &st) && S_ISCHR(st.st_mode) && st.st_rdev == device;
+}
+
+// macOS BlueTool and bluetoothd open a single raw H4 serial stream in succession.
+int open_mac_tty(int flags, const uint8_t address[6]) {
+  if (!socket_path || (flags & O_ACCMODE) != O_RDWR) { errno = EACCES; return -1; }
+  std::string path = std::string(socket_path) + ".serial-lock";
+  int lease = open(path.c_str(), O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_RDWR, 0600);
+  if (lease < 0) return -1;
+  int master = -1, slave = -1;
+  auto fail = [&](int error) {
+    if (slave >= 0) close(slave);
+    if (master >= 0) close(master);
+    close(lease);
+    errno = error;
+    return -1;
+  };
+  if (flock(lease, LOCK_EX | LOCK_NB)) return fail(errno == EWOULDBLOCK ? EBUSY : errno);
+  master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+  if (master < 0 || grantpt(master) || unlockpt(master)) return fail(errno);
+  char name[128];
+  int rc = ptsname_r(master, name, sizeof name);
+  if (rc) return fail(rc > 0 ? rc : errno);
+  slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC | (flags & O_NONBLOCK));
+  termios settings{};
+  if (slave < 0 || tcgetattr(slave, &settings)) return fail(errno);
+  cfmakeraw(&settings);
+  if (tcsetattr(slave, TCSANOW, &settings)) return fail(errno);
+  struct stat st{};
+  if (fstat(slave, &st)) return fail(errno);
+  mac_slave_device.store(st.st_rdev);
+  auto* transport = new Transport{master, master, lease};
+  memcpy(transport->mac_address, address, 6);
+  pthread_t t;
+  rc = create_host_thread(&t, nullptr, serve, transport);
+  if (rc) { mac_slave_device.store(0); delete transport; return fail(rc); }
+  pthread_detach(t);
+  return slave;
+}
 
 // On 24B156 bluetoothd opens -in for writing, then -out for nonblocking
 // reads. Separate pipes keep their file status flags independent. Closing
