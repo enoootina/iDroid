@@ -10,6 +10,7 @@
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -156,6 +157,28 @@ int main() {
   std::string outside = mk("/private/var/outside");
 
   path::set_root(root);
+
+  // Reads of a bundle must distinguish an undersized attribute buffer from EOF.
+  std::string bundle = mk("/private/var/bundle");
+  check(write_file(bundle + "/Info.plist", 1), "create bundle entry");
+  int bundle_fd = open(bundle.c_str(), O_RDONLY | O_DIRECTORY);
+  void* memory = mmap(reinterpret_cast<void*>(0x240000000ull), 4096,
+                      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  check(memory != MAP_FAILED && bundle_fd >= 0, "open directory and guest buffer");
+  if (memory != MAP_FAILED && bundle_fd >= 0) {
+    uint32_t attrs[6] = {5, 0x80000001u};
+    auto read_batch = [&](size_t capacity) {
+      return getattrlistbulk_fd(bundle_fd, reinterpret_cast<uint64_t>(attrs),
+                                reinterpret_cast<uint64_t>(memory), capacity, 0);
+    };
+    check(read_batch(1).err == darwin::ERANGE_, "small first record requests a larger buffer");
+    auto result = read_batch(4096);
+    check(!result.err && result.v0 == 1, "retry returns the previously unconsumed entry");
+    result = read_batch(4096);
+    check(!result.err && !result.v0, "empty successful batch only at EOF");
+  }
+  if (bundle_fd >= 0) close(bundle_fd);
+  if (memory != MAP_FAILED) munmap(memory, 4096);
 
   // 1. VOL_CAP_FMT_CLONE_MAPPING is advertised in ATTR_VOL_CAPABILITIES.
   uint32_t fmt_caps = 0;

@@ -3299,105 +3299,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       munmap(m, 4096);
       return true;
     }
-    case B_getattrlistbulk: {
-      // (dirfd, alist, buf, size, options): one packed record per entry, each starting
-      // with its u32 length; the directory offset moves past the entries returned.
-      int dfd = static_cast<int>(a[0]);
-      char dir_guest[path::kMax], dir_host[path::kMax];
-      if ((e = fd_guest_path(dfd, dir_guest, dir_host))) { *out = Sys::fail(e); return true; }
-      if (sandbox::profile_vault_denied(nullptr, dfd)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (a[4] & 0x40) {  // FSOPT_LIST_SNAPSHOT (fs_snapshot_list): volumes here have none
-        *out = Sys::ok(0);
-        return true;
-      }
-      // XNU accepts bulk listings only with the required attributes and no volume
-      // group; check the whole attrlist before reading entries, whose offset moves.
-      uint32_t al[6];
-      if (!copy_in(al, a[1], sizeof al)) {
-        *out = Sys::fail(d::EFAULT_);
-        return true;
-      }
-      if (a[3] && !vm::range_in_guest(a[2], a[3])) {
-        *out = Sys::fail(d::EFAULT_);
-        return true;
-      }
-      constexpr uint32_t kRequired = 0x1u /*ATTR_CMN_NAME*/ | 0x80000000u /*RETURNED_ATTRS*/;
-      if (al[2] || (al[1] & kRequired) != kRequired || (al[5] & kForkValidMask)) {
-        *out = Sys::fail(d::EINVAL_);
-        return true;
-      }
-      const bool sealed = dir_host[0] != 0;
-      if (!sealed && (e = path::resolve(dir_guest, true, dir_host))) { *out = Sys::fail(e); return true; }
-      char ch[path::kMax], cg[path::kMax];
-      BulkDirectory bulk{al, sealed ? dir_host : nullptr};
-      const size_t hlen = strlen(dir_host);
-      const size_t glen = (dir_guest[0] == '/' && dir_guest[1] == '\0') ? 0 : strlen(dir_guest);
-      if (hlen + 1 < sizeof ch) {
-        memcpy(ch, dir_host, hlen);
-        ch[hlen] = '/';
-      }
-      if (glen + 1 < sizeof cg) {
-        if (glen) memcpy(cg, dir_guest, glen);
-        cg[glen] = '/';
-      }
-      const size_t hbase = hlen + 1, gbase = glen + 1;
-      uint64_t used = 0, count = 0;
-      uint8_t dbuf[4096];
-      while (true) {
-        off_t pos = lseek(dfd, 0, SEEK_CUR);
-        long nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
-        if (nb <= 0) break;
-        bool full = false;
-        for (long i = 0; i < nb;) {
-          auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
-          i += de->d_reclen;
-          if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
-          const size_t bytes = strlen(de->d_name) + 1;
-          if (hbase + bytes > sizeof ch || gbase + bytes > sizeof cg) {
-            pos = de->d_off;  // Never use a truncated name to look up another entry.
-            continue;
-          }
-          memcpy(ch + hbase, de->d_name, bytes);
-          memcpy(cg + gbase, de->d_name, bytes);
-          // Built aside: an entry is returned whole or not at all (getattrlist itself
-          // truncates what does not fit, and a cut-off record would end the buffer).
-          uint64_t left = a[3] - used;
-          alignas(8) uint8_t rec[8192];
-          Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
-                                 kFsoptNoFollow | kFsoptCmnExtended | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
-                                 &bulk);
-          if (r.err) {
-            // A failed document lookup must not silently hide a Mac file.
-            // Return completed records first, then retry from this entry.
-            if (d::g_macos_ssv && (al[1] & 0x100000) && r.err != d::ENOENT_) {
-              lseek(dfd, pos, SEEK_SET);
-              *out = count ? Sys::ok(count) : r;
-              return true;
-            }
-            pos = de->d_off;
-            continue;
-          }
-          uint32_t len = 0;
-          memcpy(&len, rec, 4);
-          // Records are 8-byte aligned and their length includes the padding (fts walks
-          // them by length).
-          uint64_t adv = (len + 7) & ~7ull;
-          if (len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
-          if (adv > left) { full = true; break; }
-          memset(rec + len, 0, adv - len);
-          uint32_t l32 = static_cast<uint32_t>(adv);
-          memcpy(rec, &l32, 4);
-          memcpy(gp<uint8_t>(a[2] + used), rec, adv);
-          used += adv;
-          ++count;
-          pos = de->d_off;
-        }
-        lseek(dfd, pos, SEEK_SET);
-        if (full) break;
-      }
-      *out = Sys::ok(count);
+    case B_getattrlistbulk:
+      *out = getattrlistbulk_fd(static_cast<int>(a[0]), a[1], a[2], a[3], a[4]);
       return true;
-    }
     case B_getxattr: case B_fgetxattr: {
       // (path|fd, name, value, size, position, options)
       if (a[2] && a[3] && !vm::range_in_guest(a[2], a[3])) { *out = Sys::fail(d::EFAULT_); return true; }
@@ -3743,6 +3647,108 @@ bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_
     return true;
   }
   return false;
+}
+
+Sys getattrlistbulk_fd(int dfd, uint64_t alist, uint64_t buffer, size_t capacity, uint64_t options) {
+  // (dirfd, alist, buf, size, options): one packed record per entry, each starting
+  // with its u32 length; the directory offset moves past the entries returned.
+  int e;
+  char dir_guest[path::kMax], dir_host[path::kMax];
+  if ((e = fd_guest_path(dfd, dir_guest, dir_host))) { return Sys::fail(e); }
+  if (sandbox::profile_vault_denied(nullptr, dfd)) { return Sys::fail(d::EPERM_); }
+  if (options & 0x40) {  // FSOPT_LIST_SNAPSHOT (fs_snapshot_list): volumes here have none
+    return Sys::ok(0);
+  }
+  // XNU accepts bulk listings only with the required attributes and no volume
+  // group; check the whole attrlist before reading entries, whose offset moves.
+  uint32_t al[6];
+  if (!copy_in(al, alist, sizeof al)) {
+    return Sys::fail(d::EFAULT_);
+  }
+  if (capacity && !vm::range_in_guest(buffer, capacity)) {
+    return Sys::fail(d::EFAULT_);
+  }
+  constexpr uint32_t kRequired = 0x1u /*ATTR_CMN_NAME*/ | 0x80000000u /*RETURNED_ATTRS*/;
+  if (al[2] || (al[1] & kRequired) != kRequired || (al[5] & kForkValidMask)) {
+    return Sys::fail(d::EINVAL_);
+  }
+  const bool sealed = dir_host[0] != 0;
+  if (!sealed && (e = path::resolve(dir_guest, true, dir_host))) { return Sys::fail(e); }
+  char ch[path::kMax], cg[path::kMax];
+  BulkDirectory bulk{al, sealed ? dir_host : nullptr};
+  const size_t hlen = strlen(dir_host);
+  const size_t glen = (dir_guest[0] == '/' && dir_guest[1] == '\0') ? 0 : strlen(dir_guest);
+  if (hlen + 1 < sizeof ch) {
+    memcpy(ch, dir_host, hlen);
+    ch[hlen] = '/';
+  }
+  if (glen + 1 < sizeof cg) {
+    if (glen) memcpy(cg, dir_guest, glen);
+    cg[glen] = '/';
+  }
+  const size_t hbase = hlen + 1, gbase = glen + 1;
+  uint64_t used = 0, count = 0;
+  uint8_t dbuf[4096];
+  while (true) {
+    off_t pos = lseek(dfd, 0, SEEK_CUR);
+    if (pos < 0) return count ? Sys::ok(count) : Sys::fail(d::err(errno));
+    long nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
+    if (nb < 0) {
+      if (errno == EINTR) continue;
+      return count ? Sys::ok(count) : Sys::fail(d::err(errno));
+    }
+    if (!nb) break;
+    bool full = false;
+    for (long i = 0; i < nb;) {
+      auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
+      i += de->d_reclen;
+      if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
+      const size_t bytes = strlen(de->d_name) + 1;
+      if (hbase + bytes > sizeof ch || gbase + bytes > sizeof cg) {
+        pos = de->d_off;  // Never use a truncated name to look up another entry.
+        continue;
+      }
+      memcpy(ch + hbase, de->d_name, bytes);
+      memcpy(cg + gbase, de->d_name, bytes);
+      // Built aside: an entry is returned whole or not at all (getattrlist itself
+      // truncates what does not fit, and a cut-off record would end the buffer).
+      uint64_t left = capacity - used;
+      alignas(8) uint8_t rec[8192];
+      Sys r = do_getattrlist(ch, cg, alist, reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
+                             kFsoptNoFollow | kFsoptCmnExtended | (options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
+                             &bulk);
+      if (r.err) {
+        // A failed document lookup must not silently hide a Mac file.
+        // Return completed records first, then retry from this entry.
+        if (d::g_macos_ssv && (al[1] & 0x100000) && r.err != d::ENOENT_) {
+          lseek(dfd, pos, SEEK_SET);
+          return count ? Sys::ok(count) : r;
+        }
+        pos = de->d_off;
+        continue;
+      }
+      uint32_t len = 0;
+      memcpy(&len, rec, 4);
+      // Records are 8-byte aligned and their length includes the padding (fts walks
+      // them by length).
+      uint64_t adv = (len + 7) & ~7ull;
+      if (len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
+      if (adv > left) { full = true; break; }
+      memset(rec + len, 0, adv - len);
+      uint32_t l32 = static_cast<uint32_t>(adv);
+      memcpy(rec, &l32, 4);
+      memcpy(gp<uint8_t>(buffer + used), rec, adv);
+      used += adv;
+      ++count;
+      pos = de->d_off;
+    }
+    if (full) {
+      if (lseek(dfd, pos, SEEK_SET) < 0) return Sys::fail(d::err(errno));
+      // Zero entries means EOF to CFBundle. An unconsumed entry must be retried.
+      return count ? Sys::ok(count) : Sys::fail(d::ERANGE_);
+    }
+  }
+  return Sys::ok(count);
 }
 
 Sys getattrlist_path(const char* guest_path, uint64_t alist, uint64_t buf, size_t size, uint64_t options) {

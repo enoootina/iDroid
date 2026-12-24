@@ -2,6 +2,7 @@ name: Safari catalogue control
 on:
   push:
     branches: [codex/orbit-macos-desktop-145]
+    paths: [app/src/dev/idroid/panel/MacTouchMouse.java]
 permissions:
   contents: read
 jobs:

@@ -44,6 +44,11 @@ jobs:
             -Wl,--wrap=_ZN6idroid4cred7set_idsERNS0_3IdsENS0_5WhichEjjb -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
             tests/host/proccredtest.cpp kernel/{proc,cred,shm,counter}.cpp -o /tmp/proccredtest
           /tmp/proccredtest
+      - name: Check directory retries and EOF in the guest filesystem
+        run: |
+          c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            tests/host/dirstatstest.cpp kernel/{bsd_fs,sandbox,identity,path,darwin,shm,counter,proc,cred,commpage}.cpp -o /tmp/dirstatstest
+          /tmp/dirstatstest
       - name: Test native Wi-Fi scan delivery
         run: |
           c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections \

@@ -248,6 +248,7 @@ Sys named_sem_unlink(const char* name);
 
 // APFS fsctl/ffsctl handlers and path getattrlist (bsd_fs.cpp).
 bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_t options, Sys* out);
+Sys getattrlistbulk_fd(int dfd, uint64_t alist, uint64_t buffer, size_t capacity, uint64_t options);
 Sys getattrlist_path(const char* guest_path, uint64_t alist, uint64_t buf, size_t size, uint64_t options);
 
 const char* bsd_name(int num);
