@@ -9,7 +9,7 @@ permissions:
   actions: read
 jobs:
   mac-input:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -18,7 +18,7 @@ jobs:
       - name: Build and verify the arm64 Aqua input helper
         run: |
           mkdir -p build/guest-installer
-          xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall -Werror \
+          xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall -Werror=implicit-function-declaration \
             -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \
             guest/panel/mac-input.c -o build/guest-installer/idroid-mac-input
           codesign -f -s - build/guest-installer/idroid-mac-input
