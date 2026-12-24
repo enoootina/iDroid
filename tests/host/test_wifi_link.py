@@ -109,6 +109,7 @@ STUBS.update({
             RSSI_CHANGED_ACTION="signal", NETWORK_STATE_CHANGED_ACTION="network";
         public boolean isWifiEnabled() { return true; }
         public int requests;
+        public boolean simulatePermission, granted;
         public boolean startScan() { requests++; return true; }
         public Runnable duringInfo, duringScan;
         public int level;
@@ -121,6 +122,11 @@ STUBS.update({
             ScanResult result = new ScanResult(); result.level = level;
             Runnable r = duringScan; duringScan = null;
             if (r != null) r.run();
+            if (simulatePermission && !granted) return java.util.Collections.emptyList();
+            if (simulatePermission) {
+                ScanResult neighbor = new ScanResult(); neighbor.SSID = "neighbor"; neighbor.level = level - 5;
+                return java.util.Arrays.asList(result, neighbor);
+            }
             return java.util.Collections.singletonList(result);
         }
     """,
@@ -180,7 +186,8 @@ STUBS.update({
     "android.os.Process": "public static int myUid() { return 42; }",
     "dev.idroid.panel.Kernel": "static java.io.File home(android.content.Context c) { return new java.io.File(\".\"); }",
     "dev.idroid.panel.Device": """
-        static Device current(android.content.Context c) { return new Device(); }
+        static final Device MAC = new Device();
+        static Device current(android.content.Context c) { return MAC; }
         boolean ios() { return false; }
     """,
     "dev.idroid.panel.HostPrivilege": """
@@ -334,16 +341,27 @@ public class WifiReplay {
         app.wm.level = -60;
         try {
             if (args.length == 1 && args[0].equals("grant")) {
+                app.wm.simulatePermission = true;
                 WifiLink.start(app);
-                LocalSocket socket = snapshot(true);
+                LocalSocket socket = take(LocalSocket.opened);
+                report(socket, true);
+                ByteBuffer empty = ByteBuffer.wrap(take(socket.packets)).order(ByteOrder.LITTLE_ENDIAN);
+                if (empty.getInt(8) != 0 || app.wm.requests != 0) throw new AssertionError("initial scan");
+                app.wm.granted = true;
                 app.fine = true;
                 app.wm.level = -35;
                 WifiLink.macLocationChanged();
                 report(socket, true);
                 ByteBuffer scans = ByteBuffer.wrap(take(socket.packets)).order(ByteOrder.LITTLE_ENDIAN);
-                if (scans.getInt(0) != 0x53574449 || scans.getInt(8) != 1
-                        || scans.getInt(12) != -35 || app.wm.requests != 1)
+                if (scans.getInt(0) != 0x53574449 || scans.getInt(8) != 2
+                        || scans.getInt(12) != -35 || scans.getInt(12 + 564) != -40 || app.wm.requests != 1)
                     throw new AssertionError("grant did not request and deliver a new scan");
+                WifiLink.stop();
+                WifiLink.start(app);
+                LocalSocket restarted = take(LocalSocket.opened);
+                report(restarted, true);
+                scans = ByteBuffer.wrap(take(restarted.packets)).order(ByteOrder.LITTLE_ENDIAN);
+                if (app.wm.requests != 2 || scans.getInt(8) != 2) throw new AssertionError("cold scan");
                 return;
             }
             if (args.length == 3) {

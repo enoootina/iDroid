@@ -255,6 +255,8 @@ final class WifiLink {
         // so ikernel's initial wifi::wait_for_report() receives the link state right away.
         publish();
         t.start();
+        // A macOS guest may boot before Android has populated its scan cache.
+        if (Device.current(app) == Device.MAC && allowDisplayIdentity()) requestScan();
         publishScans();
     }
 
