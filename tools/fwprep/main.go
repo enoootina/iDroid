@@ -103,7 +103,7 @@ func usage() {
        fwprep mac-local change|verify ROOT  (offline, passwords via stdin pipe)
        fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
-       fwprep stage-duo-cache SOURCE_DIRECTORY OUTPUT_PARENT [SYSTEM_TRUSTCACHE]
+       fwprep stage-duo-cache SOURCE_DIRECTORY OUTPUT_PARENT [SYSTEM_TRUSTCACHE_OR_IPSW]
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]
        fwprep registry DEVICETREE OUT.bin

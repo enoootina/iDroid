@@ -3,6 +3,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"os"
 	"path/filepath"
@@ -89,7 +90,6 @@ func TestDuoTrustCacheStage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, duoCacheBase), []byte("main"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	const name = "141-28400-104.dmg.aea.trustcache"
 	path := filepath.Join(t.TempDir(), "system.im4p")
 	if err := stageDuoCache(src, dst, path); err == nil {
 		t.Fatal("missing metadata accepted")
@@ -98,11 +98,34 @@ func TestDuoTrustCacheStage(t *testing.T) {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := stageDuoCache(src, dst, path); err != nil {
+	if err := stageDuoCache(src, dst, path); err == nil {
+		t.Fatal("wrong release hash accepted")
+	}
+	if files, err := os.ReadDir(dst); err != nil || len(files) != 0 {
+		t.Fatalf("partial stage after failure: %v, %v", files, err)
+	}
+}
+
+func TestStageDuoTrustReleaseMetadata(t *testing.T) {
+	record := duoReleaseTrustFixture(t)
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, duoCacheBase), []byte("main"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(filepath.Join(dst, "duo-cache.original", name))
-	if err != nil || !bytes.Equal(data, got) {
-		t.Fatalf("staging changed trust cache: %v", err)
+	archive := testDuoTrustArchive(t, record, []string{duoTrustMember}, zip.Deflate, 0)
+	for _, path := range []string{os.Getenv("FWPREP_TEST_DUO_TRUST_RECORD"), archive} {
+		dst := t.TempDir()
+		if err := stageDuoCache(src, dst, path); err != nil {
+			t.Fatal(err)
+		}
+		staged := filepath.Join(dst, "duo-cache.original", duoTrustName)
+		got, err := os.ReadFile(staged)
+		if err != nil || !bytes.Equal(record, got) {
+			t.Fatalf("trust metadata changed: %v", err)
+		}
+		info, err := os.Stat(staged)
+		if err != nil || info.Mode().Perm() != 0400 {
+			t.Fatalf("incorrect trust metadata permissions: %v, %v", info, err)
+		}
 	}
 }
