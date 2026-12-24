@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "duo_cache.h"
 #include "identity.h"
 #include "isa_compat.h"
 
@@ -986,21 +987,33 @@ const char* shared_cache_dir() {
       "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
       "/System/Library/Caches/com.apple.dyld",
   };
-  static const char* found = nullptr;
-  if (found) return found;
+  const bool duo_guest = identity::iphone_duo();
   for (const char* d : kDirs) {
     char guest[path::kMax], host[path::kMax];
-    int glen = snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
+    int glen = snprintf(guest, sizeof guest, "%s/%s", d,
+                        duo_guest ? duo::cache_name : "dyld_shared_cache_arm64e");
     if (glen < 0 || static_cast<size_t>(glen) >= sizeof guest) continue;
-    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return d;
   }
-  return found = kDirs[0];
+  // fwprep stage-duo-cache SOURCE GUEST_ROOT publishes this directory.
+  return duo_guest ? "/duo-cache.original" : kDirs[0];
 }
 
 void map_shared_cache(const char* guest_dir) {
   // This mapper accepts preprocessed arm64e files only. In mixed roots an
   // ordinary-phone cache must never be used to execute a Duo program.
-  if (identity::iphone_duo()) fatal("original arm64e_x1 requires an authenticated cache mapper");
+  if (identity::iphone_duo()) {
+    char host[path::kMax];
+    if (path::resolve(guest_dir, true, host) != 0) fatal("Duo cache directory %s", guest_dir);
+    int dir = open(host, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) fatal("Duo cache directory %s: %s", guest_dir, strerror(errno));
+    duo::CacheSet cache;
+    std::string error;
+    bool opened = duo::open_cache_set(dir, cache, error);
+    close(dir);
+    if (!opened) fatal("Duo shared cache: %s", error.c_str());
+    fatal("Duo shared cache: %zu files opened; authenticated mapping is unavailable", cache.parts.size());
+  }
   g_nknown = 0;
   g_cache = SharedCache{};
   g_nwr_files = 0;
@@ -1141,7 +1154,7 @@ bool is_pacga_branch(uint64_t site, uint32_t insn) {
 void reset_and_map_shared_cache(const char* guest_dir) {
   // One thread now: a lock another thread held at fork is no one's.
   g_pacga_lock.clear();
-  if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
+  if (!identity::iphone_duo() && g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
       !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
