@@ -18,6 +18,7 @@
 #include <cstring>
 #include <new>
 
+#include "cssc.h"
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
@@ -458,6 +459,10 @@ bool emulate(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+  if (vm::in_guest(m.pc) && cssc::execute(insn, m.regs)) {
+    m.pc += 4;
+    return true;
+  }
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
   if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0
