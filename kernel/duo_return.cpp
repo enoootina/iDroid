@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "duo_return.h"
+#include "vm.h"
+
+#include <ptrauth.h>
+
+namespace idroid::duo {
+bool return_keys_available();
+
+namespace {
+// Return the address only from an actual AUT operation. The preliminary MAC
+// comparison lets a faulting-PAC host report the error at the guest instruction
+// without taking a synchronous FPAC exception inside ikernel. The candidate
+// and recomputed PAC are private and are never written to the guest frame.
+template <ptrauth_key Key>
+bool authenticate(uint64_t lr, uint64_t modifier, uint64_t& target) {
+  void* signed_lr = reinterpret_cast<void*>(lr);
+  void* candidate = ptrauth_strip(signed_lr, Key);
+  void* expected = ptrauth_sign_unauthenticated(candidate, Key, modifier);
+  asm volatile("" : "+r"(expected));
+  if (expected != signed_lr) return false;
+  // Prevent folding the AUT into the matching PAC, or using the stripped input
+  // as the result. Both operations are needed on the calling thread's keys.
+  asm volatile("" : "+r"(signed_lr));
+  void* verified = __builtin_ptrauth_auth(signed_lr, Key, modifier);
+  // Keep the equality test opaque so the compiler cannot substitute the
+  // stripped candidate for the authenticated register on the success edge.
+  uint32_t matches;
+  asm volatile("cmp %1, %2\n\tcset %w0, eq"
+               : "=r"(matches) : "r"(verified), "r"(candidate) : "cc");
+  if (!matches) return false;
+  target = reinterpret_cast<uintptr_t>(verified);
+  return true;
+}
+}  // namespace
+
+ReturnResult step_qarma_return(uint32_t instruction, ReturnFrame& frame) {
+  bool key_b;
+  uint64_t second;
+  // Arm A64 RETAASPPC / RETABSPPC, immediate and register encodings.
+  if ((instruction & 0xffc0001fu) == 0x5500001fu) {
+    key_b = instruction & (1u << 21);
+    uint32_t imm16 = (instruction >> 5) & 0xffff;
+    second = frame.pc - (imm16 << 2);
+  } else if ((instruction & 0xfffffbe0u) == 0xd65f0be0u) {
+    // Rm=31 encodes RETAA/RETAB. The second modifier for those depends on
+    // guest PACM state, which this explicit-instruction frame cannot supply.
+    if ((instruction & 31) == 31) return ReturnResult::unsupported;
+    key_b = instruction & (1u << 10);
+    second = frame.x[instruction & 31];
+  } else {
+    return ReturnResult::other;
+  }
+  if (!frame.host_pac_context || frame.guarded_stack || frame.btype != 0 ||
+      (frame.pc & 3) || !vm::range_in_guest(frame.pc, 4) || !return_keys_available())
+    return ReturnResult::unsupported;
+
+  // The QARMA two-modifier layout is defined by Arm ComputePAC2QARMA. This
+  // backend only runs on the corresponding architected host algorithm.
+  uint64_t modifier = (uint64_t(static_cast<uint32_t>(second >> 5)) << 32) |
+                      static_cast<uint32_t>(frame.sp >> 4);
+  uint64_t target;
+  bool ok = key_b ? authenticate<ptrauth_key_asib>(frame.x[30], modifier, target)
+                  : authenticate<ptrauth_key_asia>(frame.x[30], modifier, target);
+  if (!ok) return ReturnResult::authentication_fault;
+  if ((target & 3) || !vm::range_in_guest(target, 4)) return ReturnResult::unsupported;
+  frame.pc = target;
+  return ReturnResult::returned;
+}
+}  // namespace idroid::duo
