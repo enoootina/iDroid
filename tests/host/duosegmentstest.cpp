@@ -3,6 +3,7 @@
 #include "../../kernel/codesign_parse.h"
 #include "../../kernel/vm.h"
 
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -109,6 +110,21 @@ int main() {
   busy=0;
   assert(stage_segments(cache,output,err) && mappings==2 && output.size()==2);
   assert(read_only_private(base) && read_only_private(base+page));
+  // The text mapping is already a private copy. Data reads must see exactly
+  // that immutable version even if another writer later modifies its file.
+  std::array<uint8_t, 4> expected{1, 2, 3, 4}, data = expected;
+  assert(read_staged_data(output, base + 0x10, data, err));
+  assert(memcmp(data.data(), bytes.data() + 0x10, data.size()) == 0);
+  bytes[0x10] ^= 0xff;
+  store_bytes(part.fd, bytes);
+  data = expected;
+  assert(read_staged_data(output, base + 0x10, data, err) && data[0] != bytes[0x10]);
+  // Refuse the adjacent writable mapping, crossing transfers and unmapped
+  // addresses. No failure can leave a partially read pointer.
+  for (uint64_t at : {base - 1, base + page - 2, base + page, base + limit, uint64_t(-1)}) {
+    data = expected;
+    assert(!read_staged_data(output, at, data, err) && data == expected);
+  }
   auto* content=reinterpret_cast<const uint8_t*>(base+page);
   assert(content[0]==42);
   bytes[page]=43;

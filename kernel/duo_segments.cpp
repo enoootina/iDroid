@@ -112,6 +112,27 @@ int load_segment(void* ctx, void** staged) {
 }
 }  // namespace
 
+const Segment* segment_containing(const std::vector<Segment>& staged, uint64_t address, size_t count) {
+  auto it = std::upper_bound(staged.begin(), staged.end(), address,
+      [](uint64_t at, const Segment& seg) { return at < seg.address; });
+  if (!count || it == staged.begin()) return nullptr;
+  const Segment& seg = *--it;
+  return within(address - seg.address, count, seg.size) ? &seg : nullptr;
+}
+
+bool read_staged_data(const std::vector<Segment>& staged, uint64_t address,
+                      std::span<uint8_t> out, std::string& error) {
+  const Segment* seg = segment_containing(staged, address, out.size());
+  if (!seg || !(seg->init_prot & PROT_READ) || (seg->max_prot & PROT_WRITE)) {
+    error = "bootstrap data read outside an immutable readable cache segment";
+    return false;
+  }
+  // stage_segments owns the entire host mapping and rebase_segments sealed
+  // it before dispatch. The guest cannot change these mappings during boot.
+  memcpy(out.data(), reinterpret_cast<const void*>(address), out.size());
+  return true;
+}
+
 bool stage_segments(const CacheSet& cache, std::vector<Segment>& staged, std::string& error) {
   if (!staged.empty()) { error = "Duo segments already staged"; return false; }
   std::vector<Segment> plan;

@@ -8,6 +8,20 @@ namespace idroid::duo {
 bool return_keys_available();
 
 namespace {
+bool guest_instruction_address(uint64_t address) {
+  return !(address & 3) && vm::range_in_guest(address, 4);
+}
+
+bool supported_context(const ReturnFrame& frame) {
+  return frame.host_pac_context && !frame.guarded_stack && frame.btype == 0 &&
+         guest_instruction_address(frame.pc) && return_keys_available();
+}
+
+// Arm ComputePAC2QARMA uses site[36:5] concatenated with SP[35:4].
+uint64_t qarma_modifier(uint64_t sp, uint64_t site) {
+  return (uint64_t(static_cast<uint32_t>(site >> 5)) << 32) | static_cast<uint32_t>(sp >> 4);
+}
+
 // Return the address only from an actual AUT operation. The preliminary MAC
 // comparison lets a faulting-PAC host report the error at the guest instruction
 // without taking a synchronous FPAC exception inside ikernel. The candidate
@@ -51,20 +65,31 @@ ReturnResult step_qarma_return(uint32_t instruction, ReturnFrame& frame) {
   } else {
     return ReturnResult::other;
   }
-  if (!frame.host_pac_context || frame.guarded_stack || frame.btype != 0 ||
-      (frame.pc & 3) || !vm::range_in_guest(frame.pc, 4) || !return_keys_available())
-    return ReturnResult::unsupported;
+  if (!supported_context(frame)) return ReturnResult::unsupported;
 
-  // The QARMA two-modifier layout is defined by Arm ComputePAC2QARMA. This
-  // backend only runs on the corresponding architected host algorithm.
-  uint64_t modifier = (uint64_t(static_cast<uint32_t>(second >> 5)) << 32) |
-                      static_cast<uint32_t>(frame.sp >> 4);
+  uint64_t modifier = qarma_modifier(frame.sp, second);
   uint64_t target;
   bool ok = key_b ? authenticate<ptrauth_key_asib>(frame.x[30], modifier, target)
                   : authenticate<ptrauth_key_asia>(frame.x[30], modifier, target);
   if (!ok) return ReturnResult::authentication_fault;
-  if ((target & 3) || !vm::range_in_guest(target, 4)) return ReturnResult::unsupported;
+  if (!guest_instruction_address(target)) return ReturnResult::unsupported;
   frame.pc = target;
   return ReturnResult::returned;
+}
+
+SignResult step_qarma_sign(uint32_t instruction, ReturnFrame& frame) {
+  constexpr uint32_t paciasppc = 0xdac1a3fe, pacibsppc = 0xdac1a7fe;
+  if (instruction != paciasppc && instruction != pacibsppc) return SignResult::other;
+  if (!guest_instruction_address(frame.x[30]) || !supported_context(frame))
+    return SignResult::unsupported;
+
+  void* lr = reinterpret_cast<void*>(frame.x[30]);
+  uint64_t modifier = qarma_modifier(frame.sp, frame.pc);
+  void* signed_lr = instruction == paciasppc
+      ? ptrauth_sign_unauthenticated(lr, ptrauth_key_asia, modifier)
+      : ptrauth_sign_unauthenticated(lr, ptrauth_key_asib, modifier);
+  frame.x[30] = reinterpret_cast<uintptr_t>(signed_lr);
+  frame.pc += 4;
+  return SignResult::signed_lr;
 }
 }  // namespace idroid::duo

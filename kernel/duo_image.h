@@ -28,12 +28,16 @@ class BootImage {
   // 0xff means no such thread state was established by this loader.
   uint8_t initial_btype() const { return initial_btype_; }
   bool fetch(uint64_t unslid_pc, uint32_t& word, std::string& error) const;
+  // Read within one immutable, readable segment. The destination is updated
+  // only after verification of every requested file-backed byte.
+  bool read_data(uint64_t unslid_address, std::span<uint8_t> out, std::string& error) const;
 
  private:
   struct Mapping {
     uint64_t address, size, offset, file_size;
-    bool executable;
+    bool executable, immutable_readable;
   };
+  const Mapping* mapping_at(uint64_t address) const;
   void clear();
   bool parse(uint32_t filetype, const SystemTrustCache& trust, std::string& error);
   int fd_ = -1;

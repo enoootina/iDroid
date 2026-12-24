@@ -63,8 +63,25 @@ bool sequential(uint32_t word, ReturnFrame& frame) {
   return true;
 }
 
-// Plain integer LDR/STR unsigned immediate. No register writeback or implicit
-// address translation. A failed transfer must leave the entire frame intact.
+bool transfer_data(void* context, AccessMemory memory, uint64_t address, size_t alignment,
+                   void* data, size_t count, bool write, std::string& error) {
+  static_assert(std::endian::native == std::endian::little);
+  if ((address & (alignment - 1)) || !vm::range_in_guest(address, count)) {
+    error = "unaligned or invalid data address " + hex(address);
+    return false;
+  }
+  if (!memory) {
+    error = "no guest data mapping for " + hex(address);
+    return false;
+  }
+  if (!memory(context, address, data, count, write, error)) {
+    error = std::string(write ? "write at " : "read at ") + hex(address) + ": " + error;
+    return false;
+  }
+  return true;
+}
+
+// Plain integer LDR/STR unsigned immediate.
 bool transfer_word(uint32_t word, ReturnFrame& frame, void* context, AccessMemory memory,
                    std::string& error) {
   const unsigned rn = (word >> 5) & 31;
@@ -76,23 +93,48 @@ bool transfer_word(uint32_t word, ReturnFrame& frame, void* context, AccessMemor
     error = "misaligned stack pointer or address overflow";
     return false;
   }
-  const uint64_t address = base + offset;
-  if ((address & (width - 1)) || !vm::range_in_guest(address, width)) {
-    error = "unaligned or invalid data address " + hex(address);
-    return false;
-  }
-  if (!memory) {
-    error = "no guest data mapping for " + hex(address);
-    return false;
-  }
   const bool write = !(word & (1u << 22));
-  static_assert(std::endian::native == std::endian::little);
   uint64_t value = write && rt != 31 ? frame.x[rt] : 0;
-  if (!memory(context, address, &value, width, write, error)) {
-    error = std::string(write ? "write at " : "read at ") + hex(address) + ": " + error;
+  if (!transfer_data(context, memory, base + offset, width, &value, width, write, error))
+    return false;
+  if (!write && rt != 31) frame.x[rt] = value;
+  frame.pc += 4;
+  return true;
+}
+
+// Integer STP/LDP with signed offset, pre-index or post-index. Transfer both
+// elements in a single callback so the mapping can validate the entire span.
+template <typename Element>
+bool transfer_pair(uint32_t word, ReturnFrame& frame, void* context, AccessMemory memory,
+                   std::string& error) {
+  const unsigned rt = word & 31, rn = (word >> 5) & 31, rt2 = (word >> 10) & 31;
+  const unsigned mode = (word >> 23) & 3;  // 1 post-index, 2 offset, 3 pre-index.
+  const bool writeback = mode != 2, load = word & (1u << 22);
+  if ((load && rt == rt2) || (writeback && rn != 31 && (rn == rt || rn == rt2))) {
+    error = "unsupported overlapping pair registers";
     return false;
   }
-  if (!write && rt != 31) frame.x[rt] = value;
+  uint64_t& base = rn == 31 ? frame.sp : frame.x[rn];
+  const int imm7 = (word >> 15) & 0x7f;
+  const int offset = ((imm7 ^ 64) - 64) * int(sizeof(Element));
+  uint64_t indexed;
+  if ((rn == 31 && (base & 15)) || __builtin_add_overflow(base, offset, &indexed)) {
+    error = "misaligned stack pointer or address overflow";
+    return false;
+  }
+  Element values[2]{};
+  if (!load) {
+    if (rt != 31) values[0] = static_cast<Element>(frame.x[rt]);
+    if (rt2 != 31) values[1] = static_cast<Element>(frame.x[rt2]);
+  }
+  const uint64_t address = mode == 1 ? base : indexed;
+  if (!transfer_data(context, memory, address, sizeof(Element), values, sizeof values, !load, error))
+    return false;
+  if (load) {
+    if (rt != 31) frame.x[rt] = values[0];
+    if (rt2 != 31) frame.x[rt2] = values[1];
+  }
+  if (writeback) base = indexed;
   frame.pc += 4;
   return true;
 }
@@ -119,6 +161,19 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
       std::string reason;
       if (!transfer_word(word, frame, context, memory, reason)) return stop(reason);
       advanced = true;
+    }
+    if (!advanced && (word & 0x7e000000u) == 0x28000000u && ((word >> 23) & 3) != 0) {
+      std::string reason;
+      auto transfer = (word >> 31) ? transfer_pair<uint64_t> : transfer_pair<uint32_t>;
+      if (!transfer(word, frame, context, memory, reason)) return stop(reason);
+      advanced = true;
+    }
+    if (!advanced) {
+      switch (step_qarma_sign(word, frame)) {
+        case SignResult::other: break;
+        case SignResult::unsupported: return stop("unsupported return-address signing context or address");
+        case SignResult::signed_lr: advanced = true; break;
+      }
     }
     if (advanced) {
       if (retired) retired(context, source_pc);

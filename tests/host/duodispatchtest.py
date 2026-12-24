@@ -160,6 +160,38 @@ stack_load: ldr x11, [x10, #8]
     brk #0
 stack_store: str x11, [x10, #8]
     brk #0
+.global pair_frame, pair_frame_end, pair_words, pair_words_end, pair_pop, pair_push
+pair_frame:
+    stp x29, x30, [sp, #-16]!
+    mov x11, sp
+    mov x29, xzr
+    mov x30, xzr
+    ldp x29, x30, [sp], #16
+pair_frame_end: brk #0
+pair_words:
+    stp w17, wzr, [x10, #-4]
+    ldp w20, w21, [x10, #-4]
+    ldp wzr, w22, [x10], #-8
+pair_words_end: brk #0
+pair_pop: ldp x0, x1, [x10], #16
+    brk #0
+pair_push: stp x0, x1, [x10, #-16]!
+    brk #0
+.global pair_nontemporal, pair_simd, pair_signed
+pair_nontemporal: stnp x0, x1, [sp]
+pair_simd: ldp d0, d1, [sp]
+pair_signed: ldpsw x0, x1, [sp]
+.global call_signed_frame, after_signed_call, signed_frame, signed_frame_return
+call_signed_frame:
+    bl signed_frame
+after_signed_call: brk #0
+signed_frame:
+.Lsign_frame:
+    pacibsppc
+    stp x29, x30, [sp, #-16]!
+    mov x30, xzr
+    ldp x29, x30, [sp], #16
+signed_frame_return: retabsppc .Lsign_frame
 program_end:
 """
 
@@ -200,6 +232,7 @@ class DispatchTest(unittest.TestCase):
         fixture.configure_pauth(cls.cpu)
         start = cls.symbol["begin"]
         cls.program = bytes(cls.cpu.mem_read(start, cls.symbol["program_end"] - start))
+        assert len(cls.program) <= 96 * 4
         cls.cpu.mem_write(cls.symbol["guest_words"], cls.program)
 
     def call(self, name, *args):
@@ -284,6 +317,30 @@ class DispatchTest(unittest.TestCase):
                     self.assertIn({"accepted": "unsupported instruction", "bad signature": "fault",
                                    "context": "unsupported authenticated", "nonexec": "not executable"}[case], error)
 
+    def test_signed_call_frame(self):
+        frame = self.frame("call_signed_frame")
+        frame[31] = fixture.GUEST_SP + 32
+        after = self.addr("after_signed_call")
+        signer = self.addr("signed_frame")
+        saved, error = self.run_guest(frame, access=1)
+        expected = frame.copy()
+        expected[30] = self.call("sign_ib", after, frame[31], signer)
+        expected[32] = after
+        self.assertEqual(saved, expected)
+        self.assertIn("0xd4200000", error)
+        self.assertEqual(self.retirements(),
+                         [frame[32], *range(signer, self.addr("signed_frame_return") + 4, 4)])
+        spilled = self.cpu.mem_read(self.symbol["initial_stack"] + 16, 16)
+        self.assertEqual(struct.unpack("<QQ", spilled), (frame[29], expected[30]))
+
+        # A signing instruction at an otherwise valid executable address must
+        # still stop before touching LR when the guest PAC context is unknown.
+        frame[32], frame[30], frame[35] = signer, after, False
+        saved, error = self.run_guest(frame, access=1)
+        self.assertEqual(saved, frame)
+        self.assertEqual(self.retirements(), [])
+        self.assertIn("signing context", error)
+
     def test_fail_closed(self):
         for label, btype, why in (("stop_hint", 0, "unsupported instruction"),
                                   ("ordinary_ret", 0, "unsupported authenticated"),
@@ -356,6 +413,93 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual(bytes(self.cpu.mem_read(self.symbol["initial_stack"], 64)), original)
                 self.assertEqual(bytes(self.cpu.mem_read(self.symbol["access_count"], 4)),
                                  struct.pack("<I", calls))
+
+    def test_pair_frame_save_restore(self):
+        frame = self.frame("pair_frame")
+        frame[31] += 48
+        frame[29], frame[30] = 0xffeeddcc44332211, 0x87654321a5a55a5a
+        original = bytearray(range(64))
+        stack = self.symbol["initial_stack"]
+        self.cpu.mem_write(stack, bytes(original))
+        saved, error = self.run_guest(frame, access=1)
+        expected = frame.copy()
+        expected[11], expected[32] = frame[31] - 16, self.addr("pair_frame_end")
+        self.assertEqual(saved, expected)
+        self.assertIn("0xd4200000", error)
+        struct.pack_into("<QQ", original, 32, frame[29], frame[30])
+        self.assertEqual(self.cpu.mem_read(stack, 64), original)
+        self.assertEqual(self.retirements(), list(range(frame[32], expected[32], 4)))
+        self.assertEqual(self.cpu.mem_read(self.symbol["access_count"], 4), struct.pack("<I", 2))
+
+    def test_pair_words_and_zero_register(self):
+        frame = self.frame("pair_words")
+        frame[10], frame[17] = fixture.GUEST_SP + 8, 0x11122233abcdef01
+        frame[20:23] = [0xffffffffffffffff] * 3
+        original = bytearray(range(64))
+        stack = self.symbol["initial_stack"]
+        self.cpu.mem_write(stack, bytes(original))
+        saved, error = self.run_guest(frame, access=1)
+        struct.pack_into("<II", original, 4, frame[17] & 0xffffffff, 0)
+        expected = frame.copy()
+        expected[10], expected[32] = fixture.GUEST_SP, self.addr("pair_words_end")
+        expected[20:23] = [0xabcdef01, 0, struct.unpack_from("<I", original, 12)[0]]
+        self.assertEqual(saved, expected)
+        self.assertIn("0xd4200000", error)
+        self.assertEqual(self.cpu.mem_read(stack, 64), original)
+        self.assertEqual(self.cpu.mem_read(self.symbol["access_count"], 4), struct.pack("<I", 3))
+
+    def test_pair_faults_are_transactional(self):
+        sp = fixture.GUEST_SP
+        for label, base, mode, reason, calls in (
+            ("pair_frame", sp + 24, 1, "misaligned stack", 0),
+            ("pair_push", 8, 1, "overflow", 0),
+            ("pair_pop", (1 << 64) - 8, 1, "overflow", 0),
+            ("pair_pop", sp + 4, 1, "unaligned", 0),
+            ("pair_pop", sp + 56, 1, "outside stack", 1),
+            ("pair_push", sp + 72, 1, "outside stack", 1),
+            ("pair_push", sp + 16, 2, "read only", 1),
+            ("pair_pop", sp, 0, "no guest data mapping", 0),
+        ):
+            with self.subTest(label=label, base=base, mode=mode):
+                original = bytes(range(64))
+                stack = self.symbol["initial_stack"]
+                self.cpu.mem_write(stack, original)
+                frame = self.frame(label)
+                frame[31 if label == "pair_frame" else 10] = base
+                saved, error = self.run_guest(frame, access=mode)
+                self.assertEqual(saved, frame)
+                self.assertIn(reason, error)
+                self.assertEqual(self.retirements(), [])
+                self.assertEqual(self.cpu.mem_read(stack, 64), original)
+                self.assertEqual(self.cpu.mem_read(self.symbol["access_count"], 4), struct.pack("<I", calls))
+
+    def test_pair_encoding_boundaries(self):
+        for label in ("pair_nontemporal", "pair_simd", "pair_signed"):
+            with self.subTest(label=label):
+                frame = self.frame(label)
+                saved, error = self.run_guest(frame, access=1)
+                self.assertEqual(saved, frame)
+                self.assertIn("unsupported instruction", error)
+                self.assertEqual(self.retirements(), [])
+                self.assertEqual(self.cpu.mem_read(self.symbol["access_count"], 4), bytes(4))
+        # Assemblers reject constrained-unpredictable operands. Change a single
+        # register field in an otherwise assembler-produced instruction.
+        for label, shift, reg in (("pair_pop", 5, 0), ("pair_push", 5, 1), ("pair_pop", 10, 0)):
+            with self.subTest(label=label, shift=shift):
+                offset = self.addr(label) - BASE
+                slot = self.symbol["guest_words"] + offset
+                original = self.program[offset:offset + 4]
+                word = (int.from_bytes(original, "little") & ~(31 << shift)) | (reg << shift)
+                self.cpu.mem_write(slot, struct.pack("<I", word))
+                try:
+                    frame = self.frame(label)
+                    saved, error = self.run_guest(frame, access=1)
+                    self.assertEqual(saved, frame)
+                    self.assertIn("overlapping pair registers", error)
+                    self.assertEqual(self.retirements(), [])
+                    self.assertEqual(self.cpu.mem_read(self.symbol["access_count"], 4), bytes(4))
+                finally:
+                    self.cpu.mem_write(slot, original)
 
 
 if __name__ == "__main__":

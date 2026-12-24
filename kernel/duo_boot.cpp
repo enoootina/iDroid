@@ -12,12 +12,12 @@
 #include "trap.h"
 #include "vm.h"
 
-#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <span>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -32,6 +32,7 @@ struct PlacedImage {
   uint64_t size() const { return image.end_address() - image.min_address(); }
   bool covers(uint64_t pc) const { return base && pc >= base && pc - base < size(); }
   uint64_t relocated(uint64_t address) const { return base + (address - image.min_address()); }
+  uint64_t unslid(uint64_t address) const { return image.min_address() + (address - base); }
 };
 
 struct BootSession {
@@ -63,20 +64,14 @@ bool fetch(void* cookie, uint64_t pc, uint32_t& word, std::string& error) {
   const auto& boot = *static_cast<const BootSession*>(cookie);
   for (const PlacedImage* file : {&boot.linker, &boot.program}) {
     if (file->covers(pc))
-      return file->image.fetch(file->image.min_address() + (pc - file->base), word, error);
+      return file->image.fetch(file->unslid(pc), word, error);
   }
-  const auto& maps = boot.mappings;
-  auto it = std::upper_bound(maps.begin(), maps.end(), pc,
-      [](uint64_t address, const Segment& seg) { return address < seg.address; });
-  if (it != maps.begin()) {
-    const Segment& seg = *--it;
-    uint64_t offset = pc - seg.address;
-    if (seg.init_prot == (PROT_READ | PROT_EXEC) && seg.size >= sizeof word &&
-        !(pc & 3) && offset <= seg.size - sizeof word && seg.part_index < boot.cache.parts.size()) {
-      const auto& part = boot.cache.parts[seg.part_index];
-      return part.pages.read(part.fd, seg.file_offset + offset,
-                             {reinterpret_cast<uint8_t*>(&word), sizeof word}, error);
-    }
+  const Segment* seg = segment_containing(boot.mappings, pc, sizeof word);
+  if (seg && seg->init_prot == (PROT_READ | PROT_EXEC) && !(pc & 3) &&
+      seg->part_index < boot.cache.parts.size()) {
+    const auto& part = boot.cache.parts[seg->part_index];
+    return part.pages.read(part.fd, seg->file_offset + (pc - seg->address),
+                           {reinterpret_cast<uint8_t*>(&word), sizeof word}, error);
   }
   error = "no verified executable file backing at guest address";
   return false;
@@ -103,20 +98,24 @@ void note_retired(void* cookie, uint64_t pc) {
   }
 }
 
-bool access_stack(void* cookie, uint64_t address, void* bytes, size_t count, bool write,
-                  std::string& error) {
+bool access_memory(void* cookie, uint64_t address, void* bytes, size_t count, bool write,
+                   std::string& error) {
   const auto& boot = *static_cast<const BootSession*>(cookie);
-  if (!count || address < boot.stack_lo || address >= boot.stack_hi || count > boot.stack_hi - address) {
-    error = "bootstrap data access outside the mapped main stack";
+  if (count && address >= boot.stack_lo && address < boot.stack_hi && count <= boot.stack_hi - address) {
+    // build_stack owns this untagged RW range throughout single-threaded bootstrap.
+    auto* slot = reinterpret_cast<void*>(address);
+    if (write) memcpy(slot, bytes, count);
+    else memcpy(bytes, slot, count);
+    return true;
+  }
+  if (write) {
+    error = "bootstrap data write outside the mapped main stack";
     return false;
   }
-  // build_stack owns this entire private RW range for the duration of this
-  // single-threaded bootstrap. Only untagged addresses in that new untagged
-  // mapping are accepted. The bootstrap cannot retag or remap it.
-  auto* slot = reinterpret_cast<void*>(address);
-  if (write) memcpy(slot, bytes, count);
-  else memcpy(bytes, slot, count);
-  return true;
+  std::span<uint8_t> out(static_cast<uint8_t*>(bytes), count);
+  for (const PlacedImage* file : {&boot.linker, &boot.program})
+    if (file->covers(address)) return file->image.read_data(file->unslid(address), out, error);
+  return read_staged_data(boot.mappings, address, out, error);
 }
 
 }  // namespace
@@ -217,7 +216,7 @@ int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& re
   // executable does not establish a guest GCS policy or PAC key/address format.
   frame.btype = session->linker.image.initial_btype();
   std::string error;
-  run_bootstrap(frame, session.get(), fetch, error, access_stack, note_retired);
+  run_bootstrap(frame, session.get(), fetch, error, access_memory, note_retired);
   fatal("Duo bootstrap stopped: %s", error.c_str());
 }
 }  // namespace idroid::duo

@@ -135,6 +135,65 @@ void test_thin(const SystemTrustCache& trust, uint32_t type) {
   assert(!changed.load(file.open_fd(), type, trust, err));
 }
 
+void test_data_reads(const SystemTrustCache& trust) {
+  Bytes bytes = thin(executable);
+  const uint64_t base = 0x100000000ull, data_address = base + 2 * page;
+  // Give the immutable data distinct bytes at its two ends and leave a VM gap
+  // before linkedit. Its file size and VM size end at different offsets.
+  put32(bytes, data + 56, 1);
+  put32(bytes, data + 60, 1);
+  put64(bytes, data + 48, 12);
+  put64(bytes, data + 32, page / 2);
+  for (size_t i = 0; i < 12; ++i) bytes[page + i] = 0x80 + i;
+  fixture_cdhash = seal(bytes);
+  File file(bytes);
+  BootImage image;
+  std::string err;
+  assert(image.load(file.open_fd(), executable, trust, err));
+  std::array<uint8_t, 8> out;
+  assert(image.read_data(image.header_address(), out, err));
+  assert(memcmp(out.data(), bytes.data(), out.size()) == 0);
+  assert(image.read_data(data_address, out, err));
+  assert(memcmp(out.data(), bytes.data() + page, out.size()) == 0);
+  assert(image.read_data(data_address + 8, out, err));
+  assert((out == std::array<uint8_t, 8>{0x88, 0x89, 0x8a, 0x8b, 0, 0, 0, 0}));
+  assert(image.read_data(data_address + 12, out, err));
+  assert((out == std::array<uint8_t, 8>{}));
+  uint32_t word;
+  assert(!image.fetch(data_address, word, err));
+
+  auto denied = [&](uint64_t address) {
+    out.fill(0xa5);
+    const auto previous = out;
+    assert(!image.read_data(address, out, err));
+    assert(out == previous);
+  };
+  denied(base - 1);                     // Outside the first segment.
+  denied(data_address - 4);             // Spans two segments.
+  denied(data_address + page / 2 - 4);  // Reaches into a gap.
+  denied(data_address + page / 2);      // Entirely within the gap.
+  denied(base + 3 * page);              // Signature outside the signed prefix.
+  denied(UINT64_MAX - 3);
+
+  // A file change after opening invalidates a read that also asks for zero-fill.
+  bytes[page + 10] ^= 1;
+  assert(pwrite(file.fd, &bytes[page + 10], 1, page + 10) == 1);
+  denied(data_address + 8);
+
+  auto deny_protection = [&](uint32_t maximum, uint32_t initial) {
+    put32(bytes, data + 56, maximum);
+    put32(bytes, data + 60, initial);
+    fixture_cdhash = seal(bytes);
+    File other(bytes);
+    assert(image.load(other.open_fd(), executable, trust, err));
+    denied(data_address);
+    denied(data_address + 12);
+  };
+  deny_protection(1, 0);  // Lacks current read permission.
+  deny_protection(3, 3);  // Writes require private guest storage.
+  deny_protection(3, 1);  // May become writable.
+}
+
 void test_invalid_layout(const SystemTrustCache& trust) {
   auto rejects = [&](Bytes bytes) {
     fixture_cdhash = seal(bytes);
@@ -177,6 +236,9 @@ void test_fat(const SystemTrustCache& trust) {
   assert(image.load(file.open_fd(), dylinker, trust, err));
   uint32_t word;
   assert(image.fetch(code_off, word, err) && word == code_word);
+  std::array<uint8_t, 4> selected_subtype{};
+  assert(image.read_data(8, selected_subtype, err));
+  assert(memcmp(selected_subtype.data(), x1.data() + 8, selected_subtype.size()) == 0);
   // Both slices remain disjoint. The outer x1 subtype no longer agrees
   // with the ABI capability bits of the authenticated inner header.
   be32(fat, 28 + 4, 12);
@@ -200,6 +262,7 @@ int main() {
   const SystemTrustCache trust;
   test_thin(trust, dylinker);
   test_thin(trust, executable);
+  test_data_reads(trust);
   test_invalid_layout(trust);
   test_fat(trust);
 }

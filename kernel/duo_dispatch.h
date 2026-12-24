@@ -11,7 +11,7 @@ namespace idroid::duo {
 // Fetch one instruction from a verified executable guest mapping. The caller
 // can report cancellation here, including when a guest branches to itself.
 using FetchInstruction = bool (*)(void*, uint64_t pc, uint32_t& word, std::string& error);
-// Transfer one complete naturally aligned little-endian word. The caller must
+// Transfer one little-endian integer or a pair aligned to its element size. The caller must
 // preflight every byte against its permitted guest data mapping, including
 // access mode and any applicable tag checks. A rejected write changes no data.
 using AccessMemory = bool (*)(void*, uint64_t address, void* bytes, size_t count, bool write,

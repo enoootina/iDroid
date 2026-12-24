@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -23,5 +24,11 @@ bool stage_segments(const CacheSet& cache, std::vector<Segment>& staged, std::st
 // Rebase v5 data pages before granting execute permission to any segment.
 // The caller releases all staged mappings on failure.
 bool rebase_segments(const CacheSet& cache, const std::vector<Segment>& staged, std::string& error);
+
+// The sorted, nonoverlapping ranges returned by stage_segments().
+const Segment* segment_containing(const std::vector<Segment>& staged, uint64_t address, size_t count);
+// Read the sealed in-memory copy, which includes any verified fixups.
+bool read_staged_data(const std::vector<Segment>& staged, uint64_t address,
+                      std::span<uint8_t> out, std::string& error);
 
 }  // namespace idroid::duo

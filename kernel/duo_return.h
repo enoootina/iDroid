@@ -24,4 +24,10 @@ enum class ReturnResult : uint32_t { other, unsupported, authentication_fault, r
 // different page. This API never branches into host memory or edits a sigframe.
 ReturnResult step_qarma_return(uint32_t instruction, ReturnFrame& frame);
 
+enum class SignResult : uint32_t { other, unsupported, signed_lr };
+
+// The caller must have execute-fetched this word at frame.pc from guest memory.
+// Only 'signed_lr' updates X30 and advances PC to the following instruction.
+SignResult step_qarma_sign(uint32_t instruction, ReturnFrame& frame);
+
 }  // namespace idroid::duo

@@ -218,7 +218,8 @@ bool BootImage::parse(uint32_t filetype, const SystemTrustCache& trust, std::str
         have_header = true;
         header_ = address;
       }
-      mappings_.push_back({address, vmsize, offset, filesize, executable});
+      const bool immutable_readable = (initial & kRead) && !(maximum & kWrite);
+      mappings_.push_back({address, vmsize, offset, filesize, executable, immutable_readable});
     }
   }
   if (!have_header || mappings_.empty() || (filetype == kDylinker && !have_thread))
@@ -253,19 +254,44 @@ bool BootImage::parse(uint32_t filetype, const SystemTrustCache& trust, std::str
   return true;
 }
 
+const BootImage::Mapping* BootImage::mapping_at(uint64_t address) const {
+  auto it = std::upper_bound(mappings_.begin(), mappings_.end(), address,
+      [](uint64_t value, const Mapping& m) { return value < m.address; });
+  if (it == mappings_.begin()) return nullptr;
+  const Mapping& m = *--it;
+  return address - m.address < m.size ? &m : nullptr;
+}
+
 bool BootImage::fetch(uint64_t pc, uint32_t& word, std::string& error) const {
   word = 0;
   if (fd_ < 0 || (pc & 3)) return reject(error, "invalid or unaligned Duo instruction fetch");
-  auto it = std::upper_bound(mappings_.begin(), mappings_.end(), pc,
-      [](uint64_t address, const Mapping& m) { return address < m.address; });
-  if (it == mappings_.begin()) return reject(error, "Duo instruction outside executable image");
-  const Mapping& m = *--it;
-  const uint64_t offset = pc - m.address;
-  if (!m.executable || !within(offset, 4, m.file_size))
+  const Mapping* m = mapping_at(pc);
+  if (!m) return reject(error, "Duo instruction outside executable image");
+  const uint64_t offset = pc - m->address;
+  if (!m->executable || !within(offset, 4, m->file_size))
     return reject(error, "Duo instruction outside file-backed executable bytes");
   std::array<uint8_t, 4> bytes{};
-  if (!pages_.read(fd_, m.offset + offset, bytes, error)) return false;
+  if (!pages_.read(fd_, m->offset + offset, bytes, error)) return false;
   word = le32(bytes.data());
+  return true;
+}
+
+bool BootImage::read_data(uint64_t address, std::span<uint8_t> out, std::string& error) const {
+  const Mapping* m = mapping_at(address);
+  if (!m || out.empty() || !within(address - m->address, out.size(), m->size))
+    return reject(error, "Duo data read outside a mapped image segment");
+  if (!m->immutable_readable)
+    return reject(error, "Duo data read requires an immutable readable segment");
+
+  const uint64_t offset = address - m->address;
+  const size_t from_file = offset < m->file_size
+      ? std::min<uint64_t>(out.size(), m->file_size - offset) : 0;
+  if (from_file) {
+    std::vector<uint8_t> bytes(from_file);
+    if (!pages_.read(fd_, m->offset + offset, bytes, error)) return false;
+    memcpy(out.data(), bytes.data(), bytes.size());
+  }
+  std::fill(out.begin() + from_file, out.end(), 0);
   return true;
 }
 }  // namespace idroid::duo

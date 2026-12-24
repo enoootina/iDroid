@@ -25,6 +25,7 @@ HOST_SP = DATA + 0x4000
 TARGET = 0x1800101a8
 GUEST_SP = 0x16bdec9a0
 OTHER, UNSUPPORTED, AUTHENTICATION_FAULT, RETURNED = range(4)
+SIGNED_LR = 2  # SignResult::signed_lr
 
 WRAPPER = """
 #include "duo_return.h"
@@ -42,6 +43,9 @@ static_assert(sizeof(ReturnFrame) == 272 && offsetof(ReturnFrame, x) == 0 &&
 extern "C" uint32_t duo_test_step(uint32_t insn, ReturnFrame *frame) {
     return static_cast<uint32_t>(step_qarma_return(insn, *frame));
 }
+extern "C" uint32_t duo_test_sign(uint32_t insn, ReturnFrame *frame) {
+    return static_cast<uint32_t>(step_qarma_sign(insn, *frame));
+}
 """
 
 # The signer takes the two guest modifiers separately. Arm's ComputePAC2QARMA
@@ -52,6 +56,7 @@ ASSEMBLY = """
 .text
 .global sign_ia, sign_ib, sign_site, imm_a, imm_b, reg_a, reg_b, unknown
 .global imm_zero, max_site, imm_max, ordinary_a, ordinary_b, continuation
+.global pac_a, pac_b, plain_pac_a, plain_pac_b
 sign_ia:
     ubfx x1, x1, #4, #32
     ubfx x2, x2, #5, #32
@@ -64,6 +69,12 @@ sign_ib:
     orr x1, x1, x2, lsl #32
     pacib x0, x1
     ret
+.p2align 5
+pac_a: paciasppc
+.p2align 5
+pac_b: pacibsppc
+plain_pac_a: paciasp
+plain_pac_b: pacibsp
 .p2align 5
 sign_site:
 .Lsign_site:
@@ -155,14 +166,62 @@ class DuoReturnTest(unittest.TestCase):
         self.assertEqual(self.cpu.reg_read(UC_ARM64_REG_PC), STOP, symbol)
         return self.cpu.reg_read(UC_ARM64_REG_X0)
 
-    def check_step(self, label, frame, expected, new_pc=None):
+    def check_step(self, label, frame, expected, new_pc=None, *, new_lr=None, signer=False):
         instruction = int.from_bytes(self.cpu.mem_read(self.symbol[label], 4), "little")
         self.cpu.mem_write(DATA, FRAME.pack(*frame))
-        self.assertEqual(self.call("duo_test_step", instruction, DATA), expected)
+        function = "duo_test_sign" if signer else "duo_test_step"
+        self.assertEqual(self.call(function, instruction, DATA), expected)
         after = list(frame)
         if new_pc is not None:
             after[32] = new_pc
+        if new_lr is not None:
+            after[30] = new_lr
         self.assertEqual(bytes(self.cpu.mem_read(DATA, FRAME.size)), FRAME.pack(*after))
+
+    def test_signing_and_matching_return(self):
+        for label, fixture_key, ret, source_reg, wrong_ret, wrong_reg in (
+            ("pac_a", "sign_ia", "reg_a", 17, "reg_b", 15),
+            ("pac_b", "sign_ib", "reg_b", 15, "reg_a", 17),
+        ):
+            with self.subTest(op=label):
+                pc = self.symbol[label] + 0x1560000000
+                frame = [0x1000 + 16 * i for i in range(31)] + [GUEST_SP, pc, False, 0, True]
+                frame[30] = TARGET
+                reference = self.call(fixture_key, TARGET, GUEST_SP, pc)
+                self.assertNotEqual(reference, TARGET)
+                self.check_step(label, frame, SIGNED_LR, pc + 4, new_lr=reference, signer=True)
+                signed = list(FRAME.unpack(bytes(self.cpu.mem_read(DATA, FRAME.size))))
+                signed[source_reg] = pc
+                signed[wrong_reg] = pc
+                self.check_step(ret, signed, RETURNED, TARGET)
+                self.check_step(wrong_ret, signed, AUTHENTICATION_FAULT)
+                for field, bit in ((source_reg, 0x200), (31, 0x400), (30, 0x4000)):
+                    changed = signed.copy()
+                    changed[field] ^= bit
+                    self.check_step(ret, changed, AUTHENTICATION_FAULT)
+
+    def test_signing_guards(self):
+        for label in ("pac_a", "pac_b"):
+            pc = self.symbol[label] + 0x1560000000
+            frame = [0] * 31 + [GUEST_SP, pc, False, 0, True]
+            frame[30] = TARGET
+            for field, value in (
+                (30, 0xfffffffc), (30, 0x1800000000), (30, TARGET + 2),
+                (30, TARGET | (1 << 60)), (32, pc + 1), (32, 0xfffffffc),
+                (33, True), (34, 1), (34, 2), (34, 3), (34, 0xff), (35, False),
+            ):
+                with self.subTest(op=label, field=field, value=value):
+                    changed = frame.copy()
+                    changed[field] = value
+                    self.check_step(label, changed, UNSUPPORTED, signer=True)
+            self.cpu.mem_write(self.symbol["test_keys_enabled"], b"\x00")
+            try:
+                self.check_step(label, frame, UNSUPPORTED, signer=True)
+            finally:
+                self.cpu.mem_write(self.symbol["test_keys_enabled"], b"\x01")
+        for label in ("plain_pac_a", "plain_pac_b", "reg_a", "reg_b", "unknown"):
+            with self.subTest(op=label):
+                self.check_step(label, frame, OTHER, signer=True)
 
     def test_return_encodings(self):
         for label, key, site_reg in (
