@@ -1,4 +1,5 @@
-name: Appstorrent WebKitGTK control
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Appstorrent WebKit control
 on:
   push:
     branches: [codex/orbit-145-webkit-control]
@@ -8,59 +9,35 @@ jobs:
   webkit:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
+    container: mcr.microsoft.com/playwright/python:v1.56.1-noble
     steps:
-      - name: Load the catalogue and operate the carousel and page
-        env:
-          DISPLAY: ':90'
+      - name: Install the matching browser driver
+        run: python -m pip install --disable-pip-version-check --timeout 15 --retries 1 'playwright==1.56.1'
+      - name: Check page loading, carousel input and scrolling
         run: |
-          sudo apt-get -qq update
-          sudo apt-get -qq install webkit2gtk-driver xvfb
-          curl -L --connect-timeout 8 --max-time 25 -sS -o /tmp/catalog.html -w 'Catalogue HTTP %{http_code}, first byte %{time_starttransfer}, total %{time_total}\n' https://appstorrent.ru/ || true
-          Xvfb :90 -screen 0 1280x900x24 >/tmp/display.log 2>&1 &
-          WebKitWebDriver --port=4444 >/tmp/driver.log 2>&1 &
-          python3 - <<'PY'
-          import json, time, urllib.request
-          def call(path, body=None, method=None):
-              req = urllib.request.Request('http://127.0.0.1:4444' + path,
-                  data=json.dumps(body).encode() if body is not None else None,
-                  headers={'Content-Type':'application/json'}, method=method)
-              with urllib.request.urlopen(req, timeout=50) as reply:
-                  return json.load(reply)['value']
-          for _ in range(25):
-              try:
-                  call('/status')
-                  break
-              except OSError:
-                  time.sleep(1)
-          caps = {'browserName':'MiniBrowser','pageLoadStrategy':'none'}
-          session = call('/session', {'capabilities':{'alwaysMatch':caps}})
-          sid = '/session/' + session['sessionId']
-          def js(expr):
-              return call(sid + '/execute/sync', {'script':expr,'args':[]})
-          try:
-              call(sid+'/url', {'url':'data:text/html,<title>Orbit-control</title>'})
-              for _ in range(20):
-                  if js('return document.title')=='Orbit-control': break
-                  time.sleep(.25)
-              assert js('return document.title')=='Orbit-control'
-              print('Local control passed',flush=True)
-              call(sid+'/url', {'url':'https://appstorrent.ru/'})
-              print('Title:',js('return document.title'))
-              def slide():
-                  return js("return document.querySelector('.swiper-slide-active')?.textContent?.trim().slice(0,100) || ''")
-              deadline=time.monotonic()+90
-              while not slide() and time.monotonic()<deadline: time.sleep(1)
-              before=slide()
-              print('Document state:', js('return [location.hostname,document.readyState,document.title,document.images.length,performance.getEntriesByType("resource").length]'),flush=True)
-              assert before, 'carousel missing'
-              assert js("const b=document.querySelector('.controls-big .swiper-button-next'); if(b)b.click(); return !!b")
-              deadline=time.monotonic()+5
-              while slide()==before and time.monotonic()<deadline: time.sleep(.2)
-              assert slide()!=before, 'carousel did not advance'
-              js('window.scrollTo(0,750)')
-              time.sleep(1)
-              assert js('return window.scrollY')>100, 'scroll did not advance'
-              print('Carousel and scroll responded in WebKitGTK', session['capabilities']['browserVersion'])
-          finally:
-              call(sid,method='DELETE')
+          python -u - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser = p.webkit.launch()
+              page = browser.new_page(viewport={"width": 1280, "height": 900})
+              page.set_default_timeout(12000)
+              page.set_content("<button>control</button>")
+              page.get_by_role("button").click()
+              print("Local click passed. WebKit", browser.version)
+              response = page.goto("https://appstorrent.ru/", wait_until="commit", timeout=25000)
+              print("HTTP", response.status, page.url)
+              assert response.ok
+              page.wait_for_load_state("domcontentloaded", timeout=30000)
+              print("Document ready:", page.title())
+              slide = page.locator(".swiper-slide-active").first
+              slide.wait_for(state="visible")
+              before = slide.inner_text()
+              page.locator(".controls-big .swiper-button-next").first.click()
+              page.wait_for_function("before => document.querySelector('.swiper-slide-active')?.innerText !== before", arg=before)
+              print("Carousel advanced after click")
+              page.mouse.move(640, 800)
+              page.mouse.wheel(0, 750)
+              page.wait_for_function("window.scrollY > 100")
+              print("Page scrolled:", page.evaluate("window.scrollY"))
+              browser.close()
           PY
