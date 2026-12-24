@@ -7,13 +7,14 @@ permissions:
   contents: read
 jobs:
   webkit:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
       - name: Install the matching browser driver
         run: |
           python3 -m venv "$RUNNER_TEMP/webkit"
           "$RUNNER_TEMP/webkit/bin/pip" install --disable-pip-version-check --timeout 20 --retries 2 playwright
+          timeout 150 "$RUNNER_TEMP/webkit/bin/python" -m playwright install-deps webkit
           "$RUNNER_TEMP/webkit/bin/python" -m playwright install webkit
           echo "$RUNNER_TEMP/webkit/bin" >> "$GITHUB_PATH"
       - name: Check page loading, carousel input and scrolling
