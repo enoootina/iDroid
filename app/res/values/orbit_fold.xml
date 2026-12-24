@@ -5,7 +5,7 @@
     <string name="orbit_fold_restart">The running Mac has no display mode that fills this screen. Save open documents before restarting macOS to apply the new resolution.</string>
     <string name="orbit_duo_check">iPhone Duo · display test</string>
     <string name="orbit_duo_detail">Processor and fold display test</string>
-    <string name="duo_profile_detail">Test both displays on Android</string>
+    <string name="duo_profile_detail">iOS 27.2.1 · firmware and display test</string>
     <string name="duo_help">Fold and unfold the phone. iOS is not running in this test.</string>
     <string name="duo_outer">Outer display</string>
     <string name="duo_inner">Inner display</string>
@@ -30,4 +30,14 @@
     <string name="duo_root_timeout">The root session timed out. Reconnect to retry.</string>
     <string name="duo_root_reading">Samsung hinge angle: %1$.1f°\nLast event: %2$.1f s ago</string>
     <string name="duo_root_source">Samsung via root</string>
+    <string name="duofw_detail">iOS 27.2.1 · 24B91034 · 13.45 GB. Duo boot is unavailable in this build.</string>
+    <string name="duofw_download">Download Duo firmware</string>
+    <string name="duofw_error">Download error · %1$s</string>
+    <string name="duofw_clear">Remove download</string>
+    <string name="duofw_checking">Checking SHA-256…</string>
+    <string name="duofw_complete">Duo firmware downloaded and SHA-256 verified. Duo boot is unavailable in this build.</string>
+    <string name="duofw_invalid">File unreadable or checksum mismatch.</string>
+    <string name="duofw_downloading">Downloading · %1$.1f%%</string>
+    <string name="duofw_waiting">Waiting to download · %1$.1f%%</string>
+    <string name="duofw_refresh">Refresh</string>
 </resources>

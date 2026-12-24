@@ -12,6 +12,8 @@ import java.io.*;
 import java.util.concurrent.TimeUnit;
 
 public class DuoCheckActivity extends Activity {
+    private DuoFirmware firmware;
+
     private String register(int n) {
         File file = new File(getApplicationInfo().nativeLibraryDir, "libisar"+n+".so");
         try {
@@ -143,6 +145,7 @@ public class DuoCheckActivity extends Activity {
         setContentView(scroll);
         line(layout, 22).setText("iPhone Duo · iPhone19,4");
         line(layout, 16).setText(R.string.duo_help);
+        firmware = new DuoFirmware(this, layout);
         panel = line(layout, 24);
         rootValue = line(layout, 21);
         rootButton = new android.widget.Button(this);
@@ -206,11 +209,13 @@ public class DuoCheckActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        firmware.resume();
         if (displays != null) displays.registerDisplayListener(listener, null);
         hinge.start();
         refresh();
     }
     @Override protected void onPause() {
+        firmware.pause();
         ui.removeCallbacks(render);
         refreshPending = false;
         hinge.stop();

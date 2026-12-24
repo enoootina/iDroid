@@ -3,9 +3,9 @@
 <resources>
     <string name="orbit_fold_title">Разрешение macOS %1$s</string>
     <string name="orbit_fold_restart">В текущем сеансе macOS не удалось включить разрешение на весь экран. Сохраните открытые документы. Для применения нового разрешения потребуется перезапуск macOS.</string>
-    <string name="orbit_duo_check">iPhone Duo · проверка экранов</string>
+    <string name="orbit_duo_check">iPhone Duo · прошивка и экраны</string>
     <string name="orbit_duo_detail">Проверить процессор и переключение экранов</string>
-    <string name="duo_profile_detail">Проверка двух экранов на Android</string>
+    <string name="duo_profile_detail">iOS 27.2.1 · загрузка прошивки и проверка экранов</string>
     <string name="duo_help">Сложите и раскройте телефон. В этом тесте iOS не запущена.</string>
     <string name="duo_outer">Внешний экран</string>
     <string name="duo_inner">Внутренний экран</string>
@@ -30,4 +30,14 @@
     <string name="duo_root_timeout">Сеанс root не отвечает. Повторите подключение.</string>
     <string name="duo_root_reading">Угол шарнира Samsung: %1$.1f°\nПоследнее событие: %2$.1f с назад</string>
     <string name="duo_root_source">Samsung через root</string>
+    <string name="duofw_detail">iOS 27.2.1 · 24B91034 · 13,45 ГБ. Запуск Duo в этой сборке пока недоступен.</string>
+    <string name="duofw_download">Скачать прошивку Duo</string>
+    <string name="duofw_error">Ошибка загрузки · %1$s</string>
+    <string name="duofw_clear">Удалить загрузку</string>
+    <string name="duofw_checking">Проверка SHA-256…</string>
+    <string name="duofw_complete">Прошивка Duo скачана, SHA-256 совпадает. Запуск Duo в этой сборке пока недоступен.</string>
+    <string name="duofw_invalid">Файл недоступен или контрольная сумма не совпадает.</string>
+    <string name="duofw_downloading">Загружено · %1$.1f%%</string>
+    <string name="duofw_waiting">Ожидание загрузки · %1$.1f%%</string>
+    <string name="duofw_refresh">Обновить</string>
 </resources>
