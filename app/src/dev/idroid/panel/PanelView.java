@@ -522,7 +522,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         super.onLayout(changed, left, top, right, bottom);
         // Display callbacks can precede traversal. A posted retry may still see the old
         // bounds, and a locked or split-screen window need never match display parity.
-        if (changed && !watch && !mac) syncRotation();
+        if (changed && mac && right > left && bottom > top) {
+            boolean local;
+            synchronized (lock) { local = externalHolder == null; }
+            if (local) {
+                cancelTouches();
+                layoutScreen(right - left, bottom - top);
+                draw();
+            }
+        } else if (changed && !watch && !mac) syncRotation();
         if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(right - left, bottom - top);
     }
 
@@ -669,7 +677,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (hasExternal) trackpadDrawn = false;
         }
         if (!hasExternal) {
-            if (!watch && !mac && getWidth() > 0 && getHeight() > 0) layoutScreen(getWidth(), getHeight());
+            if (!watch && getWidth() > 0 && getHeight() > 0) layoutScreen(getWidth(), getHeight());
             else layoutScreen(width, height);
         }
         draw();
@@ -677,7 +685,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // A failed or stale clear gets one more chance even without CPU frames.
         boolean retry;
         synchronized (lock) {
-            retry = !watch && !mac && !surfaceCleared && frame == null && !failed && splashStart == 0;
+            retry = !watch && !surfaceCleared && frame == null && !failed && splashStart == 0;
         }
         if (retry) postOnAnimation(this::draw);
     }
@@ -987,7 +995,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // can have opposite aspect ratios. Keep screen in view pixels for
             // touches and zoom, and map both edges into the layer's parent.
             float sx = 1, sy = 1;
-            if (!watch && !mac && externalHolder == null) {
+            if (!watch && externalHolder == null) {
                 sx = PhoneDisplay.surfaceScale(layoutWidth, surfaceWidth);
                 sy = PhoneDisplay.surfaceScale(layoutHeight, surfaceHeight);
             }
@@ -1057,7 +1065,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         synchronized (lock) {
                             c.drawColor(Color.BLACK);
                             c.save();
-                            if (!watch && !mac && (layoutWidth != c.getWidth() || layoutHeight != c.getHeight()))
+                            if (!watch && (!mac || externalHolder == null) && (layoutWidth != c.getWidth() || layoutHeight != c.getHeight()))
                                 c.scale(PhoneDisplay.surfaceScale(layoutWidth, c.getWidth()),
                                         PhoneDisplay.surfaceScale(layoutHeight, c.getHeight()));
                             boolean turned = canPose();  // under the GPU's layer the panel lies flat
@@ -1116,7 +1124,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             cleared = false;
                         }
                         synchronized (lock) {
-                            surfaceCleared = cleared && (watch || mac || externalHolder != null
+                            surfaceCleared = cleared && (watch || externalHolder != null
                                     || (width == surfaceWidth && height == surfaceHeight));
                         }
                     }

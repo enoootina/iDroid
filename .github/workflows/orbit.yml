@@ -2,7 +2,7 @@
 name: Orbit compatibility
 on:
   push:
-    branches: [orbit-account, codex/orbit-macos-desktop-141, codex/orbit-macos-desktop-145, codex/orbit-ios-account-146]
+    branches: [orbit-account, codex/orbit-macos-desktop-141, codex/orbit-macos-desktop-145, codex/orbit-ios-account-146, codex/orbit-macos-fold-147]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,7 +10,7 @@ permissions:
 jobs:
   mac-input:
     if: github.ref_name != 'codex/orbit-macos-desktop-145' && github.ref_name != 'codex/orbit-ios-account-146'
-    runs-on: macos-15-intel
+    runs-on: ${{ github.ref_name == 'codex/orbit-macos-fold-147' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7

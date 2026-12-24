@@ -64,6 +64,7 @@ public final class MainActivity extends Activity {
     private float lastRefreshModeHz;
     private float lastRefreshLiveHz;
     private boolean lastRefreshCapped;
+    private MacFoldDisplay macFoldDisplay;
     private int lastDisplayRotationState = -1;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
@@ -73,6 +74,7 @@ public final class MainActivity extends Activity {
             android.view.Display d = currentDisplay();
             if (d != null && d.getDisplayId() != displayId) return;
             syncDisplayRefreshRate(d);
+            observeMacDisplay();
             if (!mac && !watch) {
                 int state = displayRotationState(d);
                 if (state == -1 || state != lastDisplayRotationState) {
@@ -234,6 +236,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onExternalDisplayChanged(boolean available, boolean active, String label) {
                 if (macControls != null) macControls.setExternalDisplay(available, active, label);
+                observeMacDisplay();
                 syncDisplayRefreshRate();
             }
 
@@ -313,6 +316,12 @@ public final class MainActivity extends Activity {
         return controls;
     }
 
+    private void observeMacDisplay() {
+        if (!mac || !resumed || isInPictureInPictureMode()) return;
+        if (macFoldDisplay == null) macFoldDisplay = new MacFoldDisplay(this);
+        macFoldDisplay.observe(currentDisplay());
+    }
+
     private void syncGuestDisplay() {
         if (tv && external != null) external.onActivityDisplayChanged();
         if (!mac) return;
@@ -322,6 +331,7 @@ public final class MainActivity extends Activity {
                 ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         if (external != null) external.onActivityDisplayChanged();
+        observeMacDisplay();
     }
 
     private void rebuildMacControls() {
@@ -1567,6 +1577,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (macFoldDisplay != null) macFoldDisplay.pause();
         bluetooth.stop();
         if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();

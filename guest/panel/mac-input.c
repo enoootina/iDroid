@@ -4,6 +4,7 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include "mac-display-fit.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -249,6 +250,34 @@ static bool select_ime_layout(char command) {
   return ok;
 }
 
+// Request a supported desktop mode for the active built-in Android display.
+// Keep the current mode on ties, preserving the user's HiDPI choice.
+static void fit_desktop(int fd) {
+  uint8_t bytes[4];
+  struct timeval timeout = {.tv_sec = 1};
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+      recv(fd, bytes, sizeof(bytes), MSG_WAITALL) != sizeof(bytes)) return;
+  unsigned w = (bytes[0] << 8) | bytes[1], h = (bytes[2] << 8) | bytes[3];
+  if (!w || !h) return;
+  CGDirectDisplayID display = CGMainDisplayID();
+  CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+  CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
+  if (current && modes) {
+    CGDisplayModeRef best = current;
+    double score = mac_mode_error(CGDisplayModeGetWidth(current), CGDisplayModeGetHeight(current), w, h);
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
+      CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+      if (!CGDisplayModeIsUsableForDesktopGUI(m)) continue;
+      double error = mac_mode_error(CGDisplayModeGetWidth(m), CGDisplayModeGetHeight(m), w, h);
+      if (error + 1e-8 < score) { best = m; score = error; }
+    }
+    if (best == current || CGDisplaySetDisplayMode(display, best, NULL) == kCGErrorSuccess)
+      (void)write(fd, "D", 1);
+  }
+  if (modes) CFRelease(modes);
+  if (current) CGDisplayModeRelease(current);
+}
+
 static void request(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) {
   if (ref == client) {
     finish();  // EOF (including an app crash) ends the input session.
@@ -266,6 +295,7 @@ static void request(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) {
     }
     if ((byte == 'E' || byte == 'R') && select_ime_layout(byte)) (void)write(fd, &byte, 1);
     if (byte == 'M') menu_bar(fd);
+    if (byte == 'D') fit_desktop(fd);
     if (byte == 'G' || byte == 'P') clipboard(fd, byte == 'G');
   }
   CFFileDescriptorInvalidate(ref);
