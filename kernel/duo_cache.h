@@ -11,6 +11,7 @@ inline constexpr char cache_name[] = "dyld_shared_cache_arm64e_x1";
 
 struct CachePart {
   int fd = -1;
+  std::string name;
   std::array<uint8_t, 16> uuid{};
   uint64_t signature_offset = 0;
   uint64_t signature_size = 0;

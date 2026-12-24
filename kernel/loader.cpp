@@ -2,6 +2,7 @@
 
 #include "loader.h"
 #include "duo_cache.h"
+#include "duo_pages.h"
 #include "identity.h"
 #include "isa_compat.h"
 
@@ -1012,7 +1013,23 @@ void map_shared_cache(const char* guest_dir) {
     bool opened = duo::open_cache_set(dir, cache, error);
     close(dir);
     if (!opened) fatal("Duo shared cache: %s", error.c_str());
-    fatal("Duo shared cache: %zu files opened; authenticated mapping is unavailable", cache.parts.size());
+    char trust_path[path::kMax];
+    if (path::resolve(duo::system_trust_path, true, trust_path) != 0)
+      fatal("Duo system trust cache: cannot resolve staged release metadata");
+    int trust_fd = open(trust_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (trust_fd < 0) fatal("Duo system trust cache: %s", strerror(errno));
+    duo::SystemTrustCache trust;
+    bool pinned = trust.load(trust_fd);
+    close(trust_fd);
+    if (!pinned) fatal("Duo system trust cache: release digest mismatch or invalid format");
+    for (const auto& part : cache.parts) {
+      duo::CdHash hash;
+      if (!duo::check_cache_pages(part, hash, error)) fatal("Duo cache %s: %s", part.name.c_str(), error.c_str());
+      if (!trust.contains_unrestricted(hash))
+        fatal("Duo cache %s: no unrestricted CodeDirectory match in 24B91034 system trust cache", part.name.c_str());
+    }
+    // A verified read is not authorization to map the mutable source later.
+    fatal("Duo shared cache: page scan complete; authenticated mapping is unavailable");
   }
   g_nknown = 0;
   g_cache = SharedCache{};

@@ -83,3 +83,26 @@ func TestPhonePreparationLeavesSiblingDuoFilesIntact(t *testing.T) {
 		}
 	}
 }
+
+func TestDuoTrustCacheStage(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, duoCacheBase), []byte("main"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const name = "141-28400-104.dmg.aea.trustcache"
+	path := filepath.Join(t.TempDir(), "system.im4p")
+	if err := stageDuoCache(src, dst, path); err == nil {
+		t.Fatal("missing metadata accepted")
+	}
+	data := bytes.Repeat([]byte{0x5a}, 3191)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageDuoCache(src, dst, path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "duo-cache.original", name))
+	if err != nil || !bytes.Equal(data, got) {
+		t.Fatalf("staging changed trust cache: %v", err)
+	}
+}

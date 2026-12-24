@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -14,7 +15,7 @@ const duoCacheBase = "dyld_shared_cache_arm64e_x1"
 // Stage original files, including optional companions, without opening any writable
 // mapping. A complete directory is published by rename on the same filesystem.
 // File membership is by name; firmware authenticity belongs to the install path.
-func stageDuoCache(src, parent string) error {
+func stageDuoCache(src, parent string, trustPath ...string) error {
 	entries, err := os.ReadDir(src)
 	if err != nil {
 		return err
@@ -35,7 +36,7 @@ func stageDuoCache(src, parent string) error {
 		if !belongsToCache(entry.Name(), duoCacheBase) {
 			continue
 		}
-		if err := copyDuoFile(src, tmp, entry); err != nil {
+		if err := copyDuoFile(src, filepath.Join(tmp, entry.Name()), entry); err != nil {
 			return fmt.Errorf("%s: %w", entry.Name(), err)
 		}
 		if entry.Name() == duoCacheBase {
@@ -44,6 +45,22 @@ func stageDuoCache(src, parent string) error {
 	}
 	if !mainCopied {
 		return fmt.Errorf("missing %s", duoCacheBase)
+	}
+	if len(trustPath) > 1 {
+		return fmt.Errorf("expected a single Duo system trust cache")
+	}
+	if len(trustPath) == 1 {
+		const name = "141-28400-104.dmg.aea.trustcache"
+		info, err := os.Lstat(trustPath[0])
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() != 3191 {
+			return fmt.Errorf("expected the original %s", name)
+		}
+		if err := copyDuoFile(filepath.Dir(trustPath[0]), filepath.Join(tmp, name), fs.FileInfoToDirEntry(info)); err != nil {
+			return err
+		}
 	}
 	return os.Rename(tmp, output)
 }
@@ -68,7 +85,7 @@ func copyDuoFile(src, dst string, entry os.DirEntry) error {
 	if !os.SameFile(info, opened) {
 		return fmt.Errorf("source changed while opening")
 	}
-	out, err := os.OpenFile(filepath.Join(dst, entry.Name()), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0400)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0400)
 	if err != nil {
 		return err
 	}

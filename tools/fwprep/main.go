@@ -61,10 +61,10 @@ func main() {
 	case "mac-apps":
 		err = macAppsCmd(os.Args[2:])
 	case "stage-duo-cache":
-		if len(os.Args) != 4 {
+		if len(os.Args) < 4 || len(os.Args) > 5 {
 			usage()
 		}
-		err = stageDuoCache(os.Args[2], os.Args[3])
+		err = stageDuoCache(os.Args[2], os.Args[3], os.Args[4:]...)
 	case "cache":
 		err = cacheCmd(os.Args[2:])
 	case "camera":
@@ -103,7 +103,7 @@ func usage() {
        fwprep mac-local change|verify ROOT  (offline, passwords via stdin pipe)
        fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
-       fwprep stage-duo-cache SOURCE_DIRECTORY OUTPUT_PARENT
+       fwprep stage-duo-cache SOURCE_DIRECTORY OUTPUT_PARENT [SYSTEM_TRUSTCACHE]
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]
        fwprep registry DEVICETREE OUT.bin

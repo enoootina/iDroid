@@ -31,6 +31,7 @@ using trap::codesign_parse::pread_all;
 bool open_part(int dir, const std::string& name, CacheSet& files, Header& header,
                std::string& error) {
   CachePart& part = files.parts.emplace_back();
+  part.name = name;
   part.fd = openat(dir, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (part.fd < 0) { error = name + ": " + strerror(errno); return false; }
   struct stat st{};
