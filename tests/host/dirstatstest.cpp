@@ -96,19 +96,17 @@ static Sys call_ffsctl(int fd, uint32_t req, void* data, uint64_t opts = 0) {
   return out;
 }
 
-static bool query_vol_spaceused(const char* guest_path, uint64_t* used_out) {
+static bool query_vol_spaceused(uint8_t* buf, const char* guest_path, uint64_t* used_out) {
   uint32_t al[6] = {5 /*ATTR_BIT_MAP_COUNT*/, 0, 0x80000000u /*ATTR_VOL_INFO*/ | 0x800000u /*ATTR_VOL_SPACEUSED*/, 0, 0, 0};
-  uint8_t buf[32] = {};
-  Sys out = getattrlist_path(guest_path, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+  Sys out = getattrlist_path(guest_path, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(buf), 64, 0);
   if (out.err != 0) return false;
   memcpy(used_out, buf + 4, sizeof *used_out);
   return true;
 }
 
-static bool query_vol_caps(const char* guest_path, uint32_t* fmt_caps_out) {
+static bool query_vol_caps(uint8_t* buf, const char* guest_path, uint32_t* fmt_caps_out) {
   uint32_t al[6] = {5 /*ATTR_BIT_MAP_COUNT*/, 0, 0x80000000u /*ATTR_VOL_INFO*/ | 0x20000u /*ATTR_VOL_CAPABILITIES*/, 0, 0, 0};
-  uint8_t buf[64] = {};
-  Sys out = getattrlist_path(guest_path, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+  Sys out = getattrlist_path(guest_path, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(buf), 64, 0);
   if (out.err != 0) return false;
   memcpy(fmt_caps_out, buf + 4, sizeof *fmt_caps_out);
   return true;
@@ -164,8 +162,10 @@ int main() {
   int bundle_fd = open(bundle.c_str(), O_RDONLY | O_DIRECTORY);
   void* memory = mmap(reinterpret_cast<void*>(0x240000000ull), 4096,
                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  check(memory != MAP_FAILED && bundle_fd >= 0, "open directory and guest buffer");
-  if (memory != MAP_FAILED && bundle_fd >= 0) {
+  if (memory == MAP_FAILED) fatal("guest result buffer: %s", strerror(errno));
+  auto* scratch = static_cast<uint8_t*>(memory);
+  check(bundle_fd >= 0, "open directory");
+  if (bundle_fd >= 0) {
     uint32_t attrs[6] = {5, 0x80000001u};
     auto read_batch = [&](size_t capacity) {
       return getattrlistbulk_fd(bundle_fd, reinterpret_cast<uint64_t>(attrs),
@@ -178,11 +178,11 @@ int main() {
     check(!result.err && !result.v0, "empty successful batch only at EOF");
   }
   if (bundle_fd >= 0) close(bundle_fd);
-  if (memory != MAP_FAILED) munmap(memory, 4096);
+
 
   // 1. VOL_CAP_FMT_CLONE_MAPPING is advertised in ATTR_VOL_CAPABILITIES.
   uint32_t fmt_caps = 0;
-  check(query_vol_caps("/private/var", &fmt_caps) && (fmt_caps & 0x04000000u) != 0,
+  check(query_vol_caps(scratch, "/private/var", &fmt_caps) && (fmt_caps & 0x04000000u) != 0,
         "ATTR_VOL_CAPABILITIES advertises VOL_CAP_FMT_CLONE_MAPPING");
 
   // 2. APFSIOC_DIR_STATS_OP traverses beyond depth 64, deduplicates hard links,
@@ -289,18 +289,19 @@ int main() {
   const uint64_t hw_alloc = static_cast<uint64_t>(hw_st.st_blocks) * 512ull;
 
   uint64_t sys_root = 1, sys_xarts = 1, pb_root = 0, pb_child = 0, hw_root = 0, hw_child = 0;
-  check(query_vol_spaceused("/", &sys_root) && query_vol_spaceused("/private/xarts", &sys_xarts) &&
+  check(query_vol_spaceused(scratch, "/", &sys_root) && query_vol_spaceused(scratch, "/private/xarts", &sys_xarts) &&
             sys_root == 0 && sys_xarts == 0,
         "ATTR_VOL_SPACEUSED on / and /private/xarts agree (0)");
-  check(query_vol_spaceused("/private/preboot", &pb_root) &&
-            query_vol_spaceused("/private/preboot/Cryptexes", &pb_child) &&
+  check(query_vol_spaceused(scratch, "/private/preboot", &pb_root) &&
+            query_vol_spaceused(scratch, "/private/preboot/Cryptexes", &pb_child) &&
             pb_alloc > 0 && pb_root >= pb_alloc && pb_root == pb_child,
         "ATTR_VOL_SPACEUSED on /private/preboot and /private/preboot/Cryptexes agree");
-  check(query_vol_spaceused("/private/var/hardware", &hw_root) &&
-            query_vol_spaceused("/private/var/hardware/sub", &hw_child) &&
+  check(query_vol_spaceused(scratch, "/private/var/hardware", &hw_root) &&
+            query_vol_spaceused(scratch, "/private/var/hardware/sub", &hw_child) &&
             hw_alloc > 0 && hw_root >= hw_alloc && hw_root == hw_child,
         "ATTR_VOL_SPACEUSED on /private/var/hardware and descendant agree");
 
+  munmap(memory, 4096);
   std::string rm = std::string("rm -rf ") + root;
   if (system(rm.c_str()) != 0) {}
 
