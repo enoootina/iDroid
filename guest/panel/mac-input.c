@@ -226,6 +226,29 @@ static void menu_bar(int fd) {
   }
 }
 
+// Match the HID positions produced by MacKeyMap. Never replace a live Unicode Hex session.
+static bool select_ime_layout(char command) {
+  if (client) return false;
+  CFStringRef id = command == 'R' ? CFSTR("com.apple.keylayout.RussianWin") : CFSTR("com.apple.keylayout.US");
+  const void *keys[] = {kTISPropertyInputSourceID};
+  const void *values[] = {id};
+  CFDictionaryRef filter = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+  if (!filter) return false;
+  CFArrayRef matches = TISCreateInputSourceList(filter, true);
+  CFRelease(filter);
+  bool ok = false;
+  if (matches && CFArrayGetCount(matches)) {
+    TISInputSourceRef layout = (TISInputSourceRef)CFArrayGetValueAtIndex(matches, 0);
+    CFBooleanRef enabled = TISGetInputSourceProperty(layout, kTISPropertyInputSourceIsEnabled);
+    if (selected(layout)) ok = true;
+    else if (enabled && (CFBooleanGetValue(enabled) || TISEnableInputSource(layout) == noErr))
+      ok = TISSelectInputSource(layout) == noErr;
+  }
+  if (matches) CFRelease(matches);
+  return ok;
+}
+
 static void request(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) {
   if (ref == client) {
     finish();  // EOF (including an app crash) ends the input session.
@@ -241,6 +264,7 @@ static void request(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) {
       else finish();
       return;
     }
+    if ((byte == 'E' || byte == 'R') && select_ime_layout(byte)) (void)write(fd, &byte, 1);
     if (byte == 'M') menu_bar(fd);
     if (byte == 'G' || byte == 'P') clipboard(fd, byte == 'G');
   }

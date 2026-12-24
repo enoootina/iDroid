@@ -1466,7 +1466,7 @@ public final class MainActivity extends Activity {
             if (Device.current(this).ios())
                 LocationLink.start(this);
             else if (Device.current(this) == Device.MAC)
-                WifiLink.refresh();
+                WifiLink.macLocationChanged();
         } else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
         else if (request == BluetoothPairing.PERMISSION)

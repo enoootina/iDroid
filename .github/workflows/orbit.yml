@@ -2,12 +2,32 @@
 name: Orbit compatibility
 on:
   push:
-    branches: [orbit-account]
+    branches: [orbit-account, codex/orbit-macos-desktop-141]
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
+  mac-input:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and verify the arm64 Aqua input helper
+        run: |
+          mkdir -p build/guest-installer
+          xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall -Werror \
+            -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \
+            guest/panel/mac-input.c -o build/guest-installer/idroid-mac-input
+          codesign -f -s - build/guest-installer/idroid-mac-input
+          codesign --verify --strict build/guest-installer/idroid-mac-input
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mac-input
+          path: build/guest-installer/idroid-mac-input
+          if-no-files-found: error
   fwprep:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
@@ -26,6 +46,7 @@ jobs:
           ./with-apfs.sh vet ./...
           ./with-apfs.sh test ./...
   keystore:
+    needs: mac-input
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -47,6 +68,12 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 51193725653
           name: macos-aligned-unsigned
+      - name: Test Wi-Fi permission changes and reconnects
+        run: python3 -m unittest discover -s tests/host -p test_wifi_link.py
+      - uses: actions/download-artifact@v7
+        with:
+          name: mac-input
+          path: build/guest-installer
       - run: bash scripts/orbit.sh
       - uses: actions/upload-artifact@v7
         with:

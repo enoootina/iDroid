@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-adi-parent ]]; then GITHUB_RUN_NUMBER=40; fi
+if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-macos-desktop-141 ]]; then GITHUB_RUN_NUMBER=41; fi
 export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
 export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -79,14 +80,18 @@ fi
 python3 - <<'PY'
 import os,zipfile,pathlib
 with zipfile.ZipFile('aligned.apk') as old,zipfile.ZipFile('build/apk/base.apk') as ui,zipfile.ZipFile('unsigned.apk','w') as dst:
+    helper='assets/daemons-mac/idroid-mac-input'
+    rebuilt=pathlib.Path('build/guest-installer/idroid-mac-input').read_bytes()
     for x in ui.infolist():
-        dst.writestr(x,ui.read(x))
+        dst.writestr(x,rebuilt if x.filename == helper else ui.read(x))
     for x in old.infolist():
         if not x.filename.startswith(('lib/','assets/')) or x.filename in ui.namelist():continue
         buf=old.read(x)
+        if x.filename == helper: buf=rebuilt
         if x.filename=='lib/arm64-v8a/libfwprep.so':buf=pathlib.Path('build/android/fwprep').read_bytes()
         if x.filename=='assets/revision.txt':buf=(os.environ['GITHUB_SHA']+'\n').encode()
         dst.writestr(x,buf)
+    if helper not in dst.namelist(): dst.writestr(helper,rebuilt)
     assert len(set(dst.namelist()))==len(dst.namelist())
 PY
 "$BT/zipalign" -P 16 -f 4 unsigned.apk orbit.apk
@@ -94,6 +99,7 @@ PY
 "$BT/aapt2" dump badging orbit.apk > badging.txt
 grep -F "package: name='dev.idroid.orbit' versionCode='$VERSION_CODE'" badging.txt
 grep -F "launchable-activity: name='dev.idroid.panel." badging.txt
+unzip -p orbit.apk assets/daemons-mac/idroid-mac-input | cmp - build/guest-installer/idroid-mac-input
 unzip -p orbit.apk lib/arm64-v8a/libfwprep.so | cmp - build/android/fwprep
 unzip -p orbit.apk lib/arm64-v8a/libikernel.so | cmp - build/android/ikernel
 "$BT/aapt2" dump xmltree orbit.apk --file AndroidManifest.xml > manifest.txt

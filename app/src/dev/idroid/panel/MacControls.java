@@ -27,6 +27,7 @@ import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.InputMethodSubtype;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
@@ -94,6 +95,46 @@ final class MacControls extends FrameLayout {
     private TextView barKeyboardBtn, unicodeBtn, swapAltCmdBtn;
     private MacInputSource inputSource;
     private boolean unicode;
+    private int appliedImeLayout;
+    private boolean selectingImeLayout;
+
+    // Some IMEs change subtype without restarting the editor. Only observe the active editor.
+    private final Runnable followImeLayout = this::followImeLayout;
+
+    @SuppressWarnings("deprecation")
+    private void followImeLayout() {
+        removeCallbacks(followImeLayout);
+        if (!isAttachedToWindow() || !keyboardOpen || !hasWindowFocus() || !isShown()) return;
+        if (selectingImeLayout) return;
+        InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
+        InputMethodSubtype subtype = imm == null ? null : imm.getCurrentInputMethodSubtype();
+        String tag = subtype == null ? "" : subtype.getLanguageTag();
+        if (subtype != null && tag.isEmpty()) tag = subtype.getLocale().replace('_', '-');
+        String language = java.util.Locale.forLanguageTag(tag).getLanguage();
+        int command = "ru".equals(language) ? 'R' : "en".equals(language) ? 'E' : 0;
+        if (inputSource != null || command == 0) appliedImeLayout = 0;
+        if (inputSource == null && command != 0 && command != appliedImeLayout) {
+            selectingImeLayout = true;
+            java.io.File home = Device.MAC.home(getContext());
+            new Thread(() -> {
+                boolean ok = MacInputSource.selectLayout(home, command);
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    selectingImeLayout = false;
+                    if (ok && keyboardOpen && inputSource == null) appliedImeLayout = command;
+                    if (isAttachedToWindow() && keyboardOpen) postDelayed(followImeLayout, ok ? 400 : 2500);
+                });
+            }, "Mac keyboard language").start();
+        } else {
+            postDelayed(followImeLayout, 400);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        removeCallbacks(followImeLayout);
+        if (focused && keyboardOpen) post(followImeLayout);
+    }
     private final SparseArray<TextView> latched = new SparseArray<>(4);
     private boolean swapAltCmd;
     private boolean showKeyboardButton, showTopHandle, externalDisplayAvailable, externalDisplayActive;
@@ -412,6 +453,9 @@ final class MacControls extends FrameLayout {
     void setKeyboardOpen(boolean open) {
         removeCallbacks(autoCloseBar);
         keyboardOpen = open;
+        removeCallbacks(followImeLayout);
+        appliedImeLayout = 0;
+        if (open) post(followImeLayout);
         if (!open) finishUnicode();
         barOpen = open;
         if (open) {
@@ -553,6 +597,7 @@ final class MacControls extends FrameLayout {
         super.onVisibilityAggregated(visible);
         if (visible) {
             requestApplyInsets();
+            if (keyboardOpen) post(followImeLayout);
             scheduleBlackout();
         } else {
             phoneTouchActive = false;
@@ -607,6 +652,7 @@ final class MacControls extends FrameLayout {
         wakingFromBlackout = false;
         removeCallbacks(enterBlackout);
         setBlackout(false);
+        removeCallbacks(followImeLayout);
         super.onDetachedFromWindow();
     }
 

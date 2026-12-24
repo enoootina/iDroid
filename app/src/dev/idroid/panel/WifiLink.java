@@ -155,6 +155,20 @@ final class WifiLink {
         if (cur != null) cur.publish();
     }
 
+    /** Location can be granted after the first scan query already returned an empty table. */
+    static void macLocationChanged() {
+        WifiLink link = instance;
+        if (link == null) return;
+        link.publish();
+        new Thread(() -> {
+            synchronized (link.lock) {
+                if (!link.started) return;
+            }
+            if (link.allowDisplayIdentity()) link.requestScan();
+            link.publishScans();
+        }, "mac-wifi-permission").start();
+    }
+
     private void begin() {
         boolean cancelled;
         ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
@@ -761,17 +775,20 @@ final class WifiLink {
         if (op == CMD_LEAVE_CARPLAY) CarPlay.leave(arg);
         if (op == CMD_APPROVE_CARPLAY) CarPlay.approve(arg);
         if (op == CMD_SCAN) {
-            boolean startedScan = useHostPrivilege() && HostPrivilege.startWifiScan();
-            if (!startedScan) {
-                WifiManager wm = app.getSystemService(WifiManager.class);
-                if (wm != null) {
-                    try {
-                        wm.startScan();
-                    } catch (SecurityException ignored) {
-                    }
-                }
-            }
+            requestScan();
             publishScans();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void requestScan() {
+        if (useHostPrivilege() && HostPrivilege.startWifiScan()) return;
+        WifiManager wm = app.getSystemService(WifiManager.class);
+        if (wm != null) {
+            try {
+                wm.startScan();
+            } catch (SecurityException ignored) {
+            }
         }
     }
 

@@ -108,7 +108,8 @@ STUBS.update({
         public static final String SCAN_RESULTS_AVAILABLE_ACTION="scan", WIFI_STATE_CHANGED_ACTION="state",
             RSSI_CHANGED_ACTION="signal", NETWORK_STATE_CHANGED_ACTION="network";
         public boolean isWifiEnabled() { return true; }
-        public boolean startScan() { return true; }
+        public int requests;
+        public boolean startScan() { requests++; return true; }
         public Runnable duringInfo, duringScan;
         public int level;
         public WifiInfo getConnectionInfo() {
@@ -332,6 +333,19 @@ public class WifiReplay {
         app.cm.active = wifi;
         app.wm.level = -60;
         try {
+            if (args.length == 1 && args[0].equals("grant")) {
+                WifiLink.start(app);
+                LocalSocket socket = snapshot(true);
+                app.fine = true;
+                app.wm.level = -35;
+                WifiLink.macLocationChanged();
+                report(socket, true);
+                ByteBuffer scans = ByteBuffer.wrap(take(socket.packets)).order(ByteOrder.LITTLE_ENDIAN);
+                if (scans.getInt(0) != 0x53574449 || scans.getInt(8) != 1
+                        || scans.getInt(12) != -35 || app.wm.requests != 1)
+                    throw new AssertionError("grant did not request and deliver a new scan");
+                return;
+            }
             if (args.length == 3) {
                 displayPrivacy(args[0].equals("cached"), args[1].equals("location"), args[2].equals("reconnect"));
                 return;
@@ -408,6 +422,9 @@ class WifiLinkTest(unittest.TestCase):
         subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp.name,
                         *folder.glob("*.java"), *sources], check=True)
         cls.replay = ["java", "-cp", tmp.name, "dev.idroid.panel.WifiReplay"]
+
+    def test_mac_location_grant_refreshes_scan_table(self):
+        subprocess.run([*self.replay, "grant"], check=True, timeout=20)
 
     def test_session_callbacks(self):
         subprocess.run(self.replay, check=True, timeout=20)

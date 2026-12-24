@@ -18,6 +18,16 @@ final class MacInputSource {
         return HostSocket.connect(new File(home, "root/Users/darwin/Library/.idroid-input"));
     }
 
+    static boolean selectLayout(File home, int command) {
+        try (HostSocket socket = connect(home)) {
+            socket.setSoTimeout(1000);
+            socket.getOutputStream().write(command);
+            return socket.getInputStream().read() == command;
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
     void start(File home, Consumer<Boolean> state) {
         new Thread(() -> {
             try (HostSocket socket = connect(home)) {
