@@ -29,6 +29,7 @@ unsigned display_scale();
 const Identity& get();
 // Whether the root is a phone's (the firmware iDroid was made for), a watch's, an Apple TV's, or a Mac's.
 bool phone();
+bool iphone_duo();
 bool watch();
 bool homeview();
 bool tv();  // tvOS family, including HomeView

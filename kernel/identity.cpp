@@ -89,6 +89,7 @@ bool configure_display(const char* spec) {
   return false;
 }
 
+bool iphone_duo() { return strcmp(get().machine, "iPhone19,4") == 0; }
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
 bool homeview() { return strcmp(get().machine, "HomeAccessory17,1") == 0; }
 bool tv() {

@@ -35,6 +35,8 @@
 #include "darwin.h"
 #include "ipc.h"
 #include "home_cores.h"
+#include "identity.h"
+#include "duo_pauth.h"
 #include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
@@ -1195,6 +1197,13 @@ ThreadHost* thread_prepare() {
   } else {
     // Non-leader threads inherit the creator's mask in host_thread_main (threads.cpp).
     th->guest_sigmask = 0;
+  }
+  // The original Duo cache requires address authentication in every guest thread.
+  // Leave the inherited key state intact, including on failure.
+  if (identity::iphone_duo()) {
+    if (!duo::address_keys_enabled((getauxval(AT_HWCAP) & HWCAP_PACA) != 0))
+      fatal("iPhone Duo requires four enabled address authentication keys in this thread");
+    return th;
   }
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.

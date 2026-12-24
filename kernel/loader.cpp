@@ -998,6 +998,9 @@ const char* shared_cache_dir() {
 }
 
 void map_shared_cache(const char* guest_dir) {
+  // This mapper accepts preprocessed arm64e files only. In mixed roots an
+  // ordinary-phone cache must never be used to execute a Duo program.
+  if (identity::iphone_duo()) fatal("original arm64e_x1 requires an authenticated cache mapper");
   g_nknown = 0;
   g_cache = SharedCache{};
   g_nwr_files = 0;
