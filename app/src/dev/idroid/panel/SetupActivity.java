@@ -262,6 +262,8 @@ public final class SetupActivity extends Activity {
         choose.setPadding(0, dp(4), 0, 0);
         Device current = Device.current(this);
         for (Device d : Device.listed()) deviceRow(d, d == current);
+        button(body, getString(R.string.orbit_duo_check),
+                v -> startActivity(new Intent(this, DuoCheckActivity.class)));
         // What Start leads to and under whose license (each row says how much it downloads).
         text(body, getText(R.string.welcome_note), 13, GREY);
         // Until the switch is made the app is still the device before: Start waits for it, or

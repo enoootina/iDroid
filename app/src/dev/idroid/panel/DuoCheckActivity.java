@@ -2,6 +2,11 @@
 package dev.idroid.panel;
 import android.app.Activity;
 import android.os.Bundle;
+import android.content.res.Configuration;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.*;
 import java.util.concurrent.TimeUnit;
@@ -26,19 +31,88 @@ public class DuoCheckActivity extends Activity {
         if (a<0||b<0||c<0||a>6||b>6||c>6) return "Недостаточно данных для вывода о PAuth_LR.";
         return "В регистрах, доступных приложению, PAuth_LR не заявлена.";
     }
+
+    private DuoHinge hinge;
+    private DisplayManager displays;
+    private TextView panel, details;
+    private int lastPanel = -1, changes;
+    private final DisplayManager.DisplayListener listener = new DisplayManager.DisplayListener() {
+        public void onDisplayAdded(int id) { refresh(); }
+        public void onDisplayRemoved(int id) { refresh(); }
+        public void onDisplayChanged(int id) { refresh(); }
+    };
+
+    private TextView line(LinearLayout layout, int sp) {
+        TextView view = new TextView(this);
+        view.setTextSize(sp);
+        view.setPadding(0, 0, 0, Math.round(12 * getResources().getDisplayMetrics().density));
+        layout.addView(view);
+        return view;
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         setTitle(R.string.orbit_duo_check);
-        TextView v=new TextView(this);
-        int pad=(int)(20*getResources().getDisplayMetrics().density);
-        v.setPadding(pad,pad,pad,pad);v.setTextSize(18);v.setTextIsSelectable(true);
-        v.setText("Чтение возможностей процессора…");setContentView(v);
-        new Thread(()->{
-            String s=register(1),t=register(2);
-            String msg=android.os.Build.MODEL+"\n\n"+result(field(s,4),field(s,8),field(t,12))
-                +"\n\nЭто проверка процессора. В этой версии Orbit нет профиля для запуска iPhone Duo."
-                +"\n\nISAR1: "+(s==null?"недоступен":s)+"\nISAR2: "+(t==null?"недоступен":t);
-            runOnUiThread(()->v.setText(msg));
-        }).start();
+        if (state != null) {
+            lastPanel = state.getInt("panel", -1);
+            changes = state.getInt("changes", 0);
+        }
+        displays = getSystemService(DisplayManager.class);
+        hinge = new DuoHinge(this, this::refresh);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        layout.setPadding(pad, pad, pad, pad);
+        scroll.addView(layout);
+        setContentView(scroll);
+        line(layout, 22).setText("iPhone Duo · iPhone19,4");
+        line(layout, 16).setText(R.string.duo_help);
+        panel = line(layout, 24);
+        details = line(layout, 17);
+        TextView cpu = line(layout, 15);
+        cpu.setTextIsSelectable(true);
+        new Thread(() -> {
+            String s = register(1), t = register(2);
+            String msg = android.os.Build.MODEL + "\n" + result(field(s,4), field(s,8), field(t,12))
+                    + "\nISAR1: " + (s == null ? "—" : s) + "\nISAR2: " + (t == null ? "—" : t);
+            runOnUiThread(() -> { if (!isDestroyed()) cpu.setText(msg); });
+        }, "Duo CPU probe").start();
+    }
+
+    private void refresh() {
+        Display d = displays == null ? null : displays.getDisplay(Display.DEFAULT_DISPLAY);
+        if (panel == null || d == null) return;
+        Display.Mode mode = d.getMode();
+        boolean inner = DuoDisplay.onUnfoldedScreen(this);
+        int next = inner ? 1 : 0;
+        if (lastPanel >= 0 && lastPanel != next) changes++;
+        lastPanel = next;
+        int[] size = inner ? DuoDisplay.INNER : DuoDisplay.OUTER;
+        panel.setText(inner ? R.string.duo_inner : R.string.duo_outer);
+        details.setText(getString(R.string.duo_status, mode.getPhysicalWidth(), mode.getPhysicalHeight(),
+                size[0], size[1], Math.round(hinge.told(inner)),
+                getString(hinge.hasReading() ? R.string.duo_sensor : R.string.duo_fallback), changes));
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (displays != null) displays.registerDisplayListener(listener, null);
+        hinge.start();
+        refresh();
+    }
+    @Override protected void onPause() {
+        hinge.stop();
+        if (displays != null) displays.unregisterDisplayListener(listener);
+        super.onPause();
+    }
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        refresh();
+    }
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putInt("panel", lastPanel);
+        state.putInt("changes", changes);
     }
 }

@@ -1394,6 +1394,8 @@ public final class SettingsActivity extends Activity {
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
+        row(g, "iPhone Duo", getString(R.string.duo_profile_detail),
+                v -> startActivity(new Intent(this, DuoCheckActivity.class)));
         if ((current == Device.PHONE && current.installed(this)) || current == Device.WATCH) g = group(null);
         if (current == Device.PHONE && current.installed(this))
             row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());

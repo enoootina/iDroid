@@ -3,6 +3,13 @@
 <resources>
     <string name="orbit_fold_title">Разрешение macOS %1$s</string>
     <string name="orbit_fold_restart">В текущем сеансе macOS не удалось включить разрешение на весь экран. Сохраните открытые документы. Для применения нового разрешения потребуется перезапуск macOS.</string>
-    <string name="orbit_duo_check">Проверка iPhone Duo</string>
-    <string name="orbit_duo_detail">Проверить возможности процессора, доступные Orbit</string>
+    <string name="orbit_duo_check">iPhone Duo · проверка экранов</string>
+    <string name="orbit_duo_detail">Проверить процессор и переключение экранов</string>
+    <string name="duo_profile_detail">Проверка двух экранов на Android</string>
+    <string name="duo_help">Сложите и раскройте телефон. В этом тесте iOS не запущена.</string>
+    <string name="duo_outer">Внешний экран</string>
+    <string name="duo_inner">Внутренний экран</string>
+    <string name="duo_status">Экран Android: %1$d × %2$d пикс.\nПанель Duo: %3$d × %4$d пикс.\nУгол для профиля: %5$d° (%6$s)\nСмен экрана: %7$d</string>
+    <string name="duo_sensor">датчик шарнира</string>
+    <string name="duo_fallback">по активному экрану</string>
 </resources>

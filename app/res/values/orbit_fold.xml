@@ -3,6 +3,13 @@
 <resources>
     <string name="orbit_fold_title">Fit macOS to %1$s</string>
     <string name="orbit_fold_restart">The running Mac has no display mode that fills this screen. Save open documents before restarting macOS to apply the new resolution.</string>
-    <string name="orbit_duo_check">iPhone Duo compatibility</string>
-    <string name="orbit_duo_detail">Read the processor features available to Orbit</string>
+    <string name="orbit_duo_check">iPhone Duo · display test</string>
+    <string name="orbit_duo_detail">Processor and fold display test</string>
+    <string name="duo_profile_detail">Test both displays on Android</string>
+    <string name="duo_help">Fold and unfold the phone. iOS is not running in this test.</string>
+    <string name="duo_outer">Outer display</string>
+    <string name="duo_inner">Inner display</string>
+    <string name="duo_status">Android display: %1$d × %2$d px\nDuo panel: %3$d × %4$d px\nProfile hinge angle: %5$d° (%6$s)\nPanel switches: %7$d</string>
+    <string name="duo_sensor">hinge sensor</string>
+    <string name="duo_fallback">estimated from active display</string>
 </resources>

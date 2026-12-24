@@ -2,7 +2,7 @@
 name: Orbit compatibility
 on:
   push:
-    branches: [orbit-account, codex/orbit-macos-desktop-141, codex/orbit-macos-desktop-145, codex/orbit-ios-account-146, codex/orbit-macos-fold-147, codex/orbit-macos-fold-148, codex/orbit-macos-fold-149, codex/orbit-macos-fold-150]
+    branches: [orbit-account, codex/orbit-macos-desktop-141, codex/orbit-macos-desktop-145, codex/orbit-ios-account-146, codex/orbit-macos-fold-147, codex/orbit-macos-fold-148, codex/orbit-macos-fold-149, codex/orbit-macos-fold-150, codex/orbit-duo-151]
   workflow_dispatch:
 permissions:
   contents: read
