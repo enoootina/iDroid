@@ -2,14 +2,14 @@
 name: Orbit compatibility
 on:
   push:
-    branches: [orbit-account, codex/orbit-macos-desktop-141, codex/orbit-macos-desktop-145]
+    branches: [orbit-account, codex/orbit-macos-desktop-141, codex/orbit-macos-desktop-145, codex/orbit-ios-account-146]
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
   mac-input:
-    if: github.ref_name != 'codex/orbit-macos-desktop-145'
+    if: github.ref_name != 'codex/orbit-macos-desktop-145' && github.ref_name != 'codex/orbit-ios-account-146'
     runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
@@ -38,6 +38,13 @@ jobs:
         with:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
+      - name: Test DNS resolver discovery and Mach voucher delivery on arm64
+        run: |
+          flags=(-std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" -Wl,--wrap=unlink,--wrap=fopen tests/host/socktest.cpp kernel/{bsd_net,shm,counter,darwin}.cpp -o /tmp/socktest
+          /tmp/socktest
+          c++ "${flags[@]}" tests/host/msgtest.cpp kernel/{ipc,shm,counter}.cpp -o /tmp/msgtest
+          /tmp/msgtest
       - name: Test session login and credential changes
         run: |
           c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -76,7 +83,7 @@ jobs:
     if: >-
       always() && needs.fwprep.result == 'success' &&
       (needs.mac-input.result == 'success' ||
-       (github.ref_name == 'codex/orbit-macos-desktop-145' && needs.mac-input.result == 'skipped'))
+       ((github.ref_name == 'codex/orbit-macos-desktop-145' || github.ref_name == 'codex/orbit-ios-account-146') && needs.mac-input.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -103,7 +110,7 @@ jobs:
       - name: Test Wi-Fi permission changes and reconnects
         run: python3 -m unittest discover -s tests/host -p test_wifi_link.py
       - name: Recover the unchanged input helper from the verified 1.41 build
-        if: github.ref_name == 'codex/orbit-macos-desktop-145'
+        if: (github.ref_name == 'codex/orbit-macos-desktop-145' || github.ref_name == 'codex/orbit-ios-account-146')
         uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
@@ -111,14 +118,14 @@ jobs:
           name: orbit-unsigned
           path: build/orbit-141
       - name: Verify the helper before packaging
-        if: github.ref_name == 'codex/orbit-macos-desktop-145'
+        if: (github.ref_name == 'codex/orbit-macos-desktop-145' || github.ref_name == 'codex/orbit-ios-account-146')
         run: |
           echo 'e4956f1684e5dbffb3c324a03f67314dcda9233d8620f6923c4ed5043573ea2c  build/orbit-141/orbit.apk' | sha256sum -c -
           mkdir -p build/guest-installer
           unzip -p build/orbit-141/orbit.apk assets/daemons-mac/idroid-mac-input > build/guest-installer/idroid-mac-input
           echo '9467a4c634912cd6364600b85f7345a817544d2b5c5c35ca2047b652d4119342  build/guest-installer/idroid-mac-input' | sha256sum -c -
       - uses: actions/download-artifact@v7
-        if: github.ref_name != 'codex/orbit-macos-desktop-145'
+        if: github.ref_name != 'codex/orbit-macos-desktop-145' && github.ref_name != 'codex/orbit-ios-account-146'
         with:
           name: mac-input
           path: build/guest-installer
