@@ -36,6 +36,7 @@ public class DuoCheckActivity extends Activity {
         new Thread(()->{
             String s=register(1),t=register(2);
             String msg=android.os.Build.MODEL+"\n\n"+result(field(s,4),field(s,8),field(t,12))
+                +"\n\nЭто проверка процессора. В этой версии Orbit нет профиля для запуска iPhone Duo."
                 +"\n\nISAR1: "+(s==null?"недоступен":s)+"\nISAR2: "+(t==null?"недоступен":t);
             runOnUiThread(()->v.setText(msg));
         }).start();

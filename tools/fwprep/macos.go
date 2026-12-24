@@ -1250,7 +1250,7 @@ func ensureMacGuestJobs(root string) error {
 		}
 	}
 
-	_, foldErr := os.Stat(filepath.Join(filepath.Dir(root), "mac-fold-modes"))
+	_, foldErr := os.Stat(filepath.Join(filepath.Dir(root), "mac-local-display"))
 	loginChanged, err := syncMacAgent(filepath.Join(root, macLoginDisplayJob), lds,
 		foldErr == nil && inputErr == nil && input.Mode().IsRegular(), macLoginDisplayJob,
 		"dev.idroid.login-display", "LoginWindow", []any{macInputProgram, "--display-only"})

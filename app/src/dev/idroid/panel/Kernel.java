@@ -204,7 +204,7 @@ final class Kernel {
         boolean sileoSetting = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
         PhoneDisplay display = null, lighter = null;
-        String macPanelSpec = null, macScanout = null;
+        String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
@@ -224,20 +224,13 @@ final class Kernel {
             // override in ikernel.args, before guestPrep runs.
             macPanelSpec = effectiveMacPanelSpec(c, extra);
             saveMacPanelSpec(c, macPanelSpec);
-            macScanout = macPanelSpec;
-            File modes = new File(home, "mac-fold-modes");
+            // 1.49 booted an envelope larger than either physical display. Drop its
+            // profile before fwprep refreshes the existing guest's display overrides.
             try {
-                if (MacFoldDisplay.enabled(c) && extra.stream().noneMatch(a -> a.equals("--panel") || a.startsWith("--panel=")) && !MacDesktopPrefs.load(c).enabled) {
-                    int cap = Device.MacResolutionCap.current(c).maxWidth;
-                    int dpi = Device.macLocalDisplayMetrics(c)[2];
-                    int[] cover = MacDesktop.resolveWindowGeometry(cap, 2520, 1080, dpi);
-                    int[] inner = MacDesktop.resolveWindowGeometry(cap, 2184, 1968, dpi);
-                    writeLineAtomic(modes, cover[0] + " " + cover[1] + " " + inner[0] + " " + inner[1]);
-                    // WindowServer discards backing modes outside the native source envelope.
-                    macScanout = Math.max(cover[0], inner[0]) + "x" + Math.max(cover[1], inner[1]) + "@" + cover[2];
-                } else {
-                    Files.deleteIfExists(modes.toPath());
-                }
+                Files.deleteIfExists(new File(home, "mac-fold-modes").toPath());
+                File agent = new File(home, "mac-local-display");
+                if (MacFoldDisplay.enabled(c)) writeLineAtomic(agent, "1");
+                else Files.deleteIfExists(agent.toPath());
             } catch (IOException e) {
                 return launchFailed(c, boot, "Cannot stage macOS display modes", e);
             }
@@ -278,7 +271,7 @@ final class Kernel {
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
         if (device == Device.MAC) {
             cmd.add("--panel");
-            cmd.add(macScanout);
+            cmd.add(macPanelSpec);
             cmd.add("--touch-rotate");
             cmd.add("0");
         }

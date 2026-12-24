@@ -4640,6 +4640,8 @@ func TestMacFoldDisplayRegistration(t *testing.T) {
 		return doc
 	}
 	write(profile, "2520 1080 2184 1968\n")
+	listener := filepath.Join(home, "mac-local-display")
+	write(listener, "1\n")
 	write(filepath.Join(root, macInputProgram), "fixture")
 	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
 		t.Fatal(err)
@@ -4674,6 +4676,21 @@ func TestMacFoldDisplayRegistration(t *testing.T) {
 		}
 	}
 	if err := os.Remove(profile); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacGuestJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if read(cache)["LaunchDaemons"].(map[string]any)[macLoginDisplayJob] == nil {
+		t.Fatal("login diagnostic lost on migration")
+	}
+	if err := ensureMacDisplayOverride(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a050")); !os.IsNotExist(err) {
+		t.Fatalf("stale 1.49 override: %v", err)
+	}
+	if err := os.Remove(listener); err != nil {
 		t.Fatal(err)
 	}
 	if err := ensureMacGuestJobs(root); err != nil {

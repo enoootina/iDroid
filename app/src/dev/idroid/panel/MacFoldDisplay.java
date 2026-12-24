@@ -57,7 +57,9 @@ final class MacFoldDisplay {
                 int result = in.readUnsignedByte();
                 int actualW = in.readUnsignedShort(), actualH = in.readUnsignedShort();
                 int count = in.readUnsignedShort();
+                long frame = DisplayLink.frameSize();
                 report("target=" + g[0] + "x" + g[1] + " guest=" + actualW + "x" + actualH +
+                        " frame=" + (frame >>> 32) + "x" + (int)frame + " presented=" + DisplayLink.onScreen(panel) +
                         " modes=" + count + " status=" + (char)result + " socket=" + endpoint);
                 return result;
             } catch (IOException ignored) { /* Session transitions may replace the listener. */ }
@@ -118,7 +120,7 @@ final class MacFoldDisplay {
                 ui.post(() -> {
                     if (generation != request) return;
                     verified = result == 'D';
-                    if (explicit) {
+                    if (explicit || (result == 'N' && attempt >= 5)) {
                         pending = false;
                         settled = true;
                     } else {
