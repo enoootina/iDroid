@@ -3579,9 +3579,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     }
-    case B_setlogin:
-      *out = Sys::ok();
+    case B_setlogin: {
+      if (proc::cred().euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
+      proc::LoginName name{};
+      for (size_t i = 0; i < sizeof name - 1; ++i) {
+        if (!copy_in(&name[i], a[0] + i, 1)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if (!name[i]) {
+          e = proc::set_login_name(name);
+          *out = e ? Sys::fail(e) : Sys::ok();
+          return true;
+        }
+      }
+      *out = Sys::fail(d::EINVAL_);
       return true;
+    }
     case B_getgroups: {
       // (gidsetsize, gidset): proc::group_list, the groups membership counts; with a size of
       // 0, only how many.
@@ -3593,10 +3604,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(n);
       return true;
     }
-    case B_getlogin:
-      if (a[0] && a[1] >= 5 && !copy_out(a[0], "root", 5)) { *out = Sys::fail(d::EFAULT_); return true; }
-      *out = Sys::ok();
+    case B_getlogin: {
+      proc::LoginName name;
+      proc::get_login_name(name);
+      size_t size = std::min<size_t>(static_cast<uint32_t>(a[1]), sizeof name);
+      *out = size && !copy_out(a[0], name, size) ? Sys::fail(d::EFAULT_) : Sys::ok();
       return true;
+    }
     case B_getpriority:
       *out = a[0] == 6 ? proc::get_darwin_role(static_cast<int32_t>(a[1])) : Sys::ok(0);
       return true;

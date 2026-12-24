@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <initializer_list>
 #include <mutex>
@@ -160,6 +161,15 @@ int main() {
   alarm(15);  // A broken synchronization path should fail rather than hang the runner.
   shm::init();
   proc::init_first(getpid());
+  proc::LoginName user = "darwin", other = "another-user", observed{};
+  check(proc::set_login_name(user) == 0, "root records the logged-in user");
+  proc::get_login_name(observed);
+  check(!strcmp(observed, user), "session reports its configured login name");
+  proc::cred().euid = 501;
+  check(proc::set_login_name(other) == darwin::EPERM_, "unprivileged session rename is denied");
+  proc::get_login_name(observed);
+  check(!strcmp(observed, user), "denied rename leaves the login intact");
+  proc::cred().euid = 0;
   proc::Cred snapshot;
   capture_lock = true;
   check(proc::cred_of_pid(proc::self_pid(), &snapshot), "capture the real process lock");

@@ -165,6 +165,7 @@ struct Proc {
   std::atomic<uint32_t> child_events;  // only this parent's observer and waiters
   int32_t pgid;
   int32_t sid;
+  LoginName login_name;
   int32_t host_pid;
   int32_t host_pgid;
   int32_t task;
@@ -755,6 +756,7 @@ void init_first(int32_t pid) {
   p.ppid = 0;
   p.pgid = pid;
   p.sid = pid;
+  strcpy(p.login_name, "root");
   p.host_pid = getpid();
   p.host_pgid = static_cast<int32_t>(getpgrp());
   p.task = 0;
@@ -2617,6 +2619,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.parent_slot = g_self;
     p.pgid = self().pgid ? self().pgid : kProcessGroup;
     p.sid = self().sid ? self().sid : kProcessGroup;
+    memcpy(p.login_name, self().login_name, sizeof p.login_name);
     p.host_pgid = self().host_pgid;
     p.cred = self().cred;
     p.persona = self().persona;
@@ -2884,6 +2887,7 @@ trap::Sys fork() {
     p.parent_slot = g_self;
     p.pgid = self().pgid ? self().pgid : kProcessGroup;
     p.sid = self().sid ? self().sid : kProcessGroup;
+    memcpy(p.login_name, self().login_name, sizeof p.login_name);
     p.host_pgid = self().host_pgid;
     p.cred = self().cred;
     p.persona = self().persona;
@@ -3503,6 +3507,23 @@ bool start_time_of(int32_t pid, int64_t* sec, int32_t* usec) {
   *sec = at / 1000000;
   *usec = static_cast<int32_t>(at % 1000000);
   return true;
+}
+
+void get_login_name(LoginName& name) {
+  shm::Hold hold(g->lock);
+  memcpy(name, self().login_name, sizeof name);
+}
+
+int set_login_name(const LoginName& name) {
+  shm::Hold hold(g->lock);
+  if (cred().euid != 0) return d::EPERM_;
+  // Session members inherit the name at spawn/fork, keep it across exec,
+  // and start an independent copy on setsid. A session can outlive its leader.
+  for (auto& p : g->procs) {
+    if (p.used && !p.exited && p.sid == self().sid)
+      memcpy(p.login_name, name, sizeof p.login_name);
+  }
+  return 0;
 }
 
 trap::Sys setsid() {

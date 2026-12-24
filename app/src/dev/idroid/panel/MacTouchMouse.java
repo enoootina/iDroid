@@ -48,10 +48,14 @@ final class MacTouchMouse {
             cancel(time);
             return;
         }
-        if (action == MotionEvent.ACTION_POINTER_DOWN && !dragging) {
+        if (action == MotionEvent.ACTION_POINTER_DOWN && e.getPointerCount() == 2) {
             // Start at the current position so any movement before the
             // second finger arrived does not count toward scrolling.
             down.setLocation(e.getX(i), e.getY(i));
+            if (dragging) {
+                pointer(time, false);
+                dragging = false;
+            }
             trackpad.accept(down);
             cancel(time);
             twoFingers = true;

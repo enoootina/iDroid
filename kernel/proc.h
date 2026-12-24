@@ -171,6 +171,10 @@ bool is_image_fd(int fd);
 int32_t ppid_of(int32_t pid);
 // Default process group for launchd (pid 1).
 inline constexpr int32_t kProcessGroup = 1;
+// Darwin MAXLOGNAME includes storage for the session login name (sys/param.h).
+using LoginName = char[255];
+void get_login_name(LoginName& name);
+int set_login_name(const LoginName& name);
 trap::Sys setsid();
 trap::Sys getsid(int32_t pid);
 trap::Sys setpgid(int32_t pid, int32_t pgid);

@@ -1,0 +1,55 @@
+name: Safari catalogue control
+on:
+  push:
+    branches: [codex/orbit-macos-desktop-145]
+permissions:
+  contents: read
+jobs:
+  safari:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - name: Test page response, carousel and scroll in Safari
+        run: |
+          sw_vers
+          sudo safaridriver --enable
+          /usr/bin/safaridriver -p 4444 > "$RUNNER_TEMP/safaridriver.log" 2>&1 &
+          python3 - <<'PY'
+          import json, time, urllib.request
+          def call(path, body=None, method=None):
+              req = urllib.request.Request('http://127.0.0.1:4444' + path,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  headers={'Content-Type':'application/json'}, method=method)
+              with urllib.request.urlopen(req, timeout=50) as reply:
+                  return json.load(reply)['value']
+          for _ in range(25):
+              try:
+                  call('/status')
+                  break
+              except OSError:
+                  time.sleep(1)
+          caps = {'browserName':'safari','pageLoadStrategy':'eager'}
+          session = call('/session', {'capabilities':{'alwaysMatch':caps}})
+          sid = '/session/' + session['sessionId']
+          def js(expr):
+              return call(sid + '/execute/sync', {'script':expr,'args':[]})
+          try:
+              call(sid+'/url', {'url':'https://appstorrent.ru/'})
+              print('Title:',js('return document.title'))
+              def slide():
+                  return js("return document.querySelector('.swiper-slide-active')?.textContent?.trim().slice(0,100) || ''")
+              deadline=time.monotonic()+35
+              while not slide() and time.monotonic()<deadline: time.sleep(1)
+              before=slide()
+              assert before, 'carousel missing'
+              assert js("const b=document.querySelector('.controls-big .swiper-button-next'); if(b)b.click(); return !!b")
+              deadline=time.monotonic()+5
+              while slide()==before and time.monotonic()<deadline: time.sleep(.2)
+              assert slide()!=before, 'carousel did not advance'
+              js('window.scrollTo(0,750)')
+              time.sleep(1)
+              assert js('return window.scrollY')>100, 'scroll did not advance'
+              print('Carousel and scroll responded in Safari', session['capabilities']['browserVersion'])
+          finally:
+              call(sid,method='DELETE')
+          PY
