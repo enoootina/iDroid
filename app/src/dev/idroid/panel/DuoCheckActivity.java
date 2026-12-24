@@ -34,7 +34,18 @@ public class DuoCheckActivity extends Activity {
 
     private DuoHinge hinge;
     private DisplayManager displays;
-    private TextView panel, details;
+    private TextView panel, details, raw, estimate;
+    private android.widget.Button calibrate;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean refreshPending;
+    private final Runnable render = () -> { refreshPending = false; refresh(); };
+
+    private void scheduleRefresh() {
+        if (!refreshPending) {
+            refreshPending = true;
+            ui.postDelayed(render, 40);
+        }
+    }
     private int lastPanel = -1, changes;
     private final DisplayManager.DisplayListener listener = new DisplayManager.DisplayListener() {
         public void onDisplayAdded(int id) { refresh(); }
@@ -58,7 +69,12 @@ public class DuoCheckActivity extends Activity {
             changes = state.getInt("changes", 0);
         }
         displays = getSystemService(DisplayManager.class);
-        hinge = new DuoHinge(this, this::refresh);
+        hinge = new DuoHinge(this, this::scheduleRefresh);
+        if (state != null) {
+            hinge.restoreReference(state.getFloatArray("reference"));
+            hinge.standard.restore(state.getIntArray("standardAngles"));
+            hinge.vendor.restore(state.getIntArray("samsungAngles"));
+        }
         ScrollView scroll = new ScrollView(this);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
@@ -70,6 +86,16 @@ public class DuoCheckActivity extends Activity {
         line(layout, 16).setText(R.string.duo_help);
         panel = line(layout, 24);
         details = line(layout, 17);
+        raw = line(layout, 16);
+        line(layout, 16).setText(R.string.duo_table_help);
+        calibrate = new android.widget.Button(this);
+        layout.addView(calibrate);
+        calibrate.setOnClickListener(v -> {
+            if (hinge.calibrated()) hinge.clearReference();
+            else hinge.calibrate();
+            refresh();
+        });
+        estimate = line(layout, 18);
         TextView cpu = line(layout, 15);
         cpu.setTextIsSelectable(true);
         new Thread(() -> {
@@ -92,7 +118,15 @@ public class DuoCheckActivity extends Activity {
         panel.setText(inner ? R.string.duo_inner : R.string.duo_outer);
         details.setText(getString(R.string.duo_status, mode.getPhysicalWidth(), mode.getPhysicalHeight(),
                 size[0], size[1], Math.round(hinge.told(inner)),
-                getString(hinge.hasReading() ? R.string.duo_sensor : R.string.duo_fallback), changes));
+                getString(hinge.hasReading() ? (hinge.usingVendor() ? R.string.duo_samsung : R.string.duo_sensor)
+                        : R.string.duo_fallback), changes));
+        raw.setText(getString(R.string.duo_raw, hinge.standard.history(), hinge.vendor.history(),
+                getString(hinge.standard.hasIntermediate() || hinge.vendor.hasIntermediate()
+                        ? R.string.duo_yes : R.string.duo_not_seen)));
+        calibrate.setText(hinge.calibrated() ? R.string.duo_reset : R.string.duo_flat);
+        calibrate.setEnabled(hinge.calibrated() || hinge.canCalibrate());
+        double angle = hinge.tableAngle();
+        estimate.setText(Double.isNaN(angle) ? "" : getString(R.string.duo_estimate, Math.round(angle)));
     }
 
     @Override protected void onResume() {
@@ -102,6 +136,8 @@ public class DuoCheckActivity extends Activity {
         refresh();
     }
     @Override protected void onPause() {
+        ui.removeCallbacks(render);
+        refreshPending = false;
         hinge.stop();
         if (displays != null) displays.unregisterDisplayListener(listener);
         super.onPause();
@@ -112,6 +148,9 @@ public class DuoCheckActivity extends Activity {
     }
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        state.putFloatArray("reference", hinge.savedReference());
+        state.putIntArray("standardAngles", hinge.standard.snapshot());
+        state.putIntArray("samsungAngles", hinge.vendor.snapshot());
         state.putInt("panel", lastPanel);
         state.putInt("changes", changes);
     }

@@ -33,6 +33,12 @@ final class DuoHinge implements SensorEventListener {
     // On the main thread (the listener's and the activity's).
     private float degrees = -1;  // the sensor's latest since start, whole degrees; -1: none yet
     private boolean listening;
+    private Sensor vendorSensor, gravitySensor;
+    private boolean vendorListening, gravityListening;
+    final HingeSamples standard = new HingeSamples(), vendor = new HingeSamples();
+    private long vendorTime;
+    private float[] gravity, reference;
+    private boolean rawVendor;
     // Where Android last moved to the unfolded screen opening, and to the folded one closing.
     private float opensAt = 85f, closesAt = 20f;
     private int lastScreen = -1;  // the screen last seen in use: 1 the unfolded one, 0 the folded one
@@ -46,17 +52,45 @@ final class DuoHinge implements SensorEventListener {
     }
 
     boolean hasReading() { return degrees >= 0; }
+    boolean usingVendor() { return rawVendor; }
+    boolean canCalibrate() { return gravityListening && gravity != null; }
+    boolean calibrated() { return reference != null; }
+    void calibrate() { if (canCalibrate()) reference = gravity.clone(); }
+    void clearReference() { reference = null; }
+    double tableAngle() { return HingeSamples.tableAngle(reference, gravity); }
+    float[] savedReference() { return reference == null ? null : reference.clone(); }
+    void restoreReference(float[] value) { if (value != null && value.length == 3) reference = value.clone(); }
+
+    private boolean subscribe(Sensor candidate) {
+        if (candidate == null) return false;
+        try {
+            return manager.registerListener(this, candidate, SensorManager.SENSOR_DELAY_GAME, 0);
+        } catch (SecurityException unavailable) {
+            return false;
+        }
+    }
 
     void start() {
-        if (sensor == null || listening) return;
-        listening = manager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI);
+        if (manager == null || listening || vendorListening || gravityListening) return;
+        listening = subscribe(sensor);
+        for (Sensor candidate : manager.getSensorList(Sensor.TYPE_ALL)) {
+            if ("com.samsung.sensor.folding_angle".equals(candidate.getStringType())) {
+                if (subscribe(candidate)) {
+                    vendorSensor = candidate;
+                    vendorListening = true;
+                    break;
+                }
+            }
+        }
+        gravitySensor = manager.getDefaultSensor(Sensor.TYPE_GRAVITY);
+        gravityListening = subscribe(gravitySensor);
     }
 
     void stop() {
-        if (!listening) return;
-        manager.unregisterListener(this);
-        listening = false;
-        // What the hinge did meanwhile is not seen: neither its angle nor a move of the screen.
+        if (manager != null) manager.unregisterListener(this);
+        listening = vendorListening = gravityListening = false;
+        gravity = null;
+        vendorTime = 0;
         degrees = -1;
         lastScreen = -1;
     }
@@ -84,8 +118,28 @@ final class DuoHinge implements SensorEventListener {
 
     @Override
     public void onSensorChanged(SensorEvent e) {
-        float d = Math.max(0f, Math.min(180f, Math.round(e.values[0])));
-        if (d == degrees) return;
+        if (e.sensor == gravitySensor) {
+            if (!gravityListening || e.values.length < 3) return;
+            boolean first = gravity == null;
+            if (first) gravity = new float[3];
+            System.arraycopy(e.values, 0, gravity, 0, 3);
+            if (first || calibrated()) changed.run();
+            return;
+        }
+        if (e.values.length == 0 || !HingeSamples.valid(e.values[0])) return;
+        float d = e.values[0];
+        if (vendorListening && e.sensor == vendorSensor) {
+            vendor.add(d);
+            vendorTime = e.timestamp;
+            rawVendor = true;
+        } else if (listening && e.sensor == sensor) {
+            standard.add(d);
+            if (vendorTime != 0 && e.timestamp - vendorTime < 500_000_000L) {
+                changed.run();
+                return;
+            }
+            rawVendor = false;
+        } else return;
         degrees = d;
         changed.run();
     }

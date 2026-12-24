@@ -12,4 +12,12 @@
     <string name="duo_status">Android display: %1$d × %2$d px\nDuo panel: %3$d × %4$d px\nProfile hinge angle: %5$d° (%6$s)\nPanel switches: %7$d</string>
     <string name="duo_sensor">hinge sensor</string>
     <string name="duo_fallback">estimated from active display</string>
+    <string name="duo_samsung">Samsung</string>
+    <string name="duo_raw">Android sensor: %1$s\nSamsung sensor: %2$s\nAngles other than 0°, 90° and 180° observed: %3$s</string>
+    <string name="duo_yes">yes</string>
+    <string name="duo_not_seen">none yet</string>
+    <string name="duo_table_help">For a tilt estimate, unfold the phone to 180° and lay it screen up on a table. Tap the button. Keep one half flat and slowly lift the other. If the estimate stays near 180°, try lifting the opposite half.</string>
+    <string name="duo_flat">Set this position to 180°</string>
+    <string name="duo_reset">Reset calibration</string>
+    <string name="duo_estimate">Tilt estimate: %1$d°</string>
 </resources>

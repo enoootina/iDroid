@@ -12,4 +12,12 @@
     <string name="duo_status">Экран Android: %1$d × %2$d пикс.\nПанель Duo: %3$d × %4$d пикс.\nУгол для профиля: %5$d° (%6$s)\nСмен экрана: %7$d</string>
     <string name="duo_sensor">датчик шарнира</string>
     <string name="duo_fallback">по активному экрану</string>
+    <string name="duo_samsung">Samsung</string>
+    <string name="duo_raw">Датчик Android: %1$s\nДатчик Samsung: %2$s\nБыли углы кроме 0°, 90° и 180°: %3$s</string>
+    <string name="duo_yes">да</string>
+    <string name="duo_not_seen">пока не зарегистрированы</string>
+    <string name="duo_table_help">Для оценки по наклону раскройте телефон до 180° и положите экраном вверх на стол. Нажмите кнопку. Оставьте одну половину на столе, вторую медленно поднимите. Если оценка остаётся около 180°, повторите с другой половиной.</string>
+    <string name="duo_flat">Принять положение за 180°</string>
+    <string name="duo_reset">Сбросить калибровку</string>
+    <string name="duo_estimate">Оценка по наклону: %1$d°</string>
 </resources>
