@@ -15,6 +15,7 @@ jobs:
         run: |
           sudo apt-get -qq update
           sudo apt-get -qq install webkit2gtk-driver xvfb
+          curl -L --connect-timeout 8 --max-time 25 -sS -o /tmp/catalog.html -w 'Catalogue HTTP %{http_code}, first byte %{time_starttransfer}, total %{time_total}\n' https://appstorrent.ru/ || true
           Xvfb :90 -screen 0 1280x900x24 >/tmp/display.log 2>&1 &
           WebKitWebDriver --port=4444 >/tmp/driver.log 2>&1 &
           python3 - <<'PY'
@@ -31,19 +32,26 @@ jobs:
                   break
               except OSError:
                   time.sleep(1)
-          caps = {'browserName':'MiniBrowser','pageLoadStrategy':'eager'}
+          caps = {'browserName':'MiniBrowser','pageLoadStrategy':'none'}
           session = call('/session', {'capabilities':{'alwaysMatch':caps}})
           sid = '/session/' + session['sessionId']
           def js(expr):
               return call(sid + '/execute/sync', {'script':expr,'args':[]})
           try:
+              call(sid+'/url', {'url':'data:text/html,<title>Orbit-control</title>'})
+              for _ in range(20):
+                  if js('return document.title')=='Orbit-control': break
+                  time.sleep(.25)
+              assert js('return document.title')=='Orbit-control'
+              print('Local control passed',flush=True)
               call(sid+'/url', {'url':'https://appstorrent.ru/'})
               print('Title:',js('return document.title'))
               def slide():
                   return js("return document.querySelector('.swiper-slide-active')?.textContent?.trim().slice(0,100) || ''")
-              deadline=time.monotonic()+35
+              deadline=time.monotonic()+90
               while not slide() and time.monotonic()<deadline: time.sleep(1)
               before=slide()
+              print('Document state:', js('return [location.hostname,document.readyState,document.title,document.images.length,performance.getEntriesByType("resource").length]'),flush=True)
               assert before, 'carousel missing'
               assert js("const b=document.querySelector('.controls-big .swiper-button-next'); if(b)b.click(); return !!b")
               deadline=time.monotonic()+5
