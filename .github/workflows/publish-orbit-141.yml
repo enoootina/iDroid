@@ -1,0 +1,35 @@
+name: Publish signed Orbit 1.41
+on:
+  push:
+    branches: [release/orbit-1.41-signed]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51480584099
+          name: orbit-unsigned
+          path: base
+      - name: Verify the exact signed release file
+        run: |
+          echo 'e4956f1684e5dbffb3c324a03f67314dcda9233d8620f6923c4ed5043573ea2c  base/orbit.apk' | sha256sum -c -
+          zstd -qd --patch-from=base/orbit.apk .github/orbit-1.41-signed.zst -o Orbit-1.41.apk
+          echo 'f49519b0a62a13598dd64241b4d3d5889a4210b843abc9c14141d780c11d8b43  Orbit-1.41.apk' > Orbit-1.41.apk.sha256
+          sha256sum -c Orbit-1.41.apk.sha256
+          echo '2defad215d7ff52968a409cde528cdaef7918b115e276b8e3378ca7a178e4180  base/apksigner.jar' | sha256sum -c -
+          java -jar base/apksigner.jar verify --print-certs Orbit-1.41.apk | grep -F 'certificate SHA-256 digest: 811c1c7363acc31424240ae0af3d01ca0ef1ae5215a44d19c8d899e8d687a8c2'
+      - name: Publish APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create orbit-1.41 Orbit-1.41.apk Orbit-1.41.apk.sha256 \
+            --target 9716fff4a7fa4563ca4b3af1af7651a1cb3d1254 --title 'Orbit 1.41' \
+            --notes 'Signed Orbit update for Android (dev.idroid.orbit, version code 10041). Includes macOS Wi-Fi scan refresh and Russian/English keyboard layout synchronization. On-device verification is pending.'
