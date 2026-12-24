@@ -1,0 +1,35 @@
+name: Publish signed Orbit 1.44
+on:
+  push:
+    branches: [release/orbit-1.44-signed]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51495704898
+          name: orbit-unsigned
+          path: base
+      - name: Verify the exact signed update
+        run: |
+          echo '90a70282b1f19a31ef7893b0a8a86b016a38e51547752c600e36a7ca796beabd  base/orbit.apk' | sha256sum -c -
+          echo '2defad215d7ff52968a409cde528cdaef7918b115e276b8e3378ca7a178e4180  base/apksigner.jar' | sha256sum -c -
+          zstd -qd --patch-from=base/orbit.apk .github/orbit-1.44-signed.zst -o Orbit-1.44.apk
+          echo '1834726033baec67e2bd6f5ffd949d4d05b2725456272b2a9e0ba2bfa9532630  Orbit-1.44.apk' > Orbit-1.44.apk.sha256
+          sha256sum -c Orbit-1.44.apk.sha256
+          java -jar base/apksigner.jar verify --print-certs Orbit-1.44.apk | grep -F 'certificate SHA-256 digest: 811c1c7363acc31424240ae0af3d01ca0ef1ae5215a44d19c8d899e8d687a8c2'
+      - name: Publish test APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create orbit-1.44 Orbit-1.44.apk Orbit-1.44.apk.sha256 \
+            --target 5bd400ae3225ca9ea5d90e4a41f5650b7ba0d22e --title 'Orbit 1.44' --prerelease \
+            --notes 'Signed test update for dev.idroid.orbit, version code 10044. The macOS Wi-Fi bridge now returns timestamped scan records, emits scan-cache updates and supports a held scan. macOS Bluetooth has a raw H4 serial bridge, an IORegistry service and an on-demand bluetoothd launch job. Tested on ARM64 with simulated peers. Discovery, pairing, Safari and Settings password changes are unverified on a Fold 7.'
