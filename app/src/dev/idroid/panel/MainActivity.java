@@ -232,6 +232,9 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         macRoot = all;
         all.addView(panel);
+        panel.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> {
+            if (r-l != oright-ol || b-t != ob-ot) observeMacDisplay();
+        });
         external = new ExternalDisplay(this, panel, new ExternalDisplay.Host() {
             @Override
             public void onExternalDisplayChanged(boolean available, boolean active, String label) {
@@ -317,9 +320,26 @@ public final class MainActivity extends Activity {
     }
 
     private void observeMacDisplay() {
-        if (!mac || !resumed || isInPictureInPictureMode()) return;
-        if (macFoldDisplay == null) macFoldDisplay = new MacFoldDisplay(this);
-        macFoldDisplay.observe(currentDisplay());
+        if (!mac) return;
+        android.view.Display d = currentDisplay();
+        if (d == null || d.getDisplayId() != android.view.Display.DEFAULT_DISPLAY ||
+                isInMultiWindowMode() || isInPictureInPictureMode()) {
+            Device.macWindow(0, 0);
+            if (macFoldDisplay != null) macFoldDisplay.pause();
+            return;
+        }
+        android.graphics.Rect bounds = new android.graphics.Rect();
+        if (Build.VERSION.SDK_INT >= 30) {
+            bounds.set(getWindowManager().getCurrentWindowMetrics().getBounds());
+        } else {
+            d.getRectSize(bounds);
+        }
+        int w = Math.max(bounds.width(), bounds.height()), h = Math.min(bounds.width(), bounds.height());
+        if (w <= 0 || h <= 0) return;
+        Device.macWindow(w, h);
+        if (!resumed || panel == null) return;
+        if (macFoldDisplay == null) macFoldDisplay = new MacFoldDisplay(this, panel);
+        macFoldDisplay.observe(w, h);
     }
 
     private void syncGuestDisplay() {

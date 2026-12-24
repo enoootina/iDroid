@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="orbit_fold_title">Разрешение macOS %1$s</string>
+    <string name="orbit_fold_restart">В текущем сеансе macOS не удалось включить разрешение на весь экран. Сохраните открытые документы. Для применения нового разрешения потребуется перезапуск macOS.</string>
+    <string name="orbit_duo_check">Проверка iPhone Duo</string>
+    <string name="orbit_duo_detail">Проверить возможности процессора, доступные Orbit</string>
+</resources>

@@ -657,6 +657,13 @@ final class Kernel {
         boot(c);
     }
 
+    static synchronized boolean restartMacForDisplay(Context c, String target, String previous) {
+        if (Device.current(c) != Device.MAC || !target.equals(effectiveMacPanelSpec(c))
+                || !previous.equals(probeRunningMacPanelSpec(c)) || !hasFirmware(c)) return false;
+        restartMac(c);
+        return true;
+    }
+
     /**
      * The macOS panel specification the next boot will actually use: the desktop's
      * geometry after any valid --panel in ikernel.args. Shared with SettingsActivity so

@@ -362,6 +362,22 @@ final class MacDesktop {
         return new int[] {p.width, p.height, p.dpi};
     }
 
+    static int[] resolveWindowGeometry(int cap, int w, int h, int dpi) {
+        if (w > 0 && h > 0) {
+            double scale = Math.max(1.0, Math.max(1280.0 / w, 720.0 / h));
+            w = (int)Math.round(w * scale);
+            h = (int)Math.round(h * scale);
+        }
+        return resolveLocalGeometry(cap, w, h, dpi);
+    }
+
+    static boolean fits(int w, int h, int frameW, int frameH) {
+        if (w <= 0 || h <= 0 || frameW <= 0 || frameH <= 0) return false;
+        // Allow at most two drawing pixels lost to rounding an even framebuffer.
+        return Math.abs((long)w * frameH - (long)h * frameW)
+                <= 2L * Math.max(Math.max(w, h), Math.max(frameW, frameH));
+    }
+
     static String panelSpec(int[] geom) {
         return geom[0] + "x" + geom[1] + "@" + geom[2];
     }

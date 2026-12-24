@@ -314,10 +314,22 @@ enum Device {
         }
     }
 
+    // Actual full-screen window bounds, after Android has switched physical panels.
+    // Update before boot as well as during configuration changes.
+    private static volatile long localMacWindow;
+    static void macWindow(int w, int h) {
+        localMacWindow = w <= 0 || h <= 0 ? 0 : (long)Math.max(w,h) << 32 | Math.min(w,h);
+    }
+
     /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
         android.view.Display external = ExternalDisplay.pickBootDisplay(c);
         int[] dm = external != null ? displayMetrics(c, external) : macLocalDisplayMetrics(c);
+        long window = localMacWindow;
+        if (external == null && window != 0) {
+            return MacDesktop.resolveWindowGeometry(MacResolutionCap.current(c).maxWidth,
+                    (int)(window >>> 32), (int)window, dm[2]);
+        }
         return MacDesktop.resolvePanelGeometry(
                 MacDesktopPrefs.load(c), external != null, MacResolutionCap.current(c).maxWidth,
                 dm[0], dm[1], dm[2]);

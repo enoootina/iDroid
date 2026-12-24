@@ -3163,6 +3163,8 @@ public final class SettingsActivity extends Activity {
         body.addView(head);
 
         LinearLayout g = group(null);
+        row(g, getString(R.string.orbit_duo_check), getString(R.string.orbit_duo_detail),
+                v -> startActivity(new Intent(this, DuoCheckActivity.class)));
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking || updateFinished) applyUpdateResult(updateDetail);
         ui.switchRow(g, getString(R.string.settings_beta), getString(R.string.settings_beta_detail), UpdateCheck.beta(this),

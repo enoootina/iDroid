@@ -1345,6 +1345,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         c.restore();
     }
 
+    boolean macFrameFits(int w, int h) {
+        synchronized (lock) {
+            if (frame != null) return MacDesktop.fits(w, h, frame.getWidth(), frame.getHeight());
+        }
+        long size = DisplayLink.frameSize();
+        return MacDesktop.fits(w, h, (int)(size >>> 32), (int)size);
+    }
+
     /**
      * Lays the panel out again where the host's pictures are a size the rectangle was not made
      * for. The main thread's: the link calls it through DisplayLink.onFrameSize, and a draw does

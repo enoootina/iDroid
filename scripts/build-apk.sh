@@ -89,6 +89,12 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
+# The two read-only register probes run separately so an unavailable MRS cannot end the app.
+for reg in 1 2; do
+  "$CC" -nostdlib -static-pie -Wl,-e,_start,-z,max-page-size=16384 -DISAR$reg \
+    app/jni/duo-register.S -o "$O/lib/arm64-v8a/libisar$reg.so"
+done
+(cd "$O" && zip -q base.apk lib/arm64-v8a/libisar1.so lib/arm64-v8a/libisar2.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets

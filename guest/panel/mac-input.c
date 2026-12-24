@@ -263,16 +263,18 @@ static void fit_desktop(int fd) {
   CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
   CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
   if (current && modes) {
-    CGDisplayModeRef best = current;
-    double score = mac_mode_error(CGDisplayModeGetWidth(current), CGDisplayModeGetHeight(current), w, h);
+    CGDisplayModeRef best = NULL;
+    double score = INFINITY;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
       CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
       if (!CGDisplayModeIsUsableForDesktopGUI(m)) continue;
+      double mw = CGDisplayModeGetWidth(m), mh = CGDisplayModeGetHeight(m);
+      if (fabs(mw*h - mh*w) > 2.0 * fmax(fmax(w,h),fmax(mw,mh))) continue;
       double error = mac_mode_error(CGDisplayModeGetWidth(m), CGDisplayModeGetHeight(m), w, h);
-      if (error + 1e-8 < score) { best = m; score = error; }
+      if (error + 1e-8 < score || (fabs(error-score) < 1e-8 && CGDisplayModeGetIODisplayModeID(m) == CGDisplayModeGetIODisplayModeID(current))) { best = m; score = error; }
     }
-    if (best == current || CGDisplaySetDisplayMode(display, best, NULL) == kCGErrorSuccess)
-      (void)write(fd, "D", 1);
+    if (best && (CGDisplayModeGetIODisplayModeID(best) == CGDisplayModeGetIODisplayModeID(current) || CGDisplaySetDisplayMode(display, best, NULL) == kCGErrorSuccess))
+      (void)write(fd, "F", 1);
   }
   if (modes) CFRelease(modes);
   if (current) CGDisplayModeRelease(current);
@@ -295,7 +297,7 @@ static void request(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) {
     }
     if ((byte == 'E' || byte == 'R') && select_ime_layout(byte)) (void)write(fd, &byte, 1);
     if (byte == 'M') menu_bar(fd);
-    if (byte == 'D') fit_desktop(fd);
+    if (byte == 'F') fit_desktop(fd);
     if (byte == 'G' || byte == 'P') clipboard(fd, byte == 'G');
   }
   CFFileDescriptorInvalidate(ref);

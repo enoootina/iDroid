@@ -7,6 +7,7 @@ if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-macos-desktop-142 ]]; then GITHUB_RU
 if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-macos-desktop-145 ]]; then GITHUB_RUN_NUMBER=45; fi
 if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-ios-account-146 ]]; then GITHUB_RUN_NUMBER=46; fi
 if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-macos-fold-147 ]]; then GITHUB_RUN_NUMBER=47; fi
+if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-macos-fold-148 ]]; then GITHUB_RUN_NUMBER=48; fi
 export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
 export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"

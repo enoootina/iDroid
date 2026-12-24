@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="orbit_fold_title">Fit macOS to %1$s</string>
+    <string name="orbit_fold_restart">The running Mac has no display mode that fills this screen. Save open documents before restarting macOS to apply the new resolution.</string>
+    <string name="orbit_duo_check">iPhone Duo compatibility</string>
+    <string name="orbit_duo_detail">Read the processor features available to Orbit</string>
+</resources>

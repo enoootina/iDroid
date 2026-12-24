@@ -18,6 +18,10 @@ public final class MacDesktopTest {
     }
 
     public static void main(String[] args) {
+        check(!MacDesktop.fits(1536,1380,1536,658), "cover frame cannot fill the unfolded screen");
+        check(MacDesktop.fits(1536,1380,768,690), "HiDPI inner frame fills the unfolded screen");
+        int[] reduced = MacDesktop.resolveWindowGeometry(0, 960, 864, 240);
+        check(MacDesktop.fits(960,864,reduced[0],reduced[1]), "low-resolution inner window retains aspect");
         // Default mode per Android API level
         check(MacDesktop.Mode.defaultModeForApi(26) == MacDesktop.Mode.MIRROR_SDK, "API 26");
         check(MacDesktop.Mode.defaultModeForApi(28) == MacDesktop.Mode.MIRROR_SDK, "API 28");
