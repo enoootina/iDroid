@@ -1,0 +1,41 @@
+name: Publish signed Orbit 1.45
+on:
+  push:
+    branches: [release/orbit-1.45-signed]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51557162669
+          name: orbit-unsigned
+          path: base
+      - name: Verify the exact signed update
+        run: |
+          echo '5044a940b8738af601ae0a3a33b843ff4307ab1ec693f513d6373e3c9b08a8c6  base/orbit.apk' | sha256sum -c -
+          echo '2defad215d7ff52968a409cde528cdaef7918b115e276b8e3378ca7a178e4180  base/apksigner.jar' | sha256sum -c -
+          zstd -qd --patch-from=base/orbit.apk .github/orbit-1.45-signed.zst -o Orbit-1.45.apk
+          echo '78c4ce6351feb0cf4203cc5778f7398f875ba0808e0cc3f2ca74dcc40038199e  Orbit-1.45.apk' > Orbit-1.45.apk.sha256
+          sha256sum -c Orbit-1.45.apk.sha256
+          java -jar base/apksigner.jar verify --print-certs Orbit-1.45.apk | grep -F 'certificate SHA-256 digest: 811c1c7363acc31424240ae0af3d01ca0ef1ae5215a44d19c8d899e8d687a8c2'
+      - name: Publish test APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create orbit-1.45 Orbit-1.45.apk Orbit-1.45.apk.sha256 \
+            --target 2263632e3310c9009172025c1a2d087d890f3e5a --title 'Orbit 1.45' --prerelease \
+            --notes 'Signed Orbit 1.45 test update for dev.idroid.orbit, version code 10045. Guest session login names survive across calls, a direct mouse drag can hand off to two-finger scrolling, and bulk directory enumeration reports ERANGE when the next record needs a larger buffer. End-to-end Settings authorization and Safari on the Fold require device verification.'
+      - name: Download the published APK and compare it byte for byte
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --max-time 120 \
+            https://github.com/enoootina/iDroid/releases/download/orbit-1.45/Orbit-1.45.apk -o published.apk
+          cmp Orbit-1.45.apk published.apk
+          sha256sum published.apk
