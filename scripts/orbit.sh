@@ -70,16 +70,13 @@ Path('scripts/orbit-ui.sh').write_text(s)
 PY
 sh scripts/orbit-ui.sh
 BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-if [ -f aligned.apk ]; then
-  echo '0a6bcdeda95c489224ae1e3b7a287c3b06e77154ac6aa6bc95838ccf900f0057  aligned.apk' | sha256sum -c -
-else
-  curl -fsSL --retry 3 https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk -o aligned.apk
-  echo '0e632a9bbe62bbdfd4267ddd5304713addc631668100523ff44f75895b31c841  aligned.apk' | sha256sum -c -
-  "$BT/apksigner" verify aligned.apk
-fi
+# Carry the original 1.40 resources from its published CI build. Verify the inner
+# APK against the digest emitted by that run before reading any of its entries.
+base_apk=build/orbit-140-base/orbit.apk
+echo "e27115b62bb547500ec8f22ae76cc1b716f4195fbe4354984459ab3d0d6a01a0  $base_apk" | sha256sum -c -
 python3 - <<'PY'
 import os,zipfile,pathlib
-with zipfile.ZipFile('aligned.apk') as old,zipfile.ZipFile('build/apk/base.apk') as ui,zipfile.ZipFile('unsigned.apk','w') as dst:
+with zipfile.ZipFile('build/orbit-140-base/orbit.apk') as old,zipfile.ZipFile('build/apk/base.apk') as ui,zipfile.ZipFile('unsigned.apk','w') as dst:
     helper='assets/daemons-mac/idroid-mac-input'
     rebuilt=pathlib.Path('build/guest-installer/idroid-mac-input').read_bytes()
     for x in ui.infolist():

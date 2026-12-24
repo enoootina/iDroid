@@ -63,11 +63,11 @@ jobs:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
       - uses: actions/download-artifact@v7
-        continue-on-error: true
         with:
           github-token: ${{ github.token }}
-          run-id: 51193725653
-          name: macos-aligned-unsigned
+          run-id: 51399225108
+          name: orbit-unsigned
+          path: build/orbit-140-base
       - name: Test Wi-Fi permission changes and reconnects
         run: python3 -m unittest discover -s tests/host -p test_wifi_link.py
       - uses: actions/download-artifact@v7
