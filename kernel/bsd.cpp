@@ -3461,6 +3461,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (req == 0x2000740du || req == 0x2000740eu)
           return host(ioctl(fd, req == 0x2000740du ? TIOCEXCL : TIOCNXCL));
         if (req == 0x2000745eu) return host(tcdrain(fd));
+        if (req == 0x4004746au) {  // TIOCMGET
+          int lines = bluetooth::mac_modem_lines(0, 0);
+          return copy_out(a[2], &lines, sizeof lines) ? Sys::ok() : Sys::fail(d::EFAULT_);
+        }
+        if (req == 0x8004746du || req == 0x8004746cu || req == 0x8004746bu) {
+          unsigned bits;
+          if (!copy_in(&bits, a[2], sizeof bits)) return Sys::fail(d::EFAULT_);
+          if (req == 0x8004746du) bluetooth::mac_modem_lines(bits, 0x006);  // TIOCMSET
+          else if (req == 0x8004746cu) bluetooth::mac_modem_lines(bits, 0);  // TIOCMBIS
+          else bluetooth::mac_modem_lines(0, bits);                          // TIOCMBIC
+          return Sys::ok();
+        }
+        if (req == 0x20007479u || req == 0x20007478u) {  // TIOCSDTR / TIOCCDTR
+          bluetooth::mac_modem_lines(req == 0x20007479u ? 2 : 0, 2);
+          return Sys::ok();
+        }
         if (req == 0x80085402u) {
           uint64_t speed = 0;
           if (!copy_in(&speed, a[2], sizeof speed)) return Sys::fail(d::EFAULT_);

@@ -45,7 +45,10 @@ bool mac_guest = false;
 bool mac() { return mac_guest; }
 bool phone() { return !mac_guest; }
 }
-namespace commpage { uint64_t absolute_time() { return 240000000; } }
+namespace commpage {
+uint64_t test_ticks = 240000000;
+uint64_t absolute_time() { return test_ticks; }
+}
 bool g_carplay = false;
 char g_exe_path[1024]{};
 
@@ -876,6 +879,7 @@ void test_mac_scan_cache() {
   held[0x34] = 3;
   check(!a80211_set(10, held, sizeof held).err, "read held macOS scan table");
   check(!recv_kev(fd, &event, 30), "held scan does not complete another live request");
+  commpage::test_ticks += 24000000;  // Reading the cached observation later must not refresh its timestamp.
   for (int pass = 0; pass < 2; ++pass) {
     uint8_t record[2280]{};
     check(!a80211_get(11, record, sizeof record).err, "enumerate cached network again");

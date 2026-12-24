@@ -801,6 +801,7 @@ struct Central {
 };
 
 std::atomic<dev_t> mac_slave_device{0};
+std::atomic<unsigned> mac_output_lines{0};
 
 struct Transport {
   int commands, events, lease = -1;
@@ -1059,6 +1060,16 @@ bool is_mac_tty(int fd) {
   return device && !fstat(fd, &st) && S_ISCHR(st.st_mode) && st.st_rdev == device;
 }
 
+// Darwin line bits for the virtual UART. CTS, carrier and DSR describe
+// the connected endpoint. DTR and RTS follow the owning client's requests.
+int mac_modem_lines(unsigned set, unsigned clear) {
+  unsigned old = mac_output_lines.load(), next;
+  do {
+    next = ((old & ~clear) | set) & 0x006;
+  } while (!mac_output_lines.compare_exchange_weak(old, next));
+  return next | 0x020 | 0x040 | 0x100;
+}
+
 // macOS BlueTool and bluetoothd open a single raw H4 serial stream in succession.
 int open_mac_tty(int flags, const uint8_t address[6]) {
   if (!socket_path || (flags & O_ACCMODE) != O_RDWR) { errno = EACCES; return -1; }
@@ -1086,6 +1097,7 @@ int open_mac_tty(int flags, const uint8_t address[6]) {
   if (tcsetattr(slave, TCSANOW, &settings)) return fail(errno);
   struct stat st{};
   if (fstat(slave, &st)) return fail(errno);
+  mac_output_lines.store(0x006);
   mac_slave_device.store(st.st_rdev);
   auto* transport = new Transport{master, master, lease};
   memcpy(transport->mac_address, address, 6);

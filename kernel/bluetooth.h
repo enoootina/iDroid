@@ -24,6 +24,7 @@ inline bool mac_tty_client(const char* exe) {
   return daemon(exe) || !strcmp(exe, "/usr/sbin/BlueTool");
 }
 bool is_mac_tty(int fd);
+int mac_modem_lines(unsigned set, unsigned clear);
 int open_mac_tty(int flags, const uint8_t address[6]);
 int open_endpoint(bool commands, int flags);
 

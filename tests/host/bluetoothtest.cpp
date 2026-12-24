@@ -58,6 +58,9 @@ static void test_mac_serial() {
   int fd = open_mac_tty(O_RDWR, address);
   assert(fd >= 0 && isatty(fd) && is_mac_tty(fd));
   assert(open_mac_tty(O_RDWR, address) < 0 && errno == EBUSY);
+  assert(mac_modem_lines(0, 0) == 0x166);
+  assert(mac_modem_lines(0, 4) == 0x162);
+  assert(mac_modem_lines(4, 6) == 0x164);
   send_bytes(fd, {1});
   send_bytes(fd, {3,12,0});
   assert(event(fd) == Bytes({4,14,4,1,3,12,0}));

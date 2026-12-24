@@ -181,10 +181,12 @@ struct Shared {
   bool has_latest_scans = false;
   uint32_t latest_scan_seq = 0;
   uint32_t latest_scan_count = 0;
+  uint64_t latest_scan_ns = 0;
   ScanEntry latest_scans[kMaxScanResults]{};
   bool has_active_scans = false;
   bool scan_enumerating = false;
   uint32_t active_scan_count = 0;
+  uint64_t active_scan_ns = 0;
   uint32_t scan_index = 0;
   uint32_t scan_channel_count = 0;
   uint32_t scan_channels[kMaxScanChannels]{};
@@ -508,7 +510,11 @@ size_t copy_raw_ies(const ScanEntry& e, uint8_t* dst, size_t cap) {
 
 // Fills apple80211_scan_result (iOS 27.2.1 2280-byte layout: elements_length at +0x8a,
 // elements data starting at +0x8c).
-Sys fill_scan_entry(const A80211Req& req, const ScanEntry& e) {
+uint64_t scan_clock_ns() {
+  return commpage::ticks_to_ns_saturating(commpage::absolute_time());
+}
+
+Sys fill_scan_entry(const A80211Req& req, const ScanEntry& e, uint64_t observed_ns) {
   if (!req.req_data || req.req_len < 0x90) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
 
@@ -557,8 +563,7 @@ Sys fill_scan_entry(const A80211Req& req, const ScanEntry& e) {
   memcpy(buf + 0x8a, &ie_len16, 2);
 
   if (identity::mac() && req.req_len >= sizeof buf) {
-    const uint64_t ns = commpage::ticks_to_ns_saturating(commpage::absolute_time());
-    memcpy(buf + kTimestampOffset, &ns, sizeof ns);
+    memcpy(buf + kTimestampOffset, &observed_ns, sizeof observed_ns);
   }
   return give_guest(req, buf, sizeof buf) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
@@ -609,7 +614,7 @@ Sys fill_scan_result_from_report(const A80211Req& req, const Report& r) {
       }
     }
   }
-  return fill_scan_entry(req, e);
+  return fill_scan_entry(req, e, identity::mac() ? scan_clock_ns() : 0);
 }
 
 static constexpr uint16_t kSupportedFreqs[] = {
@@ -623,6 +628,7 @@ constexpr size_t kNumSupportedFreqs = sizeof(kSupportedFreqs) / sizeof(kSupporte
 void snapshot_scans_locked() {
   g_shared->has_active_scans = g_shared->has_latest_scans;
   g_shared->active_scan_count = g_shared->latest_scan_count;
+  g_shared->active_scan_ns = g_shared->latest_scan_ns;
   g_shared->scan_index = 0;
   std::copy_n(g_shared->latest_scans, g_shared->active_scan_count, g_shared->active_scans);
 }
@@ -805,6 +811,7 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
         return Sys::fail(d::EIO_);
       }
       ScanEntry found{};
+      uint64_t observed_ns = 0;
       bool wake_scan = false;
       bool use_scan_table = false;
       bool have_entry = false;
@@ -816,6 +823,7 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
             const ScanEntry& cand = g_shared->active_scans[g_shared->scan_index++];
             if (channel_matches_scan_locked(freq_to_channel(cand.frequency))) {
               found = cand;
+              observed_ns = g_shared->active_scan_ns;
               have_entry = true;
               break;
             }
@@ -843,7 +851,7 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       }
       if (wake_scan) shm::futex_wake_all(&g_shared->event_seq);
       if (!have_entry) return Sys::fail(d::EIO_);
-      return use_scan_table ? fill_scan_entry(req, found) : fill_scan_result_from_report(req, r);
+      return use_scan_table ? fill_scan_entry(req, found, observed_ns) : fill_scan_result_from_report(req, r);
     }
     case 390:  // BATCH_SCAN_RESULT cursor -> EIO signals end of batch list
       return Sys::fail(d::EIO_);
@@ -1279,13 +1287,17 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
     const bool changed = n != g_shared->latest_scan_count ||
         (n && memcmp(entries, g_shared->latest_scans, n * sizeof(ScanEntry)) != 0);
     g_shared->latest_scan_seq = scan_seq;
+    if (mac) g_shared->latest_scan_ns = scan_clock_ns();
     g_shared->latest_scan_count = static_cast<uint32_t>(n);
     g_shared->has_latest_scans = (n > 0);
     for (size_t i = 0; i < n; ++i) g_shared->latest_scans[i] = entries[i];
 
     // Keep an active SCAN_RESULT enumeration pinned from SCAN_REQ through the terminating EIO;
     // only replace active_scans and announce SCAN_DONE when no enumeration is in progress.
-    if (mac && !changed) return;
+    if (mac && !changed) {
+      if (!g_shared->scan_enumerating) g_shared->active_scan_ns = g_shared->latest_scan_ns;
+      return;
+    }
     if (g_shared->scan_enumerating && !g_shared->has_active_scans &&
         !g_shared->scan_index && n > 0) {
       // The associated-network fallback has not been read. Let the outstanding
