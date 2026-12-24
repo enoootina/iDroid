@@ -1,0 +1,35 @@
+name: Publish signed Orbit 1.42
+on:
+  push:
+    branches: [release/orbit-1.42-signed]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51486621684
+          name: orbit-unsigned
+          path: base
+      - name: Verify the exact signed update
+        run: |
+          echo '04daae7e09815c0bf6d64610f48f2730ef2277b1d816f203344db2b2f007cd1b  base/orbit.apk' | sha256sum -c -
+          echo '2defad215d7ff52968a409cde528cdaef7918b115e276b8e3378ca7a178e4180  base/apksigner.jar' | sha256sum -c -
+          zstd -qd --patch-from=base/orbit.apk .github/orbit-1.42-signed.zst -o Orbit-1.42.apk
+          echo 'ef0684578a5f9fe82f76eba8319b21fdccb31786713b2de1a74b51441cfa9754  Orbit-1.42.apk' > Orbit-1.42.apk.sha256
+          sha256sum -c Orbit-1.42.apk.sha256
+          java -jar base/apksigner.jar verify --print-certs Orbit-1.42.apk | grep -F 'certificate SHA-256 digest: 811c1c7363acc31424240ae0af3d01ca0ef1ae5215a44d19c8d899e8d687a8c2'
+      - name: Publish test APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create orbit-1.42 Orbit-1.42.apk Orbit-1.42.apk.sha256 \
+            --target 376e87c6277e0ea54d02b80221f0543588d8f0b2 --title 'Orbit 1.42' --prerelease \
+            --notes 'Signed test update for dev.idroid.orbit, version code 10042. Fixes delivery of updated Wi-Fi results arriving during enumeration. Adds crash timestamps and macOS report collection. Guest Settings password rejection, opendirectoryd crash, Appstorrent in guest Safari and Bluetooth discovery on macOS remain unresolved. The APK has not been tested on a physical Fold.'
