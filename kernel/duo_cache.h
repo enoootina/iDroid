@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "duo_pages.h"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -15,6 +17,7 @@ struct CachePart {
   std::array<uint8_t, 16> uuid{};
   uint64_t signature_offset = 0;
   uint64_t signature_size = 0;
+  CodePages pages;
 };
 
 // Retain the exact read-only descriptors inspected, for later signature validation.
@@ -27,4 +30,6 @@ struct CacheSet {
 };
 
 bool open_cache_set(int directory, CacheSet& result, std::string& error);
+bool open_verified_cache_set(int directory, const SystemTrustCache& trust, CacheSet& result,
+                             std::string& error);
 }  // namespace idroid::duo

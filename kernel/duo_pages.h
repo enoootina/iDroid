@@ -2,13 +2,29 @@
 #pragma once
 
 #include <array>
-
-#include "duo_cache.h"
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
 
 namespace idroid::duo {
-// Passing this check establishes content integrity against the primary SHA-256
-// CodeDirectory. Its identity must separately match trusted release metadata.
+struct CachePart;
 using CdHash = std::array<uint8_t, 20>;
+
+// All slot hashes are copied from a single CodeDirectory snapshot. Keep the
+// descriptor with its part, and check this table on every read into host memory.
+class CodePages {
+ public:
+  bool load(const CachePart& part, CdHash& id, std::string& error);
+  bool read(int fd, uint64_t offset, std::span<uint8_t> out, std::string& error) const;
+  bool check_all(int fd, std::string& error) const;
+ private:
+  uint64_t limit_ = 0;
+  size_t page_size_ = 0;
+  std::vector<std::array<uint8_t, 32>> hashes_;
+};
+
+// Integrity against the primary SHA-256 CodeDirectory; trust its identity separately.
 bool check_cache_pages(const CachePart& part, CdHash& directory_id, std::string& error);
 // Exact vendor trust-cache member of the iPhone19,4 24B91034 restore archive.
 inline constexpr char system_trust_path[] = "/duo-cache.original/141-28400-104.dmg.aea.trustcache";

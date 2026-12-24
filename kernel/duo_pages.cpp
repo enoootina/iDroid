@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "duo_pages.h"
+#include "duo_cache.h"
 #include "codesign_parse.h"
 
 #include <algorithm>
 #include <cstring>
 #include <span>
+#include <utility>
 #include <sys/stat.h>
 
 namespace idroid::duo {
@@ -34,7 +36,8 @@ Bytes primary_directory(Bytes blob) {
   return primary;
 }
 
-bool check_directory(Bytes cd, const CachePart& part, std::string& error) {
+bool slot_layout(Bytes cd, const CachePart& part, Bytes& slots, uint32_t& page_size,
+                 std::string& error) {
   if (cd.size() < 44) { error = "missing or truncated CodeDirectory"; return false; }
   const uint32_t version = be32(cd.data() + 8);
   const size_t header_size = version >= 0x20600 ? 108 : version >= 0x20500 ? 96 :
@@ -47,7 +50,7 @@ bool check_directory(Bytes cd, const CachePart& part, std::string& error) {
     error = "unsupported CodeDirectory layout";
     return false;
   }
-  const uint32_t page_size = 1u << cd[39];
+  page_size = 1u << cd[39];
   const uint32_t first = be32(cd.data() + 16), count = be32(cd.data() + 28);
   uint64_t limit = be32(cd.data() + 32);
   if (version >= 0x20300) {
@@ -64,26 +67,15 @@ bool check_directory(Bytes cd, const CachePart& part, std::string& error) {
     error = "CodeDirectory does not cover the complete cache prefix";
     return false;
   }
-  std::array<uint8_t, 16384> page;
-  for (uint32_t i = 0; i < count; ++i) {
-    const uint64_t offset = uint64_t(i) * page_size;
-    const size_t n = std::min<uint64_t>(page_size, limit - offset);
-    if (!pread_all(part.fd, page.data(), n, offset)) {
-      error = "cannot read cache page " + std::to_string(i);
-      return false;
-    }
-    uint8_t digest[32];
-    sha256(page.data(), n, digest);
-    if (memcmp(digest, cd.data() + first + size_t(i) * sizeof digest, sizeof digest)) {
-      error = "CodeDirectory hash mismatch at file offset " + std::to_string(offset);
-      return false;
-    }
-  }
+  slots = cd.subspan(first, size_t(count) * 32);
   return true;
 }
 }  // namespace
 
-bool check_cache_pages(const CachePart& part, CdHash& directory_id, std::string& error) {
+bool CodePages::load(const CachePart& part, CdHash& directory_id, std::string& error) {
+  limit_ = 0;
+  page_size_ = 0;
+  hashes_.clear();
   directory_id = {};
   uint8_t header[12];
   if (part.signature_size < sizeof header ||
@@ -102,11 +94,62 @@ bool check_cache_pages(const CachePart& part, CdHash& directory_id, std::string&
     return false;
   }
   const Bytes cd = primary_directory(blob);
-  if (!check_directory(cd, part, error)) return false;
+  Bytes slots;
+  uint32_t page_size;
+  if (!slot_layout(cd, part, slots, page_size, error)) return false;
+  hashes_.resize(slots.size() / 32);
+  memcpy(hashes_.data(), slots.data(), slots.size());
+  limit_ = part.signature_offset;
+  page_size_ = page_size;
   uint8_t digest[32];
   sha256(cd.data(), cd.size(), digest);
   memcpy(directory_id.data(), digest, directory_id.size());
   return true;
+}
+
+bool CodePages::read(int fd, uint64_t offset, std::span<uint8_t> out, std::string& error) const {
+  auto reject = [&](std::string reason) {
+    std::fill(out.begin(), out.end(), 0);
+    error = std::move(reason);
+    return false;
+  };
+  if (!page_size_ || offset > limit_ || out.size() > limit_ - offset)
+    return reject("read outside signed cache prefix");
+  std::array<uint8_t, 16384> page;
+  size_t written = 0;
+  while (written < out.size()) {
+    const uint64_t pos = offset + written;
+    const size_t within = pos % page_size_;
+    const uint64_t start = pos - within;
+    const size_t length = std::min<uint64_t>(page_size_, limit_ - start);
+    if (!pread_all(fd, page.data(), length, start))
+      return reject("short cache page at offset " + std::to_string(start));
+    std::array<uint8_t, 32> hash;
+    sha256(page.data(), length, hash.data());
+    if (hash != hashes_[start / page_size_])
+      return reject("CodeDirectory hash mismatch at file offset " + std::to_string(start));
+    const size_t copy = std::min(out.size() - written, length - within);
+    memcpy(out.data() + written, page.data() + within, copy);
+    written += copy;
+  }
+  return true;
+}
+
+bool CodePages::check_all(int fd, std::string& error) const {
+  if (!page_size_) { error = "no cache page hashes"; return false; }
+  std::array<uint8_t, 16384> page;
+  for (uint64_t off = 0; off < limit_; off += page_size_) {
+    const size_t n = std::min<uint64_t>(limit_ - off, page_size_);
+    if (!read(fd, off, std::span(page).first(n), error)) return false;
+  }
+  return true;
+}
+
+bool check_cache_pages(const CachePart& part, CdHash& directory_id, std::string& error) {
+  CodePages pages;
+  if (pages.load(part, directory_id, error) && pages.check_all(part.fd, error)) return true;
+  directory_id = {};
+  return false;
 }
 
 bool SystemTrustCache::load(int fd) {

@@ -28,7 +28,7 @@ template <typename T> T field(const Header& header, size_t offset) {
 
 using trap::codesign_parse::pread_all;
 
-bool open_part(int dir, const std::string& name, CacheSet& files, Header& header,
+bool open_part(int dir, const std::string& name, CacheSet& files, Header& header, const SystemTrustCache* trust,
                std::string& error) {
   CachePart& part = files.parts.emplace_back();
   part.name = name;
@@ -50,6 +50,17 @@ bool open_part(int dir, const std::string& name, CacheSet& files, Header& header
     return false;
   }
   if (!part.signature_size) part.signature_size = eof - part.signature_offset;
+  if (trust) {
+    CdHash id;
+    if (!part.pages.load(part, id, error)) return false;
+    if (!trust->contains_unrestricted(id)) {
+      error = name + ": untrusted CodeDirectory";
+      return false;
+    }
+    Header checked{};
+    if (!part.pages.read(part.fd, 0, checked, error)) return false;
+    if (checked != header) { error = name + ": header changed during open"; return false; }
+  }
   return true;
 }
 }  // namespace
@@ -58,25 +69,29 @@ CacheSet::~CacheSet() {
   for (const auto& part : parts) if (part.fd >= 0) close(part.fd);
 }
 
-bool open_cache_set(int dir, CacheSet& result, std::string& error) {
+static bool open_set(int dir, const SystemTrustCache* trust, CacheSet& result, std::string& error) {
   Header header{};
   CacheSet files;
-  if (!open_part(dir, cache_name, files, header, error)) return false;
+  if (!open_part(dir, cache_name, files, header, trust, error)) return false;
   const uint64_t table = field<uint32_t>(header, 392);
   const uint32_t count = field<uint32_t>(header, 396);
-  const auto main = files.parts.front();
+  const auto signature_offset = files.parts.front().signature_offset;
   // Bound descriptor use and keep all metadata reads before the signature.
-  if (!count || count > 256 || table < header.size() || table > main.signature_offset ||
-      count > (main.signature_offset - table) / sizeof(Entry)) {
+  if (!count || count > 256 || table < header.size() || table > signature_offset ||
+      count > (signature_offset - table) / sizeof(Entry)) {
     error = "invalid Duo subcache table";
     return false;
   }
-  for (unsigned i = 0; i < count; ++i) {
-    Entry entry{};
-    if (!pread_all(main.fd, &entry, sizeof entry, table + i * sizeof entry)) {
-      error = "truncated Duo subcache table";
-      return false;
-    }
+  std::vector<Entry> members(count);
+  const auto& main = files.parts.front();
+  auto table_bytes = std::span(reinterpret_cast<uint8_t*>(members.data()), count * sizeof(Entry));
+  if (trust) {
+    if (!main.pages.read(main.fd, table, table_bytes, error)) return false;
+  } else if (!pread_all(main.fd, members.data(), table_bytes.size(), table)) {
+    error = "truncated Duo subcache table";
+    return false;
+  }
+  for (const Entry& entry : members) {
     const size_t n = strnlen(entry.suffix, sizeof entry.suffix);
     if (n < 2 || n == sizeof entry.suffix || entry.suffix[0] != '.' ||
         memchr(entry.suffix, '/', n)) {
@@ -87,10 +102,19 @@ bool open_cache_set(int dir, CacheSet& result, std::string& error) {
       if (part.uuid == entry.uuid) { error = "duplicate Duo subcache UUID"; return false; }
     }
     std::string name = std::string(cache_name) + entry.suffix;
-    if (!open_part(dir, name, files, header, error)) return false;
+    if (!open_part(dir, name, files, header, trust, error)) return false;
     if (files.parts.back().uuid != entry.uuid) { error = name + ": UUID mismatch"; return false; }
   }
   files.parts.swap(result.parts);
   return true;
+}
+
+bool open_cache_set(int dir, CacheSet& result, std::string& error) {
+  return open_set(dir, nullptr, result, error);
+}
+
+bool open_verified_cache_set(int dir, const SystemTrustCache& trust, CacheSet& result,
+                             std::string& error) {
+  return open_set(dir, &trust, result, error);
 }
 }  // namespace idroid::duo

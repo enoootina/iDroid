@@ -1006,13 +1006,6 @@ void map_shared_cache(const char* guest_dir) {
   if (identity::iphone_duo()) {
     char host[path::kMax];
     if (path::resolve(guest_dir, true, host) != 0) fatal("Duo cache directory %s", guest_dir);
-    int dir = open(host, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (dir < 0) fatal("Duo cache directory %s: %s", guest_dir, strerror(errno));
-    duo::CacheSet cache;
-    std::string error;
-    bool opened = duo::open_cache_set(dir, cache, error);
-    close(dir);
-    if (!opened) fatal("Duo shared cache: %s", error.c_str());
     char trust_path[path::kMax];
     if (path::resolve(duo::system_trust_path, true, trust_path) != 0)
       fatal("Duo system trust cache: cannot resolve staged release metadata");
@@ -1022,13 +1015,17 @@ void map_shared_cache(const char* guest_dir) {
     bool pinned = trust.load(trust_fd);
     close(trust_fd);
     if (!pinned) fatal("Duo system trust cache: release digest mismatch or invalid format");
+    int dir = open(host, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) fatal("Duo cache directory %s: %s", guest_dir, strerror(errno));
+    duo::CacheSet cache;
+    std::string error;
+    bool opened = duo::open_verified_cache_set(dir, trust, cache, error);
+    close(dir);
+    if (!opened) fatal("Duo shared cache: %s", error.c_str());
     for (const auto& part : cache.parts) {
-      duo::CdHash hash;
-      if (!duo::check_cache_pages(part, hash, error)) fatal("Duo cache %s: %s", part.name.c_str(), error.c_str());
-      if (!trust.contains_unrestricted(hash))
-        fatal("Duo cache %s: no unrestricted CodeDirectory match in 24B91034 system trust cache", part.name.c_str());
+      if (!part.pages.check_all(part.fd, error))
+        fatal("Duo cache %s: %s", part.name.c_str(), error.c_str());
     }
-    // A verified read is not authorization to map the mutable source later.
     fatal("Duo shared cache: page scan complete; authenticated mapping is unavailable");
   }
   g_nknown = 0;
