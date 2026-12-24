@@ -99,8 +99,8 @@ final class DuoHinge implements SensorEventListener {
      * The angle to tell iOS with the inner panel to show (`inner`: the unfolded screen in use)
      * or the outer one. Where Android moves to the other screen, the angle it does so at is kept.
      */
-    float told(boolean inner) {
-        float d = degrees;
+    float told(boolean inner, float rootAngle) {
+        float d = HingeSamples.valid(rootAngle) ? rootAngle : degrees;
         if (d < 0) return inner ? 180f : 0f;
         int screen = DuoDisplay.onUnfoldedScreen(context) ? 1 : 0;
         if (lastScreen >= 0 && screen != lastScreen) {

@@ -47,6 +47,64 @@ public class DuoCheckActivity extends Activity {
         }
     }
     private int lastPanel = -1, changes;
+    private android.widget.Button rootButton;
+    private TextView rootValue;
+    private RootHingeReader rootReader;
+    private boolean rootWanted;
+    private int rootGeneration, rootMessage = R.string.duo_root_idle;
+    private HingeDump rootSample;
+    private final Runnable rootTimeout = () -> {
+        stopRoot();
+        rootWanted = false;
+        rootMessage = R.string.duo_root_timeout;
+        refresh();
+    };
+
+    private void startRoot() {
+        if (rootReader != null) return;
+        final int request = ++rootGeneration;
+        rootMessage = R.string.duo_root_wait;
+        rootReader = new RootHingeReader(new RootHingeReader.Listener() {
+            public void snapshot(HingeDump dump) {
+                ui.post(() -> {
+                    if (request != rootGeneration) return;
+                    ui.removeCallbacks(rootTimeout);
+                    ui.postDelayed(rootTimeout, 10000);
+                    rootSample = dump.complete() ? dump : null;
+                    rootMessage = R.string.duo_root_no_events;
+                    refresh();
+                });
+            }
+            public void ended(boolean hadAccess) {
+                ui.post(() -> {
+                    if (request != rootGeneration) return;
+                    stopRoot();
+                    rootWanted = false;
+                    rootMessage = hadAccess ? R.string.duo_root_lost : R.string.duo_root_denied;
+                    refresh();
+                });
+            }
+        });
+        rootReader.start();
+        ui.postDelayed(rootTimeout, 60000);
+    }
+
+    private void stopRoot() {
+        rootGeneration++;
+        ui.removeCallbacks(rootTimeout);
+        if (rootReader != null) rootReader.close();
+        rootReader = null;
+        rootSample = null;
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        if (rootWanted) startRoot();
+    }
+    @Override protected void onStop() {
+        stopRoot();
+        super.onStop();
+    }
     private final DisplayManager.DisplayListener listener = new DisplayManager.DisplayListener() {
         public void onDisplayAdded(int id) { refresh(); }
         public void onDisplayRemoved(int id) { refresh(); }
@@ -65,6 +123,7 @@ public class DuoCheckActivity extends Activity {
         super.onCreate(state);
         setTitle(R.string.orbit_duo_check);
         if (state != null) {
+            rootWanted = state.getBoolean("rootHinge");
             lastPanel = state.getInt("panel", -1);
             changes = state.getInt("changes", 0);
         }
@@ -85,6 +144,15 @@ public class DuoCheckActivity extends Activity {
         line(layout, 22).setText("iPhone Duo · iPhone19,4");
         line(layout, 16).setText(R.string.duo_help);
         panel = line(layout, 24);
+        rootValue = line(layout, 21);
+        rootButton = new android.widget.Button(this);
+        layout.addView(rootButton);
+        rootButton.setOnClickListener(v -> {
+            rootWanted = !rootWanted;
+            if (rootWanted) startRoot();
+            else { stopRoot(); rootMessage = R.string.duo_root_idle; }
+            refresh();
+        });
         details = line(layout, 17);
         raw = line(layout, 16);
         line(layout, 16).setText(R.string.duo_table_help);
@@ -116,9 +184,16 @@ public class DuoCheckActivity extends Activity {
         lastPanel = next;
         int[] size = inner ? DuoDisplay.INNER : DuoDisplay.OUTER;
         panel.setText(inner ? R.string.duo_inner : R.string.duo_outer);
+        rootButton.setText(rootWanted ? R.string.duo_root_off : R.string.duo_root_on);
+        if (rootSample == null) {
+            rootValue.setText(rootMessage);
+        } else {
+            long age = Math.max(0, android.os.SystemClock.elapsedRealtime() - rootSample.eventMillis());
+            rootValue.setText(getString(R.string.duo_root_reading, rootSample.degrees(), age / 1000.0));
+        }
         details.setText(getString(R.string.duo_status, mode.getPhysicalWidth(), mode.getPhysicalHeight(),
-                size[0], size[1], Math.round(hinge.told(inner)),
-                getString(hinge.hasReading() ? (hinge.usingVendor() ? R.string.duo_samsung : R.string.duo_sensor)
+                size[0], size[1], Math.round(hinge.told(inner, rootSample == null ? -1 : rootSample.degrees())),
+                getString(rootSample != null ? R.string.duo_root_source : hinge.hasReading() ? (hinge.usingVendor() ? R.string.duo_samsung : R.string.duo_sensor)
                         : R.string.duo_fallback), changes));
         raw.setText(getString(R.string.duo_raw, hinge.standard.history(), hinge.vendor.history(),
                 getString(hinge.standard.hasIntermediate() || hinge.vendor.hasIntermediate()
@@ -148,6 +223,7 @@ public class DuoCheckActivity extends Activity {
     }
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        state.putBoolean("rootHinge", rootWanted);
         state.putFloatArray("reference", hinge.savedReference());
         state.putIntArray("standardAngles", hinge.standard.snapshot());
         state.putIntArray("samsungAngles", hinge.vendor.snapshot());

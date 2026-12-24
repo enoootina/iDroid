@@ -13,11 +13,21 @@
     <string name="duo_sensor">hinge sensor</string>
     <string name="duo_fallback">estimated from active display</string>
     <string name="duo_samsung">Samsung</string>
-    <string name="duo_raw">Android sensor: %1$s\nSamsung sensor: %2$s\nAngles other than 0°, 90° and 180° observed: %3$s</string>
+    <string name="duo_raw">Android sensor: %1$s\nSamsung sensor: %2$s\nNon-root angles other than 0°, 90° and 180° observed: %3$s</string>
     <string name="duo_yes">yes</string>
     <string name="duo_not_seen">none yet</string>
     <string name="duo_table_help">For a tilt estimate, unfold the phone to 180° and lay it screen up on a table. Tap the button. Keep one half flat and slowly lift the other. If the estimate stays near 180°, try lifting the opposite half.</string>
     <string name="duo_flat">Set this position to 180°</string>
     <string name="duo_reset">Reset calibration</string>
     <string name="duo_estimate">Tilt estimate: %1$d°</string>
+    <string name="duo_root_idle">Read the Samsung hinge angle with root</string>
+    <string name="duo_root_on">Enable root angle reading</string>
+    <string name="duo_root_off">Stop root angle reading</string>
+    <string name="duo_root_wait">Waiting for root access…</string>
+    <string name="duo_root_no_events">No complete Folding Angle event yet. Move the hinge slightly.</string>
+    <string name="duo_root_denied">Orbit could not obtain root. Check its grant in your root manager.</string>
+    <string name="duo_root_lost">The root session ended. Reconnect to resume.</string>
+    <string name="duo_root_timeout">The root session timed out. Reconnect to retry.</string>
+    <string name="duo_root_reading">Samsung hinge angle: %1$.1f°\nLast event: %2$.1f s ago</string>
+    <string name="duo_root_source">Samsung via root</string>
 </resources>

@@ -13,11 +13,21 @@
     <string name="duo_sensor">датчик шарнира</string>
     <string name="duo_fallback">по активному экрану</string>
     <string name="duo_samsung">Samsung</string>
-    <string name="duo_raw">Датчик Android: %1$s\nДатчик Samsung: %2$s\nБыли углы кроме 0°, 90° и 180°: %3$s</string>
+    <string name="duo_raw">Датчик Android: %1$s\nДатчик Samsung: %2$s\nБез root были углы кроме 0°, 90° и 180°: %3$s</string>
     <string name="duo_yes">да</string>
     <string name="duo_not_seen">пока не зарегистрированы</string>
     <string name="duo_table_help">Для оценки по наклону раскройте телефон до 180° и положите экраном вверх на стол. Нажмите кнопку. Оставьте одну половину на столе, вторую медленно поднимите. Если оценка остаётся около 180°, повторите с другой половиной.</string>
     <string name="duo_flat">Принять положение за 180°</string>
     <string name="duo_reset">Сбросить калибровку</string>
     <string name="duo_estimate">Оценка по наклону: %1$d°</string>
+    <string name="duo_root_idle">Реальный угол Samsung через root</string>
+    <string name="duo_root_on">Включить чтение через root</string>
+    <string name="duo_root_off">Остановить чтение через root</string>
+    <string name="duo_root_wait">Ожидание доступа root…</string>
+    <string name="duo_root_no_events">Полного события Folding Angle пока нет. Слегка измените угол.</string>
+    <string name="duo_root_denied">Доступ root для Orbit не получен. Проверьте разрешение в KernelSU.</string>
+    <string name="duo_root_lost">Сеанс root завершён. Можно подключиться повторно.</string>
+    <string name="duo_root_timeout">Сеанс root не отвечает. Повторите подключение.</string>
+    <string name="duo_root_reading">Угол шарнира Samsung: %1$.1f°\nПоследнее событие: %2$.1f с назад</string>
+    <string name="duo_root_source">Samsung через root</string>
 </resources>
