@@ -310,6 +310,7 @@ static void carplay_callbacks() {
   check("allow retry only before descriptor transfer", bind_zero(listener).err == unreachable);
   wifi::bind_result = wifi::BindResult::kConfirmed;
   auto r = bind_zero(listener);
+  if (r.err || wifi::binds != 2) fprintf(stderr, "scoped bind: Darwin errno=%d, bind requests=%d\n", r.err, wifi::binds);
   check("scoped ephemeral bind", !r.err && wifi::binds == 2);
   if (!r.err) {
     sockaddr_in local{};

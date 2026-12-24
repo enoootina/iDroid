@@ -38,13 +38,17 @@ jobs:
         with:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
-      - name: Test DNS resolver discovery and Mach voucher delivery on arm64
+      - name: Test Mach voucher delivery on arm64
         run: |
           flags=(-std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections)
-          c++ "${flags[@]}" -Wl,--wrap=unlink,--wrap=fopen tests/host/socktest.cpp kernel/{bsd_net,shm,counter,darwin}.cpp -o /tmp/socktest
-          /tmp/socktest
           c++ "${flags[@]}" tests/host/msgtest.cpp kernel/{ipc,shm,counter}.cpp -o /tmp/msgtest
           /tmp/msgtest
+      - name: Test DNS resolver discovery and socket filters on arm64
+        if: ${{ !cancelled() }}
+        run: |
+          c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -Wl,--wrap=unlink,--wrap=fopen tests/host/socktest.cpp kernel/{bsd_net,shm,counter,darwin}.cpp -o /tmp/socktest
+          sudo /tmp/socktest
       - name: Test session login and credential changes
         run: |
           c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections \
