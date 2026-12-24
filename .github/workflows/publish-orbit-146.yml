@@ -1,0 +1,41 @@
+name: Publish signed Orbit 1.46
+on:
+  push:
+    branches: [release/orbit-1.46-signed]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51616789466
+          name: orbit-unsigned
+          path: base
+      - name: Verify the exact signed update
+        run: |
+          echo 'fa0882ddd1c3a463ec12fb137945b3025496f2d46e28e7a09958882add48dd05  base/orbit.apk' | sha256sum -c -
+          echo '2defad215d7ff52968a409cde528cdaef7918b115e276b8e3378ca7a178e4180  base/apksigner.jar' | sha256sum -c -
+          zstd -qd --patch-from=base/orbit.apk .github/orbit-1.46-signed.zst -o Orbit-1.46.apk
+          echo '05117069054d5c01a1c43fea29234c23d5b363111b8919cb93fb891645d21c17  Orbit-1.46.apk' > Orbit-1.46.apk.sha256
+          sha256sum -c Orbit-1.46.apk.sha256
+          java -jar base/apksigner.jar verify --print-certs Orbit-1.46.apk | grep -F 'certificate SHA-256 digest: 811c1c7363acc31424240ae0af3d01ca0ef1ae5215a44d19c8d899e8d687a8c2'
+      - name: Publish test APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create orbit-1.46 Orbit-1.46.apk Orbit-1.46.apk.sha256 \
+            --target ef1b39e5a4d042cd524f1823180c2587aef50417 --title 'Orbit 1.46' --prerelease \
+            --notes 'Signed Orbit 1.46 test update for dev.idroid.orbit, version code 10046. Backports upstream iOS DNS resolver discovery (#4766) and Mach voucher transport and persona lookup (#4767). End-to-end Apple Account sign-in in Settings on Galaxy Z Fold7 still needs device verification.'
+      - name: Download the published APK and compare it byte for byte
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --max-time 120 \
+            https://github.com/enoootina/iDroid/releases/download/orbit-1.46/Orbit-1.46.apk -o published.apk
+          cmp Orbit-1.46.apk published.apk
+          sha256sum published.apk
