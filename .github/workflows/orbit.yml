@@ -2,14 +2,14 @@
 name: Orbit compatibility
 on:
   push:
-    branches: [orbit-account, codex/orbit-macos-desktop-141, codex/orbit-macos-desktop-142]
+    branches: [orbit-account, codex/orbit-macos-desktop-141, codex/orbit-macos-desktop-143]
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
   mac-input:
-    if: github.ref_name != 'codex/orbit-macos-desktop-142'
+    if: github.ref_name != 'codex/orbit-macos-desktop-143'
     runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
@@ -43,6 +43,11 @@ jobs:
           c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections \
             tests/host/wifitest.cpp kernel/wifi.cpp kernel/hostlink.cpp kernel/shm.cpp kernel/counter.cpp -o /tmp/wifitest
           /tmp/wifitest
+      - name: Exercise APFS requests through the IOKit dispatcher
+        run: |
+          c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            tests/host/iokittest.cpp kernel/{iokit,device_id,path,darwin,shm,counter,log}.cpp -o /tmp/iokittest
+          /tmp/iokittest
       - name: Run account migration regression tests
         working-directory: tools/fwprep
         run: ./with-apfs.sh test -run '^TestMacAccountServicesOnDemand$' -v .
@@ -56,7 +61,7 @@ jobs:
     if: >-
       always() && needs.fwprep.result == 'success' &&
       (needs.mac-input.result == 'success' ||
-       (github.ref_name == 'codex/orbit-macos-desktop-142' && needs.mac-input.result == 'skipped'))
+       (github.ref_name == 'codex/orbit-macos-desktop-143' && needs.mac-input.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -81,7 +86,7 @@ jobs:
       - name: Test Wi-Fi permission changes and reconnects
         run: python3 -m unittest discover -s tests/host -p test_wifi_link.py
       - name: Recover the unchanged input helper from the verified 1.41 build
-        if: github.ref_name == 'codex/orbit-macos-desktop-142'
+        if: github.ref_name == 'codex/orbit-macos-desktop-143'
         uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
@@ -89,14 +94,14 @@ jobs:
           name: orbit-unsigned
           path: build/orbit-141
       - name: Verify the helper before packaging
-        if: github.ref_name == 'codex/orbit-macos-desktop-142'
+        if: github.ref_name == 'codex/orbit-macos-desktop-143'
         run: |
           echo 'e4956f1684e5dbffb3c324a03f67314dcda9233d8620f6923c4ed5043573ea2c  build/orbit-141/orbit.apk' | sha256sum -c -
           mkdir -p build/guest-installer
           unzip -p build/orbit-141/orbit.apk assets/daemons-mac/idroid-mac-input > build/guest-installer/idroid-mac-input
           echo '9467a4c634912cd6364600b85f7345a817544d2b5c5c35ca2047b652d4119342  build/guest-installer/idroid-mac-input' | sha256sum -c -
       - uses: actions/download-artifact@v7
-        if: github.ref_name != 'codex/orbit-macos-desktop-142'
+        if: github.ref_name != 'codex/orbit-macos-desktop-143'
         with:
           name: mac-input
           path: build/guest-installer

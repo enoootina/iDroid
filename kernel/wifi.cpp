@@ -1260,7 +1260,13 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
 
     // Keep an active SCAN_RESULT enumeration pinned from SCAN_REQ through the terminating EIO;
     // only replace active_scans and announce SCAN_DONE when no enumeration is in progress.
-    if (!g_shared->scan_enumerating) {
+    if (g_shared->scan_enumerating && !g_shared->has_active_scans &&
+        !g_shared->scan_index && n > 0) {
+      // The associated-network fallback has not been read. Let the outstanding
+      // request return real neighbors on its first GET, using its original
+      // SCAN_DONE. Once any entry has been read the cursor must stay pinned.
+      snapshot_scans_locked();
+    } else if (!g_shared->scan_enumerating) {
       snapshot_scans_locked();
       // The results are kept for when the guest turns Wi-Fi on; while it has it off it asked
       // for no scan, and is told of none.

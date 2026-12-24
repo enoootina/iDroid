@@ -755,6 +755,18 @@ void test_scans_and_commands() {
   check(a80211_get(11, fallback_scan.data(), fallback_scan.size()).err == darwin::EIO_,
         "deferred batch drains normally");
 
+  wifi::report_scans(12, nullptr, 0);
+  check(!a80211_set(10, nullptr, 0).err, "start scan with an empty host cache");
+  check(recv_kev(fd_80211, &msg, 200) && msg.event_code == 10, "initial scan notification");
+  wifi::report_scans(13, &ap2, 1);
+  check(!a80211_get(11, fallback_scan.data(), fallback_scan.size()).err &&
+            fallback_scan[0x60] == ap2.ssid_len &&
+            !memcmp(fallback_scan.data() + 0x61, ap2.ssid, ap2.ssid_len),
+        "first read returns newly arrived neighbor before falling back to the connected SSID");
+  check(a80211_get(11, fallback_scan.data(), fallback_scan.size()).err == darwin::EIO_,
+        "fresh first scan terminates normally");
+  check(!recv_kev(fd_80211, &msg, 60), "no redundant scan notification for the first read");
+
   check(send_framed_scans(pair[1], 1, {ap1, ap2}), "send 2-AP IDWS scan batch");
   bool saw_scan_done = false;
   while (recv_kev(fd_80211, &msg, 300)) {

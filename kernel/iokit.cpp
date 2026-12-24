@@ -6255,6 +6255,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         memcpy(obytes.data(), &kUserVolume, 4);
+      } else if (identity::mac() && cls == "AppleAPFSContainer" && (selector == 55 || selector == 14)) {
+        // List/count APFS unlock records. Orbit mounts unencrypted guest volumes.
+        // A successful empty list lets OpenDirectory enumerate these volumes.
+        if (async || !scalars.empty() || scalar_out || ool_out || inband.size() != sizeof(uint32_t)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        uint32_t volume;
+        memcpy(&volume, inband.data(), sizeof volume);
+        const auto& children = g_nodes[cn.node].children;
+        const size_t volumes = std::count_if(children.begin(), children.end(),
+            [](int i) { return g_nodes[i].cls == "AppleAPFSVolume"; });
+        if (volume >= volumes) { out.ret = kIOReturnNotFound; return true; }
+        if (inband_out < sizeof(uint64_t)) { out.ret = kIOReturnNoSpace; return true; }
+        const uint64_t count = 0;
+        method_reply(&count, sizeof count, oscal);
+        return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
         uint32_t idx;

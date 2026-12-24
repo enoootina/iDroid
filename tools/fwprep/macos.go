@@ -310,7 +310,21 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			},
 		},
 	}
-	services = append(services, physical)
+	// The block storage device under the disk, as on a Mac: libodaccesstoken walks up from a
+	// volume to its Protocol Characteristics to make a user's FileVault options (an internal
+	// disk's), without which no password changes.
+	services = append(services, &regNode{
+		name: "IONVMeBlockStorageDevice", class: "IONVMeBlockStorageDevice",
+		chain:  []string{"IONVMeBlockStorageDevice", "IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: id.take(),
+		props: vDict{
+			{"Protocol Characteristics", vDict{
+				{"Physical Interconnect", vStr("Apple Fabric")},
+				{"Physical Interconnect Location", vStr("Internal")},
+			}},
+		},
+		children: []*regNode{physical},
+	})
 
 	// HID services: desktop keyboard (0x01/0x06), trackpad pointer (0x01/0x02), consumer buttons (0x0C/0x01).
 	services = append(services,

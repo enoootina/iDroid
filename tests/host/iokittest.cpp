@@ -120,6 +120,8 @@ Transfers& transfers() {
   return t;
 }
 bool g_sileo_enabled = true;  // the packages' IOKit services are published
+Cred& cred() { static Cred credentials{}; return credentials; }
+bool path_of(int32_t, char*, size_t) { return false; }
 int32_t self_pid() { return 4242; }
 }  // namespace proc
 
@@ -1980,6 +1982,18 @@ static void test_apfs_space_info() {
   expect("APFS space info has the Data volume",
          ool.find("<key>disk1s2</key>") != std::string::npos && ool.find("<key>fs_used</key>") != std::string::npos, 1);
   expect("APFS other selectors unsupported", call(9, &ool) != 0, 1);
+  g_test_mac = true;
+  uint32_t volume = 0;
+  for (uint32_t selector : {14u, 55u}) {
+    auto list = call_method(conn, selector, {}, &volume, sizeof volume, 16);
+    expect("macOS APFS lists unlock records", list.ret, 0);
+    expect("empty list has one 64-bit zero count",
+           inbandFrom(std::string(list.payload.begin(), list.payload.end())) == std::string(8, 0), 1);
+    expect("count requires eight bytes", call_method(conn, selector, {}, &volume, 4, 7).ret != 0, 1);
+    uint32_t invalid = UINT32_MAX;
+    expect("invalid APFS volume fails", call_method(conn, selector, {}, &invalid, 4, 8).ret != 0, 1);
+  }
+  g_test_mac = false;
 }
 
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by

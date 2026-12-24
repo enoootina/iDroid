@@ -629,6 +629,7 @@ func TestRefreshMacRegistryUpgrades(t *testing.T) {
 		{"mac-2", []byte("old-mac-2-registry")},
 		// A valid registry with the previous stamp still needs upgrading.
 		{"mac-3", serializeRegistry(nodeValue(&regNode{name: "old-mac-3"}))},
+		{"mac-10", serializeRegistry(nodeValue(&regNode{name: "old-mac-10"}))},
 	} {
 		t.Run(old.version, func(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte(old.version+"\n"), 0o644); err != nil {
@@ -647,7 +648,7 @@ func TestRefreshMacRegistryUpgrades(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{"housing-color", "syscfg-v2-data", "AppleSmartBattery", "IOPMPowerSource", "displayUUID"} {
+			for _, want := range []string{"housing-color", "syscfg-v2-data", "AppleSmartBattery", "IOPMPowerSource", "displayUUID", "IONVMeBlockStorageDevice", "Protocol Characteristics", "Physical Interconnect Location"} {
 				if !bytes.Contains(rebuilt, []byte(want)) {
 					t.Errorf("rebuilt macOS registry missing %q", want)
 				}
