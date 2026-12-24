@@ -127,6 +127,9 @@ uint64_t be64(const uint8_t* p) { return (uint64_t(be32(p)) << 32) | be32(p + 4)
 bool is_cache_file(const char* name) {
   static const char kPrefix[] = "dyld_shared_cache_arm64e";
   if (strncmp(name, kPrefix, sizeof kPrefix - 1) != 0) return false;
+  // Subcaches start with a dot. An arm64e_x1 file belongs to a different guest.
+  const char suffix = name[sizeof kPrefix - 1];
+  if (suffix != '\0' && suffix != '.') return false;
   const char* dot = strrchr(name, '.');
   if (!dot) return true;
   return strcmp(dot, ".atlas") != 0 && strcmp(dot, ".symbols") != 0 &&

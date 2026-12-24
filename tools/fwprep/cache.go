@@ -1231,8 +1231,12 @@ func hostHWCap(bit uint64) bool {
 
 // An install can leave these out before unpacking. The standalone cache command
 // also accepts a directory that already contains them.
+func belongsToCache(name, base string) bool {
+	return name == base || strings.HasPrefix(name, base+".")
+}
+
 func discardCacheFile(name string) bool {
-	if !strings.HasPrefix(name, "dyld_shared_cache_arm64e") {
+	if !belongsToCache(name, "dyld_shared_cache_arm64e") {
 		return false
 	}
 	switch filepath.Ext(name) {
@@ -1253,6 +1257,10 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	sort.Strings(all)
 	var files []string
 	for _, p := range all {
+		// The iPhone Duo cache has a distinct basename, including its _x1 suffix.
+		if !belongsToCache(filepath.Base(p), "dyld_shared_cache_arm64e") {
+			continue
+		}
 		if discardCacheFile(filepath.Base(p)) {
 			if err := os.Remove(p); err != nil {
 				return err
