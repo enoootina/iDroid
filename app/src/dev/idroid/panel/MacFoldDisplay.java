@@ -19,7 +19,7 @@ final class MacFoldDisplay {
     private final PanelView panel;
     private int width, height, attempts;
     private volatile int generation;
-    private boolean settled, pending;
+    private boolean settled, pending, verified;
     private Dialogs.Modal prompt;
 
     MacFoldDisplay(Activity host, PanelView panel) {
@@ -28,10 +28,51 @@ final class MacFoldDisplay {
         app = host.getApplicationContext();
     }
 
+    static boolean enabled(Context context) {
+        return android.os.Build.MODEL.startsWith("SM-F966") && ExternalDisplay.pickBootDisplay(context) == null;
+    }
+
+    private String lastReport = "";
+    private void report(String detail) {
+        if (detail.equals(lastReport)) return;
+        lastReport = detail;
+        android.util.Log.i("OrbitFold", detail);
+        java.io.File file = new java.io.File(Device.MAC.home(app), "mac-fold-display.log");
+        try (java.io.FileWriter out = new java.io.FileWriter(file, file.length() < 32768)) {
+            out.write(new java.util.Date() + " " + detail + "\n");
+        } catch (IOException ignored) { }
+    }
+
+    private int switchFoldMode(int[] g) {
+        int scale = g[2] >= 190 ? 2 : 1;
+        int x = g[0] / scale, y = g[1] / scale;
+        byte[] request = {'D', (byte)(x >> 8), (byte)x, (byte)(y >> 8), (byte)y,
+                (byte)(g[0] >> 8), (byte)g[0], (byte)(g[1] >> 8), (byte)g[1]};
+        java.io.File root = new java.io.File(Device.MAC.home(app), "root");
+        for (String endpoint : new String[]{"Users/darwin/Library/.idroid-input", "private/var/run/idroid-display"}) {
+            try (HostSocket socket = HostSocket.connect(new java.io.File(root, endpoint))) {
+                socket.setSoTimeout(2000);
+                socket.getOutputStream().write(request);
+                java.io.DataInputStream in = new java.io.DataInputStream(socket.getInputStream());
+                int result = in.readUnsignedByte();
+                int actualW = in.readUnsignedShort(), actualH = in.readUnsignedShort();
+                int count = in.readUnsignedShort();
+                report("target=" + g[0] + "x" + g[1] + " guest=" + actualW + "x" + actualH +
+                        " modes=" + count + " status=" + (char)result + " socket=" + endpoint);
+                return result;
+            } catch (IOException ignored) { /* Session transitions may replace the listener. */ }
+        }
+        report("target=" + g[0] + "x" + g[1] + " display agent unavailable");
+        return 0;
+    }
+
     void pause() {
         generation++;
         ui.removeCallbacks(check);
         pending = false;
+        settled = false;
+        verified = false;
+        attempts = 0;
         if (prompt != null) { prompt.dismiss(); prompt = null; }
     }
 
@@ -52,7 +93,11 @@ final class MacFoldDisplay {
     private final Runnable check = this::checkMode;
     private void checkMode() {
         final int request = generation, w = width, h = height;
-        if (panel.macFrameFits(w,h)) {
+        if (verified && panel.macFrameFits(w, h)) {
+            ui.postDelayed(check, 2500); // Keep observing across login and unlock.
+            return;
+        }
+        if (panel.macFrameFits(w,h) && !android.os.Build.MODEL.startsWith("SM-F966")) {
             settled = true;
             pending = false;
             return;
@@ -65,6 +110,23 @@ final class MacFoldDisplay {
             String target = MacDesktop.panelSpec(g);
             String running = Kernel.probeRunningMacPanelSpec(app);
             boolean explicit = !target.equals(Kernel.effectiveMacPanelSpec(app));
+            if (enabled(app) && !MacDesktopPrefs.load(app).enabled) {
+                final int result = !explicit && running != null && request == generation ? switchFoldMode(g) : 0;
+                if (attempt <= 3 || (attempt % 10 == 0))
+                    android.util.Log.i("OrbitFold", "target=" + target + " attempt=" + attempt +
+                            " guest=" + (result == 0 ? "unavailable" : Character.toString((char)result)));
+                ui.post(() -> {
+                    if (generation != request) return;
+                    verified = result == 'D';
+                    if (explicit) {
+                        pending = false;
+                        settled = true;
+                    } else {
+                        ui.postDelayed(check, verified ? 750 : attempt < 4 ? 850 : 5000);
+                    }
+                });
+                return;
+            }
             if (!explicit && running != null && request == generation && attempt <= 3) {
                 int scale = g[2] >= 190 ? 2 : 1;
                 try (HostSocket socket = MacInputSource.connect(Device.MAC.home(app))) {

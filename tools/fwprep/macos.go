@@ -662,18 +662,18 @@ var macCoreDaemons = map[string]bool{
 // Apple Account and media-account agents). This restores stock IPC endpoints; it does not
 // assert device attestation, provide hardware keys or alter account verification.
 var macDisabledDaemons = map[string]bool{
-	"com.apple.DumpPanic":                        true,
-	"com.apple.DumpPanicRecoveryOS":              true,
-	"com.apple.watchdogd":                        true,
-	"com.apple.fairplayd":                        true,
-	"com.apple.AppleQEMUGuestAgent":              true,
-	"com.apple.analyticsd":                       true,
-	"com.apple.osanalytics.osanalyticshelper":    true,
-	"com.apple.systemstats.daily":                true,
-	"com.apple.systemstats.analysis":             true,
-	"com.apple.mobileassetd":                     true,
-	"com.apple.wifid":                            true,
-	"com.apple.wifiFirmwareLoader":               true,
+	"com.apple.DumpPanic":                     true,
+	"com.apple.DumpPanicRecoveryOS":           true,
+	"com.apple.watchdogd":                     true,
+	"com.apple.fairplayd":                     true,
+	"com.apple.AppleQEMUGuestAgent":           true,
+	"com.apple.analyticsd":                    true,
+	"com.apple.osanalytics.osanalyticshelper": true,
+	"com.apple.systemstats.daily":             true,
+	"com.apple.systemstats.analysis":          true,
+	"com.apple.mobileassetd":                  true,
+	"com.apple.wifid":                         true,
+	"com.apple.wifiFirmwareLoader":            true,
 	// bluetoothd and BlueTool serve the virtual H4 serial device on demand.
 	"com.apple.CommCenter":                       true,
 	"com.apple.locationd":                        true,
@@ -723,18 +723,18 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.cmio.videodriverkithostextension": true,
 	"com.apple.CryptoTokenKit.ahp":               true,
 
-	"com.apple.PerfPowerServices":                true,
-	"com.apple.PerfPowerServicesExtended":        true,
-	"com.apple.powerexperienced":                 true,
-	"com.apple.PowerUIAgent":                     true,
-	"com.apple.symptomsd":                        true,
-	"com.apple.symptomsd-diag":                   true,
-	"com.apple.spindump":                         true,
-	"com.apple.SubmitDiagInfo":                   true,
+	"com.apple.PerfPowerServices":         true,
+	"com.apple.PerfPowerServicesExtended": true,
+	"com.apple.powerexperienced":          true,
+	"com.apple.PowerUIAgent":              true,
+	"com.apple.symptomsd":                 true,
+	"com.apple.symptomsd-diag":            true,
+	"com.apple.spindump":                  true,
+	"com.apple.SubmitDiagInfo":            true,
 
-	"com.apple.coreduetd":                        true,
-	"com.apple.biomed":                           true,
-	"com.apple.ospredictiond":                    true,
+	"com.apple.coreduetd":     true,
+	"com.apple.biomed":        true,
+	"com.apple.ospredictiond": true,
 }
 
 // Core user-session LaunchAgents that keep RunAtLoad/KeepAlive verbatim for LoginWindow
@@ -825,51 +825,50 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
 
-	"com.apple.parsecd":                                      true,
-	"com.apple.transparencyd":                                true,
-	"com.apple.ScreenTimeAgent":                              true,
-	"com.apple.knowledge-agent":                              true,
-	"com.apple.photoanalysisd":                               true,
-	"com.apple.mediaanalysisd":                               true,
-	"com.apple.photolibraryd":                                true,
+	"com.apple.parsecd":         true,
+	"com.apple.transparencyd":   true,
+	"com.apple.ScreenTimeAgent": true,
+	"com.apple.knowledge-agent": true,
+	"com.apple.photoanalysisd":  true,
+	"com.apple.mediaanalysisd":  true,
+	"com.apple.photolibraryd":   true,
 
+	"com.apple.assistant_cdmd":               true,
+	"com.apple.siriappintentsd":              true,
+	"com.apple.siriinferenced":               true,
+	"com.apple.BiomeAgent":                   true,
+	"com.apple.biomesyncd":                   true,
+	"com.apple.corespotlightd":               true,
+	"com.apple.corespotlightservice":         true,
+	"com.apple.managedcorespotlightd":        true,
+	"com.apple.spotlightknowledged.importer": true,
+	"com.apple.spotlightknowledged.updater":  true,
+	"com.apple.findmy.findmylocateagent":     true,
+	"com.apple.findmymacmessenger":           true,
+	"com.apple.ScreenTimeSettingsAgent":      true,
+	"com.apple.UsageTrackingAgent":           true,
 
-	"com.apple.assistant_cdmd":                               true,
-	"com.apple.siriappintentsd":                              true,
-	"com.apple.siriinferenced":                               true,
-	"com.apple.BiomeAgent":                                   true,
-	"com.apple.biomesyncd":                                   true,
-	"com.apple.corespotlightd":                               true,
-	"com.apple.corespotlightservice":                         true,
-	"com.apple.managedcorespotlightd":                        true,
-	"com.apple.spotlightknowledged.importer":                 true,
-	"com.apple.spotlightknowledged.updater":                  true,
-	"com.apple.findmy.findmylocateagent":                     true,
-	"com.apple.findmymacmessenger":                           true,
-	"com.apple.ScreenTimeSettingsAgent":                      true,
-	"com.apple.UsageTrackingAgent":                           true,
+	"com.apple.synapse.contentlinkingd":                   true,
+	"com.apple.ap.promotedcontentd":                       true,
+	"com.apple.appleseed.seedusaged":                      true,
+	"com.apple.appleseed.seedusaged.postinstall":          true,
+	"com.apple.StatusKitAgent":                            true,
+	"com.apple.PowerUIAgent":                              true,
+	"com.apple.replayd":                                   true,
+	"com.apple.syncdefaultsd":                             true,
+	"com.apple.sociallayerd":                              true,
+	"com.apple.SecureBackupDaemon":                        true,
+	"com.apple.coreservices.useractivityd":                true,
+	"com.apple.coreservices.UASharedPasteboardProgressUI": true,
+	"com.apple.dmd":                                       true,
+	"com.apple.ManagedSettingsAgent":                      true,
+	"com.apple.cmio.ContinuityCaptureAgent":               true,
+	"com.apple.CryptoTokenKit.ahp.agent":                  true,
 
-	"com.apple.synapse.contentlinkingd":                      true,
-	"com.apple.ap.promotedcontentd":                          true,
-	"com.apple.appleseed.seedusaged":                         true,
-	"com.apple.appleseed.seedusaged.postinstall":             true,
-	"com.apple.StatusKitAgent":                               true,
-	"com.apple.PowerUIAgent":                                 true,
-	"com.apple.replayd":                                      true,
-	"com.apple.syncdefaultsd":                                true,
-	"com.apple.sociallayerd":                                 true,
-	"com.apple.SecureBackupDaemon":                           true,
-	"com.apple.coreservices.useractivityd":                   true,
-	"com.apple.coreservices.UASharedPasteboardProgressUI":    true,
-	"com.apple.dmd":                                          true,
-	"com.apple.ManagedSettingsAgent":                         true,
-	"com.apple.cmio.ContinuityCaptureAgent":                  true,
-	"com.apple.CryptoTokenKit.ahp.agent":                     true,
-
-	"com.apple.GameController.gamecontrolleragentd":          true,
-	"com.apple.spindump_agent":                               true,
-	"com.apple.symptomsd-diag.agent":                         true,
-	"com.apple.accessibility.axassetsd":                      true,
+	"com.apple.GameController.gamecontrolleragentd": true,
+	"com.apple.spindump_agent":                      true,
+	"com.apple.symptomsd-diag.agent":                true,
+	"com.apple.accessibility.axassetsd":             true,
 }
 
 func macJobProgram(job map[string]any) string {
@@ -958,7 +957,6 @@ else
     echo "log query unavailable"
 fi
 `
-
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -1161,18 +1159,24 @@ const macInputProgram = "/usr/libexec/idroid-mac-input"
 // The input source belongs to the logged-in user. Keep the on-disk agent and
 // launchd's cached job in sync, including after re-pruning from .orig.
 func syncMacInputJob(path string, jobs map[string]any, installed bool) (bool, error) {
+	return syncMacAgent(path, jobs, installed, macInputJobKey, "dev.idroid.mac-input", "Aqua", []any{macInputProgram})
+}
+
+const macLoginDisplayJob = "/System/Library/LaunchAgents/dev.idroid.login-display.plist"
+
+func syncMacAgent(path string, jobs map[string]any, installed bool, key, label, session string, args []any) (bool, error) {
 	if !installed {
-		_, changed := jobs[macInputJobKey]
-		delete(jobs, macInputJobKey)
+		_, changed := jobs[key]
+		delete(jobs, key)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return false, err
 		}
 		return changed, nil
 	}
 	job := map[string]any{
-		"Label":                  "dev.idroid.mac-input",
-		"ProgramArguments":       []any{macInputProgram},
-		"LimitLoadToSessionType": "Aqua",
+		"Label":                  label,
+		"ProgramArguments":       args,
+		"LimitLoadToSessionType": session,
 		"RunAtLoad":              true,
 	}
 	b, err := plist.Marshal(job, plist.XMLFormat)
@@ -1184,8 +1188,8 @@ func syncMacInputJob(path string, jobs map[string]any, installed bool) (bool, er
 			return false, err
 		}
 	}
-	changed := !reflect.DeepEqual(jobs[macInputJobKey], job)
-	jobs[macInputJobKey] = job
+	changed := !reflect.DeepEqual(jobs[key], job)
+	jobs[key] = job
 	return changed, nil
 }
 
@@ -1245,6 +1249,15 @@ func ensureMacGuestJobs(root string) error {
 			return err
 		}
 	}
+
+	_, foldErr := os.Stat(filepath.Join(filepath.Dir(root), "mac-fold-modes"))
+	loginChanged, err := syncMacAgent(filepath.Join(root, macLoginDisplayJob), lds,
+		foldErr == nil && inputErr == nil && input.Mode().IsRegular(), macLoginDisplayJob,
+		"dev.idroid.login-display", "LoginWindow", []any{macInputProgram, "--display-only"})
+	if err != nil {
+		return err
+	}
+	inputChanged = inputChanged || loginChanged
 
 	mdns, _ := lds[mdnsJobKey].(map[string]any)
 	services, _ := mdns["MachServices"].(map[string]any)
@@ -2335,6 +2348,28 @@ func ensureMacDisplayOverride(root string) error {
 	if len(resolutions) == 0 {
 		resolutions = [][2]uint32{{pw, ph}}
 	}
+	// Match selectable native timings and their HiDPI backings on both panels.
+	var fold [2][2]uint32
+	raw, _ := os.ReadFile(filepath.Join(filepath.Dir(filepath.Clean(root)), "mac-fold-modes"))
+	n, _ := fmt.Sscanf(string(raw), "%d %d %d %d", &fold[0][0], &fold[0][1], &fold[1][0], &fold[1][1])
+	foldEnabled := n == 4
+	if foldEnabled {
+		for _, r := range fold {
+			if r[0] < 640 || r[0] > 3840 || r[1] < 480 || r[1] > 2560 {
+				return fmt.Errorf("invalid fold display mode %v", r)
+			}
+			found := false
+			for _, p := range resolutions {
+				if p == r {
+					found = true
+					break
+				}
+			}
+			if !found {
+				resolutions = append(resolutions, r)
+			}
+		}
+	}
 	scales := make([][]byte, 0, len(resolutions))
 	for _, r := range resolutions {
 		var entry [12]byte
@@ -2353,12 +2388,32 @@ func ensureMacDisplayOverride(root string) error {
 		"display-refresh-rate-policy": []byte{0, 0, 0, 0, 0, 0, 0, 1},
 		"scale-resolutions":           scales,
 	}
+	dir := filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610")
+	alternate := filepath.Join(dir, "DisplayProductID-a050")
+	old, _ := os.ReadFile(alternate)
+	ours := bytes.Contains(old, []byte("<key>OrbitFoldDisplay</key>"))
+	if foldEnabled && (len(old) == 0 || ours) {
+		doc["OrbitFoldDisplay"] = true
+		// The synthetic registry also uses product A050 on some guest roots.
+		doc["DisplayProductID"] = uint64(0xA050)
+		if err := writeMacModeOverride(alternate, doc); err != nil {
+			return err
+		}
+		doc["DisplayProductID"] = uint64(0xA045)
+		delete(doc, "OrbitFoldDisplay")
+	} else if !foldEnabled && ours {
+		if err := os.Remove(alternate); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return writeMacModeOverride(filepath.Join(dir, "DisplayProductID-a045"), doc)
+}
+
+func writeMacModeOverride(dst string, doc map[string]any) error {
 	want, err := plist.Marshal(doc, plist.XMLFormat)
 	if err != nil {
 		return err
 	}
-
-	dst := filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a045")
 	if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, want) {
 		return nil
 	}

@@ -78,6 +78,8 @@ bool g_dynamic_island = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
+struct FoldRaster { uint32_t width = 0, height = 0; };
+FoldRaster g_fold_modes[2];
 }
 
 void init_panel_power() {
@@ -1214,6 +1216,36 @@ void sync_display_timing() {
       }
     }
     if (identity::mac()) {
+      // Mode 1 is the native source envelope. Expose both physical timings even
+      // when the guest first booted on the smaller of the two Android displays.
+      timings = find_mut(n.props, "TimingElements");
+      std::string file = std::string(path::root()) + "/../mac-fold-modes";
+      if (FILE* modes = fopen(file.c_str(), "r")) {
+        unsigned widths[2], heights[2];
+        if (fscanf(modes, "%u %u %u %u", &widths[0], &heights[0], &widths[1], &heights[1]) == 4) {
+          Value prototype = timings->arr.front();
+          for (int i = 0; i < 2; ++i) {
+            unsigned mw = widths[i], mh = heights[i];
+            if (mw < 640 || mh < 480 || mw > w || mh > h) continue;
+            g_fold_modes[i] = {mw, mh};
+            if (mw == w && mh == h) continue;
+            Value mode = prototype;
+            Value* ha = find_mut(mode, "HorizontalAttributes");
+            Value* va = find_mut(mode, "VerticalAttributes");
+            if (!ha || !va) continue;
+            set_prop(*ha, "Active", make_num(mw, 32));
+            set_prop(*ha, "Total", make_num(mw + 80, 32));
+            set_prop(*va, "Active", make_num(mh, 32));
+            set_prop(*va, "Total", make_num(mh + 60, 32));
+            set_prop(mode, "ID", make_num(2 + i, 32));
+            Value preferred;
+            preferred.t = Value::kBool;
+            set_prop(mode, "IsPreferred", std::move(preferred));
+            timings->arr.push_back(std::move(mode));
+          }
+        }
+        fclose(modes);
+      }
       Value layers;
       layers.t = Value::kDict;
       set_prop(layers, "MaxNumLayers", make_num(2, 32));
@@ -2670,6 +2702,7 @@ struct SwapLayer {
 struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
+  unsigned fold_mode = 0;  // 1 or 2 after an actual desktop surface of this size arrives
   std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
@@ -2824,10 +2857,11 @@ class Composer {
     std::lock_guard<std::mutex> hold(lock_);
     if (pid_ != getpid()) {  // a fork's: its parent's surfaces are its parent's to write
       pid_ = getpid();
-      for (Target& t : targets_) t = {};
+      for (auto& ring : targets_) for (Target& t : ring) t = {};
     }
-    Target& t = targets_[next_];
-    if (!t.id && !make(&t)) return swap.surface;
+    Target& t = targets_[swap.fold_mode][next_];
+    FoldRaster raster = swap.fold_mode ? g_fold_modes[swap.fold_mode - 1] : FoldRaster{kPanelWidth, kPanelHeight};
+    if (!t.id && !make(&t, raster)) return swap.surface;
     next_ = (next_ + 1) % kTargets;
     iosurface::cpu_writes(t.id);
     bool first = true;
@@ -2845,6 +2879,15 @@ class Composer {
       if (!l.src[2] || !l.src[3]) from = {0, 0, float(lp.width), float(lp.height)};
       from.w = std::min(from.w, float(lp.width) - from.x), from.h = std::min(from.h, float(lp.height) - from.y);
       scaler::Box to{l.dst[0], l.dst[1], l.dst[2], l.dst[3]};
+      if (swap.fold_mode && to.w && to.h && !swap.layers.empty()) {
+        const auto& viewport = swap.layers.front().dst;
+        if (viewport[2] && viewport[3] && to.x >= viewport[0] && to.y >= viewport[1]) {
+          to.x = (uint64_t{to.x - viewport[0]} * raster.width) / viewport[2];
+          to.y = (uint64_t{to.y - viewport[1]} * raster.height) / viewport[3];
+          to.w = (uint64_t{to.w} * raster.width) / viewport[2];
+          to.h = (uint64_t{to.h} * raster.height) / viewport[3];
+        }
+      }
       if (!to.w || !to.h) to = {0, 0, uint32_t(t.p.width), uint32_t(t.p.height)};
       if (from.w > 0 && from.h > 0 && to.x < t.p.width && to.y < t.p.height) {
         to.w = std::min<uint32_t>(to.w, uint32_t(t.p.width) - to.x);
@@ -2884,9 +2927,9 @@ class Composer {
     }
   }
 
-  static bool make(Target* t) {
+  static bool make(Target* t, FoldRaster raster) {
     iosurface::Props p{};
-    p.width = kPanelWidth, p.height = kPanelHeight;
+    p.width = raster.width, p.height = raster.height;
     p.pixel_format = 0x42475241;  // 'BGRA'
     p.bytes_per_element = 4, p.element_width = 1, p.element_height = 1;
     std::vector<uint64_t> out;
@@ -2910,7 +2953,7 @@ class Composer {
   std::mutex lock_;
   int pid_ = 0;
   int next_ = 0;
-  Target targets_[kTargets];
+  Target targets_[3][kTargets];
 };
 Composer g_composer;
 
@@ -3197,13 +3240,23 @@ struct CursorImage {
   }
 };
 CursorImage g_cursor_image;
+// The cursor rect is in scanout coordinates. The host shows the primary layer's
+// source; use its destination rectangle to map the cursor into that same space.
+std::atomic<uint64_t> g_fold_cursor_origin{0}, g_fold_cursor_extent{0};
 
 void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) {
-  const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
-  const uint32_t panel_h = static_cast<uint32_t>(kPanelHeight);
+  uint32_t panel_w = kPanelWidth, panel_h = kPanelHeight;
+  const uint64_t extent = g_fold_cursor_extent.load();
+  const uint64_t origin = g_fold_cursor_origin.load();
   int32_t dst[4] = {};
   if (inband.size() >= 0x11c + delta + sizeof dst)
     memcpy(dst, inband.data() + 0x11c + delta, sizeof dst);
+  if (extent) {
+    panel_w = extent >> 32;
+    panel_h = static_cast<uint32_t>(extent);
+    dst[0] -= static_cast<int32_t>(origin >> 32);
+    dst[1] -= static_cast<int32_t>(origin);
+  }
   if (!sid || dst[2] <= 0 || dst[3] <= 0) {
     hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
     return;
@@ -6593,6 +6646,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 layer.held = std::shared_ptr<void>(base, [id](void*) { iosurface::unhold(id); });
                 layer.ycbcr = lp.plane_count != 0 && scaler::knows(lp);
                 layer.presentable = valid_picture_layout(lp);
+                if (mac && l == 0 && layer.presentable && g_fold_modes[0].width) {
+                  for (unsigned m = 0; m < 2; ++m)
+                    if (lp.width == g_fold_modes[m].width && lp.height == g_fold_modes[m].height)
+                      swap.fold_mode = m + 1;
+                  g_fold_cursor_origin.store((uint64_t{layer.dst[0]} << 32) | layer.dst[1]);
+                  g_fold_cursor_extent.store(swap.fold_mode && layer.dst[2] && layer.dst[3] ?
+                      (uint64_t{layer.dst[2]} << 32) | layer.dst[3] : 0);
+                }
               }
               swap.layers.push_back(layer);
             }

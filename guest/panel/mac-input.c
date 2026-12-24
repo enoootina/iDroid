@@ -7,6 +7,7 @@
 #include "mac-display-fit.h"
 #include <errno.h>
 #include <signal.h>
+#include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/socket.h>
@@ -15,6 +16,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+static bool display_only;
 static CFFileDescriptorRef client;
 enum { kPendingLimit = 3 };  // One each for input source, clipboard and menu queries.
 static unsigned pending;
@@ -252,16 +254,23 @@ static bool select_ime_layout(char command) {
 
 // Request a supported desktop mode for the active built-in Android display.
 // Keep the current mode on ties, preserving the user's HiDPI choice.
-static void fit_desktop(int fd) {
-  uint8_t bytes[4];
+static void fit_desktop(int fd, bool exact) {
+  uint8_t bytes[8];
+  size_t size = exact ? 8 : 4;
   struct timeval timeout = {.tv_sec = 1};
   if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
-      recv(fd, bytes, sizeof(bytes), MSG_WAITALL) != sizeof(bytes)) return;
+      recv(fd, bytes, size, MSG_WAITALL) != (ssize_t)size) return;
   unsigned w = (bytes[0] << 8) | bytes[1], h = (bytes[2] << 8) | bytes[3];
   if (!w || !h) return;
   CGDirectDisplayID display = CGMainDisplayID();
   CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
-  CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
+  const void *option = kCGDisplayShowDuplicateLowResolutionModes, *yes = kCFBooleanTrue;
+  CFDictionaryRef options = CFDictionaryCreate(NULL, &option, &yes, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, options);
+  if (options) CFRelease(options);
+  char status = 'N'; // No matching mode, rejected switch, or verified desktop.
+  unsigned pw = exact ? (bytes[4] << 8) | bytes[5] : 0;
+  unsigned ph = exact ? (bytes[6] << 8) | bytes[7] : 0;
   if (current && modes) {
     CGDisplayModeRef best = NULL;
     double score = INFINITY;
@@ -270,12 +279,30 @@ static void fit_desktop(int fd) {
       if (!CGDisplayModeIsUsableForDesktopGUI(m)) continue;
       double mw = CGDisplayModeGetWidth(m), mh = CGDisplayModeGetHeight(m);
       if (fabs(mw*h - mh*w) > 2.0 * fmax(fmax(w,h),fmax(mw,mh))) continue;
+      if (exact && (mw != w || mh != h || CGDisplayModeGetPixelWidth(m) != pw || CGDisplayModeGetPixelHeight(m) != ph)) continue;
       double error = mac_mode_error(CGDisplayModeGetWidth(m), CGDisplayModeGetHeight(m), w, h);
       if (error + 1e-8 < score || (fabs(error-score) < 1e-8 && CGDisplayModeGetIODisplayModeID(m) == CGDisplayModeGetIODisplayModeID(current))) { best = m; score = error; }
     }
-    if (best && (CGDisplayModeGetIODisplayModeID(best) == CGDisplayModeGetIODisplayModeID(current) || CGDisplaySetDisplayMode(display, best, NULL) == kCGErrorSuccess))
-      (void)write(fd, "F", 1);
+    if (best) {
+      status = 'R';
+      if (CGDisplayModeGetIODisplayModeID(best) == CGDisplayModeGetIODisplayModeID(current) ||
+          CGDisplaySetDisplayMode(display, best, NULL) == kCGErrorSuccess) {
+        CGDisplayModeRef applied = CGDisplayCopyDisplayMode(display);
+        if (applied && CGDisplayModeGetIODisplayModeID(applied) == CGDisplayModeGetIODisplayModeID(best))
+          status = exact ? 'D' : 'F';
+        if (applied) CGDisplayModeRelease(applied);
+      }
+    }
   }
+  if (exact) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    size_t x = mode ? CGDisplayModeGetPixelWidth(mode) : 0;
+    size_t y = mode ? CGDisplayModeGetPixelHeight(mode) : 0;
+    CFIndex count = modes ? CFArrayGetCount(modes) : 0;
+    uint8_t report[] = {status, x >> 8, x, y >> 8, y, count >> 8, count};
+    (void)write(fd, report, sizeof(report));
+    if (mode) CGDisplayModeRelease(mode);
+  } else if (status == 'F') (void)write(fd, &status, 1);
   if (modes) CFRelease(modes);
   if (current) CGDisplayModeRelease(current);
 }
@@ -289,6 +316,8 @@ static void request(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) {
   int fd = CFFileDescriptorGetNativeDescriptor(ref);
   char byte;
   if (read(fd, &byte, 1) == 1) {
+    if (byte == 'D') fit_desktop(fd, true);
+    if (display_only) goto done;
     if (byte == 'U' && !client) {
       client = ref;
       if (begin()) confirm_layout(NULL, NULL);
@@ -297,9 +326,10 @@ static void request(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) {
     }
     if ((byte == 'E' || byte == 'R') && select_ime_layout(byte)) (void)write(fd, &byte, 1);
     if (byte == 'M') menu_bar(fd);
-    if (byte == 'F') fit_desktop(fd);
+    if (byte == 'F') fit_desktop(fd, false);
     if (byte == 'G' || byte == 'P') clipboard(fd, byte == 'G');
   }
+done:
   CFFileDescriptorInvalidate(ref);
   CFRelease(ref);
 }
@@ -320,21 +350,23 @@ static void connected(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) 
   CFFileDescriptorEnableCallBacks(ref, kCFFileDescriptorReadCallBack);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  display_only = argc == 2 && !strcmp(argv[1], "--display-only");
   // fwprep provisions one local Mac user, darwin. Keep the socket in their Library.
-  if (getuid() != 501) return 0;
+  if (display_only ? getuid() != 0 : getuid() != 501) return 0;
   signal(SIGPIPE, SIG_IGN);
   umask(077);
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) return 1;
   struct sockaddr_un addr = {.sun_len = sizeof(addr), .sun_family = AF_UNIX,
                              .sun_path = "/Users/darwin/Library/.idroid-input"};
+  if (display_only) strcpy(addr.sun_path, "/private/var/run/idroid-display");
   struct stat st;
   if (lstat(addr.sun_path, &st) == 0 && S_ISSOCK(st.st_mode)) unlink(addr.sun_path);
   if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
       listen(fd, kPendingLimit) || !watch(fd, connected))
     return 1;
-  CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &client, changed,
+  if (!display_only) CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &client, changed,
                                   kTISNotifySelectedKeyboardInputSourceChanged, NULL,
                                   CFNotificationSuspensionBehaviorDeliverImmediately);
   CFRunLoopRun();

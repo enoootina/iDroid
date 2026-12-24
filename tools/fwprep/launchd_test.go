@@ -4238,7 +4238,7 @@ func checkRestoredOnDemandDaemon(t *testing.T, name string) {
 	}
 	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist.orig"),
 		map[string]any{"LaunchDaemons": map[string]any{
-			"/System/Library/LaunchDaemons/"+label+".plist": job,
+			"/System/Library/LaunchDaemons/" + label + ".plist": job,
 		}}); err != nil {
 		t.Fatal(err)
 	}
@@ -4426,10 +4426,10 @@ func TestPruneSpaceAttributiondClearsDeviceTreeLimit(t *testing.T) {
 	doc := map[string]any{
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist": map[string]any{
-				"Label":                   "com.apple.spaceattributiond",
-				"MachServices":            map[string]any{"com.apple.spaceattributiond": true},
-				"_LimitLoadToDeviceTree":  []any{"filesystems:e-apfs"},
-				"LaunchEvents":            map[string]any{"com.apple.bg.system.task": map[string]any{}},
+				"Label":                  "com.apple.spaceattributiond",
+				"MachServices":           map[string]any{"com.apple.spaceattributiond": true},
+				"_LimitLoadToDeviceTree": []any{"filesystems:e-apfs"},
+				"LaunchEvents":           map[string]any{"com.apple.bg.system.task": map[string]any{}},
 			},
 			"/System/Library/LaunchDaemons/com.apple.otherd.plist": map[string]any{
 				"Label":                  "com.apple.otherd",
@@ -4478,18 +4478,18 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 			}
 			jobs := map[string]any{}
 			want := map[string]string{
-				"/System/Library/LaunchAgents/com.apple.akd.plist":          "com.apple.akd",
-				"/System/Library/LaunchAgents/com.apple.accountsd.plist":    "com.apple.accountsd",
-				"/System/Library/LaunchAgents/com.apple.ctkd.plist":         "com.apple.ctkd",
-				"/System/Library/LaunchAgents/com.apple.askpermissiond.plist":"com.apple.askpermissiond",
-				"/System/Library/LaunchAgents/com.apple.AskPermissionUI.plist":"com.apple.AskPermissionUI",
-				"/System/Library/LaunchDaemons/com.apple.dasd-OSX.plist":    "com.apple.dasd",
+				"/System/Library/LaunchAgents/com.apple.akd.plist":             "com.apple.akd",
+				"/System/Library/LaunchAgents/com.apple.accountsd.plist":       "com.apple.accountsd",
+				"/System/Library/LaunchAgents/com.apple.ctkd.plist":            "com.apple.ctkd",
+				"/System/Library/LaunchAgents/com.apple.askpermissiond.plist":  "com.apple.askpermissiond",
+				"/System/Library/LaunchAgents/com.apple.AskPermissionUI.plist": "com.apple.AskPermissionUI",
+				"/System/Library/LaunchDaemons/com.apple.dasd-OSX.plist":       "com.apple.dasd",
 
-				"/System/Library/LaunchDaemons/com.apple.apsd.plist":         "com.apple.apsd",
-				"/System/Library/LaunchDaemons/com.apple.cloudd.plist":       "com.apple.cloudd",
-				"/System/Library/LaunchAgents/com.apple.cloudd.plist":        "com.apple.cloudd",
-				"/System/Library/LaunchAgents/com.apple.bird.plist":          "com.apple.bird",
-				"/System/Library/LaunchAgents/com.apple.appleaccountd.plist": "com.apple.appleaccountd",
+				"/System/Library/LaunchDaemons/com.apple.apsd.plist":          "com.apple.apsd",
+				"/System/Library/LaunchDaemons/com.apple.cloudd.plist":        "com.apple.cloudd",
+				"/System/Library/LaunchAgents/com.apple.cloudd.plist":         "com.apple.cloudd",
+				"/System/Library/LaunchAgents/com.apple.bird.plist":           "com.apple.bird",
+				"/System/Library/LaunchAgents/com.apple.appleaccountd.plist":  "com.apple.appleaccountd",
 				"/System/Library/LaunchAgents/com.apple.amsaccountsd.plist":   "com.apple.amsaccountsd",
 				"/System/Library/LaunchAgents/com.apple.commerce.plist":       "com.apple.commerce",
 				"/System/Library/LaunchAgents/com.apple.amsengagementd.plist": "com.apple.amsengagementd",
@@ -4608,5 +4608,78 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 				t.Fatal("repeated refresh changed the cache")
 			}
 		})
+	}
+}
+
+func TestMacFoldDisplayRegistration(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "root")
+	profile := filepath.Join(home, "mac-fold-modes")
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	for _, p := range []string{cache, filepath.Join(root, macInputProgram), filepath.Join(root, macInputJobKey)} {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(path string) map[string]any {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(b, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	write(profile, "2520 1080 2184 1968\n")
+	write(filepath.Join(root, macInputProgram), "fixture")
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacGuestJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	jobs := read(cache)["LaunchDaemons"].(map[string]any)
+	login := jobs[macLoginDisplayJob].(map[string]any)
+	if login["LimitLoadToSessionType"] != "LoginWindow" || !reflect.DeepEqual(login["ProgramArguments"], []any{macInputProgram, "--display-only"}) ||
+		!reflect.DeepEqual(login, read(filepath.Join(root, macLoginDisplayJob))) {
+		t.Fatalf("login display job: %#v", login)
+	}
+	for _, boot := range []string{"2520x1080@422", "2184x1968@368"} {
+		write(filepath.Join(home, "mac-panel"), boot)
+		if err := ensureMacDisplayOverride(root); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"a045", "a050"} {
+			doc := read(filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-"+id))
+			sizes := map[[2]uint32]bool{}
+			for _, item := range doc["scale-resolutions"].([]any) {
+				b := item.([]byte)
+				if len(b) != 12 || binary.BigEndian.Uint32(b[8:]) != 1 {
+					t.Fatalf("bad entry: %x", b)
+				}
+				sizes[[2]uint32{binary.BigEndian.Uint32(b[:4]), binary.BigEndian.Uint32(b[4:8])}] = true
+			}
+			if !sizes[[2]uint32{2520, 1080}] || !sizes[[2]uint32{2184, 1968}] {
+				t.Fatalf("boot %s product %s: %v", boot, id, sizes)
+			}
+		}
+	}
+	if err := os.Remove(profile); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacGuestJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if read(cache)["LaunchDaemons"].(map[string]any)[macLoginDisplayJob] != nil {
+		t.Fatal("stale login display job")
 	}
 }
