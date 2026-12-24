@@ -4458,7 +4458,7 @@ func TestMacKeepsSuhelperd(t *testing.T) {
 // Account compatibility keeps the stock listeners available without claiming
 // successful authentication or changing any device-verification behavior.
 func TestMacAccountServicesOnDemand(t *testing.T) {
-	for _, previous := range []string{"", "mac-15", "mac-account-17", "mac-store-18", "mac-store-19"} {
+	for _, previous := range []string{"", "mac-15", "mac-account-17", "mac-store-18", "mac-store-19", "mac-store-20"} {
 		upgrade := previous != ""
 		name := "fresh"
 		if upgrade {
@@ -4487,6 +4487,7 @@ func TestMacAccountServicesOnDemand(t *testing.T) {
 				"/System/Library/LaunchDaemons/com.apple.apsd.plist":         "com.apple.apsd",
 				"/System/Library/LaunchDaemons/com.apple.cloudd.plist":       "com.apple.cloudd",
 				"/System/Library/LaunchAgents/com.apple.cloudd.plist":        "com.apple.cloudd",
+				"/System/Library/LaunchAgents/com.apple.bird.plist":          "com.apple.bird",
 				"/System/Library/LaunchAgents/com.apple.appleaccountd.plist": "com.apple.appleaccountd",
 				"/System/Library/LaunchAgents/com.apple.amsaccountsd.plist":   "com.apple.amsaccountsd",
 				"/System/Library/LaunchAgents/com.apple.commerce.plist":       "com.apple.commerce",

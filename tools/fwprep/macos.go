@@ -791,7 +791,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.SoftwareUpdateNotificationManager":            true,
 	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
-	"com.apple.bird":                                         true,
 	"com.apple.itunescloudd":                                 true,
 	"com.apple.findmydevice-user-agent":                      true,
 	"com.apple.findmylocateagent":                            true,
@@ -871,7 +870,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-store-20\n"
+const macLaunchdPruneVersion = "mac-store-21\n"
 
 const macStoreCheck = `#!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
