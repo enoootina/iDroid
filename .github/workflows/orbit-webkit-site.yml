@@ -7,12 +7,15 @@ permissions:
   contents: read
 jobs:
   webkit:
-    runs-on: ubuntu-24.04
+    runs-on: macos-15
     timeout-minutes: 8
-    container: mcr.microsoft.com/playwright/python:v1.56.1-noble
     steps:
       - name: Install the matching browser driver
-        run: python -m pip install --disable-pip-version-check --timeout 15 --retries 1 'playwright==1.56.1'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/webkit"
+          "$RUNNER_TEMP/webkit/bin/pip" install --disable-pip-version-check --timeout 20 --retries 2 playwright
+          "$RUNNER_TEMP/webkit/bin/python" -m playwright install webkit
+          echo "$RUNNER_TEMP/webkit/bin" >> "$GITHUB_PATH"
       - name: Check page loading, carousel input and scrolling
         run: |
           python -u - <<'PY'
