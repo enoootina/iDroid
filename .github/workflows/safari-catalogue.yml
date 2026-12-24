@@ -1,0 +1,55 @@
+name: Safari catalogue control
+on:
+  push:
+    branches: [check/orbit-142-safari]
+permissions: {}
+jobs:
+  safari:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - name: Exercise the catalogue on stock Safari
+        run: |
+          sudo safaridriver --enable
+          /usr/bin/safaridriver -p 4445 >/tmp/orbit-safari-driver.log 2>&1 &
+          python3 - <<'PY'
+          import json, time, urllib.request
+          base = 'http://127.0.0.1:4445'
+          def call(method, path, data=None):
+              req = urllib.request.Request(base + path, method=method, data=json.dumps(data).encode() if data is not None else None, headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=45) as r:
+                  return json.load(r)['value']
+          for _ in range(25):
+              try: call('GET','/status'); break
+              except OSError: time.sleep(1)
+          s = call('POST','/session',{'capabilities':{'alwaysMatch':{'browserName':'safari','pageLoadStrategy':'eager'}}})
+          p='/session/'+s['sessionId']
+          def js(expr): return call('POST',p+'/execute/sync',{'script':expr,'args':[]})
+          try:
+              call('POST',p+'/url',{'url':'data:text/html,<title>Orbit Safari control</title>'})
+              assert js('return document.title')=='Orbit Safari control'
+              call('POST',p+'/url',{'url':'https://appstorrent.ru/'})
+              print('Title:',js('return document.title'),flush=True)
+              found=js("""const target=document.querySelector('img[alt="TabTab Icon"]'); if(!target) return false; target.scrollIntoView({block:'center'});return true;""")
+              assert found, 'The same card as the Fold recording was unavailable'
+              for _ in range(20):
+                  result=js("""let i=document.querySelector('img[alt="TabTab Icon"]');return {loaded:i.complete,width:i.naturalWidth,y:Math.round(scrollY),placeholder:i.hasAttribute('data-img-fallback')||/^(data:)|\\/ph\\//.test(i.currentSrc)};""")
+                  if result['width'] and not result['placeholder']: break
+                  time.sleep(0.5)
+              print('Card:',result,flush=True)
+              assert result['width'] and not result['placeholder'] and result['y'] > 0
+              js('scrollTo(0,0)')
+              sel='.controls-big .swiper-button-next'
+              btn=call('POST',p+'/element',{'using':'css selector','value':sel})
+              active="return document.querySelector('.swiper-slide-active')?.textContent?.trim() || null"
+              before=js(active)
+              call('POST',p+'/element/'+next(iter(btn.values()))+'/click',{})
+              for _ in range(10):
+                  after=js(active)
+                  if after and after!=before:break
+                  time.sleep(0.5)
+              print('Carousel changed:',bool(before and after!=before))
+              assert before and after and before!=after
+          finally:
+              call('DELETE',p)
+          PY
