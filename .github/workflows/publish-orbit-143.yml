@@ -1,0 +1,35 @@
+name: Publish signed Orbit 1.43
+on:
+  push:
+    branches: [release/orbit-1.43-signed]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51491337110
+          name: orbit-unsigned
+          path: base
+      - name: Verify the exact signed update
+        run: |
+          echo '834889177dfa9ea7617b3607a851c629d1cbe29713360ee374642cf5339cd26e  base/orbit.apk' | sha256sum -c -
+          echo '2defad215d7ff52968a409cde528cdaef7918b115e276b8e3378ca7a178e4180  base/apksigner.jar' | sha256sum -c -
+          zstd -qd --patch-from=base/orbit.apk .github/orbit-1.43-signed.zst -o Orbit-1.43.apk
+          echo 'b72d0d3c59e0f171ba31735e8403fa9a8adcb1717270b7bbb3ed88e4e8d1d27b  Orbit-1.43.apk' > Orbit-1.43.apk.sha256
+          sha256sum -c Orbit-1.43.apk.sha256
+          java -jar base/apksigner.jar verify --print-certs Orbit-1.43.apk | grep -F 'certificate SHA-256 digest: 811c1c7363acc31424240ae0af3d01ca0ef1ae5215a44d19c8d899e8d687a8c2'
+      - name: Publish test APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create orbit-1.43 Orbit-1.43.apk Orbit-1.43.apk.sha256 \
+            --target e6494594ce812e7a29e3ae036c1d262f888ec72d --title 'Orbit 1.43' --prerelease \
+            --notes 'Signed test update for dev.idroid.orbit, version code 10043. macOS now receives the empty APFS unlock-record list for unencrypted volumes and the internal disk properties after an in-place registry refresh. Wi-Fi can use the first Android scan batch before the connected-network fallback is read. Native Wi-Fi and IOKit regressions passed on ARM64. Fold 7 Settings authorization, password changes, Wi-Fi discovery, macOS Bluetooth and Safari have not been verified on-device.'
