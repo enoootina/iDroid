@@ -2,6 +2,7 @@
 
 #include "loader.h"
 #include "duo_cache.h"
+#include "duo_segments.h"
 #include "duo_pages.h"
 #include "identity.h"
 #include "isa_compat.h"
@@ -1026,7 +1027,13 @@ void map_shared_cache(const char* guest_dir) {
       if (!part.pages.check_all(part.fd, error))
         fatal("Duo cache %s: %s", part.name.c_str(), error.c_str());
     }
-    fatal("Duo shared cache: page scan complete; authenticated mapping is unavailable");
+    std::vector<duo::Segment> segments;
+    if (!duo::stage_segments(cache, segments, error)) fatal("Duo shared cache: %s", error.c_str());
+    if (!duo::rebase_segments(cache, segments, error)) {
+      for (const auto& seg : segments) vm::release(seg.address, seg.size);
+      fatal("Duo shared cache: %s", error.c_str());
+    }
+    fatal("Duo cache rebased; guest authenticated return execution unavailable");
   }
   g_nknown = 0;
   g_cache = SharedCache{};

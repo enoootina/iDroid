@@ -23,6 +23,8 @@ add_executable(ikernel
   kernel/cred.cpp
   kernel/vm.cpp
   kernel/loader.cpp
+  kernel/duo_rebase.cpp
+  kernel/duo_segments.cpp
   kernel/duo_pages.cpp
   kernel/duo_cache.cpp
   kernel/pacga.cpp
@@ -73,3 +75,5 @@ add_executable(ikernel
 )
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+
+set_source_files_properties(kernel/duo_rebase.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.3-a;-fptrauth-intrinsics")
