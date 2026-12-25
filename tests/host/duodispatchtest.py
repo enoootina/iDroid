@@ -27,6 +27,7 @@ extern "C" {
   uint32_t guest_words[96];
   uint32_t fetch_count, word_count, cancel_after;
   uint32_t access_mode, access_count, retired_count;
+  uint8_t test_pac_mode, saved_flags;
   uint32_t use_guard, seed_depth, final_depth;
   uint64_t seed_records[CheckedCallStack::capacity];
   uint64_t retired_pc[64];
@@ -117,10 +118,13 @@ static uint32_t dispatch_frame(ReturnFrame& frame, CheckedCallStack& stack) {
     return ok;
 }
 extern "C" uint32_t dispatch_test() {
+    test_frame.pac_mode = static_cast<PacMode>(test_pac_mode);
     new (&guard) CheckedCallStack;
     for (uint32_t i = 0; i < seed_depth; ++i)
         if (!guard.push(seed_records[i])) __builtin_trap();
-    return dispatch_frame(test_frame, guard);
+    auto result = dispatch_frame(test_frame, guard);
+    saved_flags = test_frame.nzcv;
+    return result;
 }
 extern "C" uint32_t dispatch_fresh_exec() {
     BootstrapThread thread(test_frame.pc, test_frame.sp, test_frame.btype);
@@ -326,6 +330,54 @@ class DispatchTest(unittest.TestCase):
         if not n:
             return []
         return list(struct.unpack(f"<{n}Q", self.cpu.mem_read(self.symbol["retired_pc"], 8 * n)))
+
+    def execute_words(self, frame, words, pac_mode=0):
+        payload = struct.pack(f"<{len(words)}I", *words)
+        addr = self.symbol["guest_words"]
+        original = bytes(self.cpu.mem_read(addr, len(payload)))
+        self.cpu.mem_write(addr, payload)
+        self.cpu.mem_write(self.symbol["test_pac_mode"], bytes([pac_mode]))
+        try:
+            return self.run_guest(frame, length=len(words))
+        finally:
+            self.cpu.mem_write(addr, original)
+            self.cpu.mem_write(self.symbol["test_pac_mode"], bytes([0]))
+
+    def test_logical_immediates(self):
+        frame = self.frame("begin")
+        frame[0] = 0xff00ff008000001f
+        # Exercise 64-bit destination SP, 32-bit zero extension and TST.
+        saved, _ = self.execute_words(frame, [0x927cec1f, 0x320003e1, 0x52000022, 0x7200005f])
+        self.assertEqual(saved[31], frame[0] & ~15)
+        self.assertEqual(saved[1:3], [1, 0])
+        self.assertEqual(self.cpu.mem_read(self.symbol["saved_flags"], 1), bytes([4]))
+        for word in (0x12400001, 0x927ffc01, 0x123ef801):
+            saved, reason = self.execute_words(frame, [word])
+            self.assertEqual(saved, frame)
+            self.assertIn("unsupported instruction", reason)
+
+    def test_move_wide(self):
+        frame = self.frame("begin")
+        saved, _ = self.execute_words(frame, [0x92800000, 0xf2a24680, 0x52800021])
+        self.assertEqual(saved[0], 0xffffffff1234ffff)
+        self.assertEqual(saved[1], 1)
+
+    def test_stack_key_b_authentication(self):
+        for mode in (1, 2):
+            frame = self.frame("begin")
+            frame[16] = BASE
+            frame[30] = self.addr("marker")
+            saved, _ = self.execute_words(frame, [0xd503237f, 0xd50323ff], mode)
+            self.assertEqual(saved[30], frame[30])
+            self.assertEqual(saved[32], BASE + 8)
+            signed, _ = self.execute_words(frame, [0xd503237f], mode)
+            signed[32] = BASE
+            signed[30] ^= 4
+            denied, reason = self.execute_words(signed, [0xd50323ff], mode)
+            self.assertEqual(denied, signed)
+            self.assertIn("authentication fault", reason)
+        saved, _ = self.execute_words(frame, [0xd503237f], 0)
+        self.assertEqual(saved, frame)
 
     def test_arithmetic_and_branches(self):
         frame = self.frame("begin")

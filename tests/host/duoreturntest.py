@@ -223,7 +223,8 @@ class DuoReturnTest(unittest.TestCase):
                 self.check_step(label, frame, UNSUPPORTED, signer=True)
             finally:
                 self.cpu.mem_write(self.symbol["test_keys_enabled"], b"\x01")
-        for label in ("plain_pac_a", "plain_pac_b", "reg_a", "reg_b", "unknown"):
+        self.check_step("plain_pac_b", frame, UNSUPPORTED, signer=True)  # PACM unknown.
+        for label in ("plain_pac_a", "reg_a", "reg_b", "unknown"):
             with self.subTest(op=label):
                 self.check_step(label, frame, OTHER, signer=True)
 

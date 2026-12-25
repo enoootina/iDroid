@@ -35,11 +35,58 @@ uint64_t sign_extend(uint32_t value, unsigned width) {
   return (value ^ sign) - sign;
 }
 
+// A64 DecodeBitMasks for a logical immediate. S == levels is reserved.
+bool logical_immediate(uint32_t word, ReturnFrame& frame) {
+  const unsigned width = (word >> 31) ? 64 : 32;
+  const unsigned n = (word >> 22) & 1;
+  const unsigned imms = (word >> 10) & 63;
+  const unsigned length_code = (n << 6) | (~imms & 63);
+  if ((width == 32 && n) || length_code < 2) return false;
+  const unsigned element_bits = std::bit_floor(length_code);
+  const unsigned levels = element_bits - 1;
+  const unsigned s = imms & levels;
+  if (s == levels) return false;
+  const unsigned r = (word >> 16) & levels;
+  const uint64_t ones = (uint64_t{1} << (s + 1)) - 1;
+  const uint64_t element_mask = UINT64_MAX >> (64 - element_bits);
+  uint64_t mask = ones >> r;
+  if (r) mask |= (ones << (element_bits - r)) & element_mask;
+  for (unsigned bits = element_bits; bits < width; bits *= 2) mask |= mask << bits;
+
+  const unsigned rn = (word >> 5) & 31, rd = word & 31, op = (word >> 29) & 3;
+  const uint64_t source = rn == 31 ? 0 : frame.x[rn];
+  uint64_t value = op == 1 ? source | mask : op == 2 ? source ^ mask : source & mask;
+  if (width == 32) value = uint32_t(value);
+  if (op == 3) frame.nzcv = ((value >> (width - 1)) << 3) | ((value == 0) << 2);
+  if (rd != 31) frame.x[rd] = value;
+  else if (op != 3) frame.sp = value;
+  return true;
+}
+
+bool move_wide(uint32_t word, ReturnFrame& frame) {
+  const unsigned width = (word >> 31) ? 64 : 32;
+  const unsigned shift = ((word >> 21) & 3) * 16;
+  const unsigned rd = word & 31, op = (word >> 29) & 3;
+  if (shift >= width || op == 1) return false;
+  const uint64_t immediate = uint64_t((word >> 5) & 0xffff) << shift;
+  if (rd != 31) {
+    uint64_t value = immediate;
+    if (op == 0) value = ~immediate;
+    if (op == 3) value |= frame.x[rd] & ~(uint64_t{0xffff} << shift);
+    frame.x[rd] = width == 32 ? uint32_t(value) : value;
+  }
+  return true;
+}
+
 // A64 ADD/SUB (immediate, no flags), MOV (register alias of ORR), ADR and
 // ADRP. Unimplemented hints can change security state; accept only exact NOP.
 bool sequential(uint32_t word, ReturnFrame& frame) {
   const unsigned rd = word & 31;
-  if ((word & 0x3f800000u) == 0x11000000u) {
+  if ((word & 0x1f800000u) == 0x12000000u) {
+    if (!logical_immediate(word, frame)) return false;
+  } else if ((word & 0x1f800000u) == 0x12800000u) {
+    if (!move_wide(word, frame)) return false;
+  } else if ((word & 0x3f800000u) == 0x11000000u) {
     const unsigned rn = (word >> 5) & 31;
     const uint64_t src = rn == 31 ? frame.sp : frame.x[rn];
     const unsigned shift = (word & (1u << 22)) ? 12 : 0;
@@ -176,7 +223,11 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
     if (!advanced) {
       switch (step_qarma_sign(word, frame)) {
         case SignResult::other: break;
-        case SignResult::unsupported: return stop("unsupported return-address signing context or address");
+        case SignResult::unsupported:
+          if (!frame.host_pac_context) return stop("guest PAC signing context unverified");
+          return stop("unsupported return-address signing context or address");
+        case SignResult::authentication_fault: return stop("return address authentication fault");
+        case SignResult::authenticated_lr:
         case SignResult::signed_lr: advanced = true; break;
       }
     }

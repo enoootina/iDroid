@@ -44,6 +44,8 @@ inline bool guard_configured(GuardMode mode, const CheckedCallStack* stack) {
 
 // State for one instruction in the guest interpreter. An unknown protection
 // state is deliberately unsupported until the executor has filled it in.
+enum class PacMode : uint8_t { unknown, single, dual };
+
 struct ReturnFrame {
   uint64_t x[31]{}, sp{}, pc{};
   GuardMode guarded_stack = GuardMode::unknown;
@@ -51,6 +53,8 @@ struct ReturnFrame {
   // Set only when guest instruction keys and effective VA/PAC/TBI rules are
   // those of the native thread on which this step is being executed.
   bool host_pac_context = false;
+  PacMode pac_mode = PacMode::unknown;
+  uint8_t nzcv = 0;  // N, Z, C, V in bits 3..0.
 };
 
 enum class ReturnResult : uint32_t { other, unsupported, authentication_fault, returned, guard_fault };
@@ -62,7 +66,7 @@ enum class ReturnResult : uint32_t { other, unsupported, authentication_fault, r
 ReturnResult step_qarma_return(uint32_t instruction, ReturnFrame& frame,
                                CheckedCallStack* stack = nullptr);
 
-enum class SignResult : uint32_t { other, unsupported, signed_lr };
+enum class SignResult : uint32_t { other, unsupported, signed_lr, authenticated_lr, authentication_fault };
 
 // The caller must have execute-fetched this word at frame.pc from guest memory.
 // Only 'signed_lr' updates X30 and advances PC to the following instruction.
