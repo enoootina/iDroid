@@ -38,7 +38,7 @@ final class DuoVolumeTest {
             }
         });
         Button chooseFirmware = new Button(host);
-        chooseFirmware.setText("Выбрать IPSW или trust.zip");
+        chooseFirmware.setText("Выбрать полный IPSW");
         layout.addView(chooseFirmware);
         chooseFirmware.setOnClickListener(v -> {
             if (!running.get()) selectDocument(PICK_FIRMWARE);
@@ -68,7 +68,7 @@ final class DuoVolumeTest {
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        picker.putExtra(Intent.EXTRA_TITLE, request == PICK_FIRMWARE ? "Выбери IPSW или trust.zip" : "Выбери образ .dmg");
+        picker.putExtra(Intent.EXTRA_TITLE, request == PICK_FIRMWARE ? "Выбери полный IPSW" : "Выбери образ .dmg");
         host.startActivityForResult(picker, request);
     }
     void firmwareSelected(Uri uri) {
@@ -87,17 +87,18 @@ final class DuoVolumeTest {
         selectDocument(PICK);
     }
     private void outputStatus(String msg) { output.setText(msg); }
-    private static void document(String lib, String kind, File work, ParcelFileDescriptor fd,
+    private static void document(String lib, String kind, File work, ParcelFileDescriptor fd, ParcelFileDescriptor firmware,
                                  StringBuilder log) throws IOException, InterruptedException {
-        if (fd == null) throw new IOException("Документ недоступен: " + kind);
+        if (fd == null || firmware == null) throw new IOException("Документ недоступен: " + kind);
         File socket = new File(work, kind + ".sock");
         Process p = new ProcessBuilder(lib + "/libfwprep.so", "check-duo-document",
                 kind, socket.toString(), work.toString()).redirectErrorStream(true).start();
         try {
             FirmwareInstall.sendFirmwareFd(socket, fd, p, () -> false);
+            FirmwareInstall.sendFirmwareFd(new File(work, kind + ".sock.ipsw"), firmware, p, () -> false);
             int status = collect(p, log);
-            if (status == 78 && "live-volume".equals(kind)) {
-                log.append("Запуск остановлен до первого гостевого потока: происхождение системного тома не подтверждено.\n");
+            if (status == 78 && "release-volume".equals(kind)) {
+                log.append("Запуск остановлен до первого гостевого потока: ikernel не подтвердил допуск системного тома.\n");
                 return;
             }
             if (status != 0) throw new IOException(kind + " (fwprep exit=" + status + ")");
@@ -118,9 +119,9 @@ final class DuoVolumeTest {
     }
     void run(Uri uri) {
         if (uri == null || !running.compareAndSet(false,true)) return;
-        outputStatus("Читаю образ и проверяю файлы…");
+        outputStatus("Сверяю полный IPSW и системный образ. Проверка может занять несколько минут…");
         new Thread(() -> {
-            StringBuilder log = new StringBuilder("Orbit 1.60-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
+            StringBuilder log = new StringBuilder("Orbit 1.61-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
             File work = null;
             try {
                 work = Files.createTempDirectory(host.getCacheDir().toPath(),"duo-test-").toFile();
@@ -129,12 +130,9 @@ final class DuoVolumeTest {
                 String lib = host.getApplicationInfo().nativeLibraryDir;
                 try (ParcelFileDescriptor firmware = source == null
                         ? ParcelFileDescriptor.open(localFirmware(), ParcelFileDescriptor.MODE_READ_ONLY)
-                        : host.getContentResolver().openFileDescriptor(source, "r")) {
-                    document(lib, "ipsw", work, firmware, log);
-                }
-                log.append("BuildManifest + StaticTrustCache SHA-384: OK\n");
-                try (ParcelFileDescriptor fd = host.getContentResolver().openFileDescriptor(uri, "r")) {
-                    document(lib, "live-volume", work, fd, log);
+                        : host.getContentResolver().openFileDescriptor(source, "r");
+                     ParcelFileDescriptor fd = host.getContentResolver().openFileDescriptor(uri, "r")) {
+                    document(lib, "release-volume", work, fd, firmware, log);
                 }
             } catch (Exception e) { log.append("Ошибка: ").append(e); }
             finally {

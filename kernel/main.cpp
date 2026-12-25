@@ -38,6 +38,7 @@
 #include "duo_image.h"
 #include "duo_open.h"
 #include <fcntl.h>
+#include <sys/stat.h>
 #include "log.h"
 #include "orbit_trace.h"
 #include "path.h"
@@ -107,12 +108,21 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc == 2 && !strcmp(argv[1], "--duo-volume-fds")) {
+  const bool release_fds = argc == 2 && !strcmp(argv[1], "--duo-release-fds");
+  if (release_fds || (argc == 2 && !strcmp(argv[1], "--duo-volume-fds"))) {
     auto stop_before_guest = [](const char* reason, int code) {
       printf("DUO_STOP_STAGE=admission DUO_STOP_REASON=%s IKERNEL_EXIT=%d "
              "LAUNCHD_EXECUTED=0 PAUTH_LR_RETURN_RETIRED=0\n", reason, code);
       return code;
     };
+    if (release_fds) {
+      struct stat archive{};
+      const int flags = fcntl(7, F_GETFL);
+      if (fstat(7, &archive) || !S_ISREG(archive.st_mode) || archive.st_size != 13445557143LL ||
+          flags < 0 || (flags & O_ACCMODE) != O_RDONLY)
+        return stop_before_guest("RELEASE_DESCRIPTOR", 1);
+      puts("IPSW_FD=received");
+    }
     if (!duo::identify_boot_volume(3)) return stop_before_guest("VOLUME_IDENTITY", 1);
     duo::SystemTrustCache trust;
     if (!trust.load(4, duo::TrustDomain::system_volume)) return stop_before_guest("TRUST_CACHE", 1);

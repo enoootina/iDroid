@@ -54,6 +54,10 @@ func readDuoBootFiles(f *os.File, imagePath string, consume func(string, []byte)
 	if !st.Mode().IsRegular() {
 		return fmt.Errorf("expected a regular APFS image")
 	}
+	return readDuoBootImage(&image{path: imagePath, source: f, size: st.Size()}, consume)
+}
+
+func readDuoBootImage(img *image, consume func(string, []byte) error) error {
 	// These are identification checks for the exact restore sample, including
 	// its UUID fields. Successful identification is not a seal verification.
 	for _, record := range []struct {
@@ -64,14 +68,14 @@ func readDuoBootFiles(f *os.File, imagePath string, consume func(string, []byte)
 		{65536 * 4096, "6523c640bef3bc8fee8c4ec7e55caf9e0cd0b5a8be1347f154e6c19d5fff659df22220bbdab2611df882ea7b2e5d41da"},
 	} {
 		var page [4096]byte
-		if _, err := f.ReadAt(page[:], record.offset); err != nil {
+		if _, err := img.source.ReadAt(page[:], record.offset); err != nil {
 			return err
 		}
 		if fmt.Sprintf("%x", sha512.Sum384(page[:])) != record.hash {
 			return fmt.Errorf("24B91034 APFS superblock mismatch at %d", record.offset)
 		}
 	}
-	img := image{path: imagePath, source: f, size: st.Size()}
+
 	r, err := img.reader()
 	if err != nil {
 		return err
@@ -119,6 +123,19 @@ func checkDuoDocument(kind, socket, dest string) error {
 		return err
 	}
 	defer f.Close()
+	if kind == "release-volume" {
+		archive, err := receiveFirmwareFD(socket + ".ipsw")
+		if err != nil {
+			return err
+		}
+		defer archive.Close()
+		ref, err := verifiedReleaseVolume(archive, f, dest)
+		if err != nil {
+			return err
+		}
+		defer ref.Close()
+		return checkDuoVolumeSource(f, archive, ref, dest)
+	}
 	if kind == "live-volume" {
 		return checkDuoVolumeFD(f, dest)
 	}
@@ -136,6 +153,10 @@ func checkOpenDuoDocument(f *os.File, kind, dest string) error {
 	if err != nil {
 		return fmt.Errorf("choose a local seekable IPSW or trust.zip: %w", err)
 	}
+	return checkDuoReleaseMetadata(f, size, dest)
+}
+
+func checkDuoReleaseMetadata(f io.ReaderAt, size int64, dest string) error {
 	if err := checkDuoZIPDirectory(f, size); err != nil {
 		return err
 	}
@@ -165,6 +186,11 @@ func checkOpenDuoDocument(f *os.File, kind, dest string) error {
 		}
 		if uint64(len(data)) != m.size || fmt.Sprintf("%x", sha512.Sum384(data)) != digests[i] {
 			return fmt.Errorf("SHA-384 mismatch: %s", m.name)
+		}
+		if m.name == "BuildManifest.plist" {
+			if err := checkDuoManifestOS(data); err != nil {
+				return err
+			}
 		}
 		if m.name == trustName {
 			return os.WriteFile(filepath.Join(dest, "StaticTrustCache"), data, 0600)

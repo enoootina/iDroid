@@ -100,7 +100,7 @@ func main() {
 	}
 	if err != nil {
 		var child *exec.ExitError
-		if os.Args[1] == "check-duo-document" && os.Args[2] == "live-volume" &&
+		if os.Args[1] == "check-duo-document" && (os.Args[2] == "live-volume" || os.Args[2] == "release-volume") &&
 			errors.As(err, &child) && child.ExitCode() == 78 {
 			os.Exit(78) // ikernel already emitted the structured admission result.
 		}
