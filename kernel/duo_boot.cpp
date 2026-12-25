@@ -238,6 +238,9 @@ int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& re
           logf("PAUTH_LR_RETURN_RETIRED=1 pc=%#llx", static_cast<unsigned long long>(pc));
         }
       });
+  logf("DUO_STOP_STAGE=guest PC=%#llx LAUNCHD_EXECUTED=%u PAUTH_LR_RETURN_RETIRED=%u",
+       static_cast<unsigned long long>(thread.frame.pc),
+       static_cast<unsigned>(session->program.logged_entry), static_cast<unsigned>(session->logged_return));
   fatal("Duo bootstrap stopped: %s", error.c_str());
 }
 }  // namespace idroid::duo

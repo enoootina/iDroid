@@ -157,6 +157,10 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
     // Unknown or nonzero BTYPE needs landing-pad enforcement.
     if (frame.btype != 0) return stop("unsupported branch-target protection state");
     const uint64_t source_pc = frame.pc;
+    if ((word & 0xffe0001fu) == 0xd4000001u) {
+      return stop("DUO_STOP_REASON=UNSUPPORTED_SVC immediate=" + hex((word >> 5) & 0xffffu) +
+                  " x16=" + hex(frame.x[16]));
+    }
     bool advanced = sequential(word, frame);
     if (!advanced && (word & 0xbf800000u) == 0xb9000000u) {
       std::string reason;

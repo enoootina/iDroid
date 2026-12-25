@@ -217,7 +217,7 @@ bool BootImage::parse(uint32_t filetype, const SystemTrustCache& trust, std::str
     if (category == 2) {
       if (!matches_boot_file(fd_, filetype, st.st_size))
         return reject(error, "Duo bootstrap executable SHA-256 or size mismatch");
-      return reject(error, "Duo category 2: system or authorized authenticated APFS volume provenance unavailable");
+      return reject(error, kMissingVolumeProvenance);
     }
     error = "Duo executable requires launch constraint category " + std::to_string(category);
     return false;

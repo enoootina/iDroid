@@ -95,7 +95,12 @@ final class DuoVolumeTest {
                 kind, socket.toString(), work.toString()).redirectErrorStream(true).start();
         try {
             FirmwareInstall.sendFirmwareFd(socket, fd, p, () -> false);
-            if (collect(p, log) != 0) throw new IOException("Ошибка проверки " + kind);
+            int status = collect(p, log);
+            if (status == 78 && "live-volume".equals(kind)) {
+                log.append("Запуск остановлен до первого гостевого потока: происхождение системного тома не подтверждено.\n");
+                return;
+            }
+            if (status != 0) throw new IOException(kind + " (fwprep exit=" + status + ")");
         } finally { p.destroy(); }
     }
     private static int collect(Process p, StringBuilder log) throws IOException, InterruptedException {
@@ -115,7 +120,7 @@ final class DuoVolumeTest {
         if (uri == null || !running.compareAndSet(false,true)) return;
         outputStatus("Читаю образ и проверяю файлы…");
         new Thread(() -> {
-            StringBuilder log = new StringBuilder("Orbit 1.59-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
+            StringBuilder log = new StringBuilder("Orbit 1.60-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
             File work = null;
             try {
                 work = Files.createTempDirectory(host.getCacheDir().toPath(),"duo-test-").toFile();

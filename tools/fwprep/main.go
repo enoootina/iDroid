@@ -30,8 +30,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 )
 
 func main() {
@@ -97,6 +99,11 @@ func main() {
 		usage()
 	}
 	if err != nil {
+		var child *exec.ExitError
+		if os.Args[1] == "check-duo-document" && os.Args[2] == "live-volume" &&
+			errors.As(err, &child) && child.ExitCode() == 78 {
+			os.Exit(78) // ikernel already emitted the structured admission result.
+		}
 		fmt.Fprintln(os.Stderr, "fwprep:", err)
 		fmt.Println("error", err)
 		os.Exit(1)

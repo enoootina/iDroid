@@ -235,6 +235,8 @@ fresh_wrong_target: adr x12, marker
     ret x12
 fresh_auth: bl signed_ret
     brk #0
+ .global syscall_site
+syscall_site: svc #0x80
 program_end:
 """
 
@@ -550,6 +552,15 @@ class DispatchTest(unittest.TestCase):
                 saved, error = self.run_guest(frame, cancel=4)
                 self.assertEqual(frame, saved)
                 self.assertIn(why, error)
+
+    def test_unhandled_svc_reports_selector_before_retirement(self):
+        frame = self.frame("syscall_site")
+        frame[16] = 0xffffffffffffffe1
+        saved, error = self.run_guest(frame)
+        self.assertEqual(frame, saved)
+        self.assertEqual(self.retirements(), [])
+        for field in (hex(frame[32]), "0xd4001001", "UNSUPPORTED_SVC", "immediate=0x80", "x16=0xffffffffffffffe1"):
+            self.assertIn(field, error)
 
     def test_instruction_fetch_errors(self):
         for pc in (BASE, BASE + 2, 0xfffffffc):

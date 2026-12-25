@@ -8,6 +8,8 @@ namespace idroid::duo {
 // Signed Mach-O file backing for the unmodified bootstrap executables. All
 // addresses are preferred (before slide). No host executable mapping exists.
 bool identify_boot_volume(int fd);
+inline constexpr char kMissingVolumeProvenance[] =
+    "Duo category 2: system or authorized authenticated APFS volume provenance unavailable";
 
 class BootImage {
  public:
