@@ -27,6 +27,7 @@ add_executable(ikernel
   kernel/duo_image.cpp
   kernel/duo_placement.cpp
   kernel/duo_dispatch.cpp
+  kernel/duo_simd.cpp
   kernel/duo_rebase.cpp
   kernel/duo_return.cpp
   kernel/duo_return_host.cpp

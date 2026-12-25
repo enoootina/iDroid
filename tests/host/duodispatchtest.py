@@ -63,6 +63,11 @@ extern "C" __attribute__((optnone)) void* __wrap_memcpy(void* dst, const void* s
     for (size_t i = 0; i < n; ++i) out[i] = in[i];
     return dst;
 }
+extern "C" __attribute__((optnone)) void* __wrap_memset(void* dst, int c, size_t count) {
+    auto* out = static_cast<unsigned char*>(dst);
+    for (size_t i = 0; i < count; ++i) out[i] = static_cast<unsigned char>(c);
+    return dst;
+}
 extern "C" __attribute__((optnone)) void* __wrap_memmove(void* dst, const void* src, size_t n) {
     auto* out = static_cast<unsigned char*>(dst);
     auto* in = static_cast<const unsigned char*>(src);
@@ -257,8 +262,8 @@ def build(cpu, tmp):
         "-march=armv8.3-a", "-fptrauth-intrinsics", "-static", "-ffunction-sections",
         "-Wl,--gc-sections,-u,begin,-u,consume_test_record,-u,dispatch_fresh_exec,-Ttext=0x100000,-e,dispatch_test",
         "-I", fixture.KERNEL, wrapper, asm,
-        "-Wl,--wrap=memcpy,--wrap=memmove,--wrap=strlen",
-        fixture.KERNEL / "duo_dispatch.cpp", fixture.KERNEL / "duo_return.cpp", "-o", output,
+        "-Wl,--wrap=memcpy,--wrap=memmove,--wrap=memset,--wrap=strlen",
+        fixture.KERNEL / "duo_simd.cpp", fixture.KERNEL / "duo_dispatch.cpp", fixture.KERNEL / "duo_return.cpp", "-o", output,
     ], check=True)
     with output.open("rb") as stream:
         elf = ELFFile(stream)
@@ -750,7 +755,7 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual(self.cpu.mem_read(self.symbol["access_count"], 4), struct.pack("<I", calls))
 
     def test_pair_encoding_boundaries(self):
-        for label in ("pair_nontemporal", "pair_simd", "pair_signed"):
+        for label in ("pair_nontemporal", "pair_signed"):
             with self.subTest(label=label):
                 frame = self.frame(label)
                 saved, error = self.run_guest(frame, access=1)

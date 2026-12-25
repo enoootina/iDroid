@@ -57,6 +57,7 @@ struct ReturnFrame {
   PacMode pac_mode = PacMode::unknown;
   uint8_t nzcv = 0;  // N, Z, C, V in bits 3..0.
   const GuestPac* guest_pac = nullptr;
+  std::array<std::array<uint8_t, 16>, 32> v{};
 };
 
 enum class ReturnResult : uint32_t { other, unsupported, authentication_fault, returned, guard_fault };

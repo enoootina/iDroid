@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "duo_dispatch.h"
+#include "duo_simd.h"
 #include "vm.h"
 
 #include <charconv>
@@ -276,6 +277,14 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
       if (rt != 31) frame.x[rt] = value;
       frame.pc += 4;
       advanced = true;
+    }
+    if (!advanced) {
+      std::string reason;
+      switch (step_simd(word, frame, context, memory, reason)) {
+        case SimdResult::fault: return stop(reason);
+        case SimdResult::retired: frame.pc += 4; advanced = true; break;
+        case SimdResult::other: break;
+      }
     }
     if (!advanced) advanced = sequential(word, frame);
     if (!advanced && (word & 0xbf800000u) == 0xb9000000u) {

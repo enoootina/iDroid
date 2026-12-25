@@ -18,7 +18,7 @@ from unicorn.arm64_const import (
 
 
 KERNEL = Path(__file__).resolve().parents[2] / "kernel"
-FRAME = struct.Struct("<33QBB?13x")
+FRAME = struct.Struct("<33QBB?525x")
 DATA = 0x1000000
 STOP = DATA + 0xffc
 HOST_SP = DATA + 0x4000
@@ -37,7 +37,7 @@ namespace idroid::duo {
 // The Linux thread feature query is the only substituted platform function.
 bool return_keys_available() { return test_keys_enabled != 0; }
 }
-static_assert(sizeof(ReturnFrame) == 280 && offsetof(ReturnFrame, x) == 0 &&
+static_assert(sizeof(ReturnFrame) == 792 && offsetof(ReturnFrame, x) == 0 &&
               offsetof(ReturnFrame, sp) == 248 && offsetof(ReturnFrame, pc) == 256 &&
               offsetof(ReturnFrame, guarded_stack) == 264 && offsetof(ReturnFrame, btype) == 265 &&
               offsetof(ReturnFrame, host_pac_context) == 266);
