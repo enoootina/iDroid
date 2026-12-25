@@ -144,3 +144,27 @@ func TestDuoTrustRejectsOversizeZIP64Directory(t *testing.T) {
 		t.Fatalf("unexpected directory-size result: %v", err)
 	}
 }
+
+func TestDuoVolumeRecordsFromRelease(t *testing.T) {
+	dir := os.Getenv("FWPREP_TEST_DUO_VOLUME_RECORD_DIR")
+	if dir == "" {
+		t.Skip("set FWPREP_TEST_DUO_VOLUME_RECORD_DIR to exercise release records")
+	}
+	for _, record := range duoSystemVolumeRecords {
+		t.Run(record.name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join(dir, record.name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := testDuoTrustArchive(t, data, []string{"Firmware/" + record.name}, zip.Store, 0)
+			got, err := readDuoTrustRecord(path, record.name, record.size, record.digest)
+			if err != nil || !bytes.Equal(data, got) {
+				t.Fatalf("release record mismatch: %v", err)
+			}
+			data[len(data)-1] ^= 1
+			if _, err := verifiedDuoTrust(bytes.NewReader(data), record.size, record.digest); err == nil {
+				t.Fatal("damaged release record accepted")
+			}
+		})
+	}
+}

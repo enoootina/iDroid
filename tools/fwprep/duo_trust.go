@@ -24,7 +24,23 @@ const (
 	duoReleaseIPSWSize = 13445557143 // iPhone19,4 24B91034 Apple restore IPSW
 )
 
+// These release records describe the guest volume. Staging them does not
+// grant an executable membership in that volume.
+var duoSystemVolumeRecords = [...]struct {
+	name   string
+	size   int64
+	digest string
+}{
+	{"141-28898-100.dmg.aea.trustcache", 94129, "d3571e431471cdff0ed906a29a0f312db00e16fa4b931f101395b8c99e2fb8b8"},
+	{"141-28898-100.dmg.aea.root_hash", 229, "58cfd68317d221cbe87e05588e05cc05ee0be26d9f5314ce5a49aecdf737aed3"},
+	{"141-28898-100.dmg.aea.mtree", 41607189, "51f75592167fe921aa159cee9687cc72320c64190a80c55b3acf5719192c2658"},
+}
+
 func readDuoTrust(path string) ([]byte, error) {
+	return readDuoTrustRecord(path, duoTrustName, duoTrustSize, duoTrustSHA256)
+}
+
+func readDuoTrustRecord(path, name string, size int64, digest string) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -42,39 +58,39 @@ func readDuoTrust(path string) ([]byte, error) {
 		return nil, err
 	}
 	if string(magic[:]) != "PK\x03\x04" {
-		if opened.Size() != duoTrustSize {
-			return nil, fmt.Errorf("wrong size for %s", duoTrustName)
+		if opened.Size() != size {
+			return nil, fmt.Errorf("wrong size for %s", name)
 		}
-		return verifiedDuoTrust(f)
+		return verifiedDuoTrust(f, size, digest)
 	}
 	if err := checkDuoZIPDirectory(f, opened.Size()); err != nil {
 		return nil, err
 	}
-	z, err := parseLocalIPSW(f, opened.Size(), []ipswMember{{name: duoTrustMember, size: duoTrustSize}})
+	z, err := parseLocalIPSW(f, opened.Size(), []ipswMember{{name: "Firmware/" + name, size: uint64(size)}})
 	if err != nil {
 		return nil, err
 	}
-	member := z.members[duoTrustMember]
+	member := z.members["Firmware/"+name]
 	if !member.Mode().IsRegular() || member.Flags&1 != 0 ||
-		member.CompressedSize64 > 64*1024 ||
+		member.CompressedSize64 > uint64(size)+64*1024 ||
 		(member.Method != zip.Store && member.Method != zip.Deflate) {
-		return nil, fmt.Errorf("invalid release trust member %s", duoTrustMember)
+		return nil, fmt.Errorf("invalid release trust member %s", "Firmware/"+name)
 	}
 	r, err := member.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	return verifiedDuoTrust(r)
+	return verifiedDuoTrust(r, size, digest)
 }
 
-func verifiedDuoTrust(r io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, duoTrustSize+1))
+func verifiedDuoTrust(r io.Reader, size int64, digest string) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, size+1))
 	if err != nil {
 		return nil, err
 	}
 	hash := sha256.Sum256(data)
-	if len(data) != duoTrustSize || hex.EncodeToString(hash[:]) != duoTrustSHA256 {
+	if int64(len(data)) != size || hex.EncodeToString(hash[:]) != digest {
 		return nil, fmt.Errorf("Duo release trust metadata does not match 24B91034")
 	}
 	return data, nil

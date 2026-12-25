@@ -1145,7 +1145,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 // true (execve / POSIX_SPAWN_SETEXEC), NOTE_EXEC is published atomically with the new dyld
 // info so observers never see stale pre-exec or cleared state.
 [[noreturn]] void exec_image_impl(const char* path_in, const char* invoked_path, const char* const* argv_in,
-                                  const char* const* envp_in, bool notify_exec) {
+                                  const char* const* envp_in, bool notify_exec, bool initial_kernel_exec = false) {
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -1383,7 +1383,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
-  if (int e = loader::map_executable(resolved, &exe)) {
+  if (int e = loader::map_executable(resolved, &exe, initial_kernel_exec)) {
     logf("ikernel: cannot load %s: errno %d", resolved, e);
     {
       shm::Hold h(g->lock);
@@ -1518,7 +1518,10 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 }
 
 void exec_image(const char* path_in, const char* invoked_path, const char* const* argv_in, const char* const* envp_in) {
-  exec_image_impl(path_in, invoked_path, argv_in, envp_in, false);
+  // This wrapper is called only from main, after init_first. Guest exec and
+  // spawn call exec_image_impl directly and never inherit this provenance.
+  exec_image_impl(path_in, invoked_path, argv_in, envp_in, false,
+                  self_pid() == 1 && strcmp(path_in, "/sbin/launchd") == 0);
 }
 
 // The host thread that ends this process, 0 while it lives. What on_exit() takes apart, the other

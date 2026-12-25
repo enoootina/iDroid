@@ -1301,8 +1301,8 @@ static void flush_word(uint32_t* word) {
   __builtin___clear_cache(reinterpret_cast<char*>(word), reinterpret_cast<char*>(word + 1));
 }
 
-static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
-  if (identity::iphone_duo()) return duo::open_boot_image(guest_path, filetype, *out, kMainStackGuard);
+static int map_macho(const char* guest_path, uint32_t filetype, Image* out, bool initial_kernel_exec = false) {
+  if (identity::iphone_duo()) return duo::open_boot_image(guest_path, filetype, *out, kMainStackGuard, initial_kernel_exec);
   *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
@@ -1503,7 +1503,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   return 0;
 }
 
-int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }
+int map_executable(const char* guest_path, Image* out, bool initial_kernel_exec) { return map_macho(guest_path, 2, out, initial_kernel_exec); }
 int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
 
 namespace {

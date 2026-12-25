@@ -60,6 +60,16 @@ func main() {
 		}
 	case "mac-apps":
 		err = macAppsCmd(os.Args[2:])
+	case "check-duo-document":
+		if len(os.Args) != 5 {
+			usage()
+		}
+		err = checkDuoDocument(os.Args[2], os.Args[3], os.Args[4])
+	case "stage-duo-boot":
+		if len(os.Args) != 4 {
+			usage()
+		}
+		err = stageDuoBoot(os.Args[2], os.Args[3])
 	case "stage-duo-cache":
 		if len(os.Args) < 4 || len(os.Args) > 5 {
 			usage()
@@ -103,6 +113,7 @@ func usage() {
        fwprep mac-local change|verify ROOT  (offline, passwords via stdin pipe)
        fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
+       fwprep stage-duo-boot APFS_IMAGE OUTPUT_PARENT
        fwprep stage-duo-cache SOURCE_DIRECTORY OUTPUT_PARENT [SYSTEM_TRUSTCACHE_OR_IPSW]
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]

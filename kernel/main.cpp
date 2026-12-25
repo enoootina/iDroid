@@ -35,6 +35,9 @@
 #include "wifi.h"
 #include "commpage.h"
 #include "loader.h"
+#include "duo_image.h"
+#include "duo_open.h"
+#include <fcntl.h>
 #include "log.h"
 #include "orbit_trace.h"
 #include "path.h"
@@ -104,6 +107,32 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 4 && !strcmp(argv[1], "--duo-check-images")) {
+    duo::SystemTrustCache trust;
+    int trust_fd = open(argv[3], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (trust_fd < 0 || !trust.load(trust_fd, duo::TrustDomain::system_volume)) {
+      fprintf(stderr, "StaticTrustCache rejected\n");
+      return 1;
+    }
+    close(trust_fd);
+    int root = open(argv[2], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (root < 0) { perror("open Duo staging directory"); return 1; }
+    bool ok = true;
+    for (bool linker : {true, false}) {
+      duo::BootImage image;
+      std::string error;
+      // This is a loader preflight with the initial-parent condition. It
+      // does not execute guest code or publish a kernel-parent capability.
+      bool accepted = image.load(duo::open_system_boot_file(root, linker), linker ? 7 : 2,
+                                 trust, error, !linker);
+      printf("%s: %s\n", linker ? "/usr/lib/dyld" : "/sbin/launchd",
+             accepted ? "loader accepted" : error.c_str());
+      ok &= accepted;
+    }
+    close(root);
+    puts("PREFLIGHT_ONLY=1 LAUNCHD_EXECUTED=0");
+    return ok ? 0 : 1;
+  }
   {
     struct sigaction sa{};
     sa.sa_sigaction = host_rejects_syscall;

@@ -41,6 +41,21 @@ func stageDuoCache(src, parent string, trustPath ...string) error {
 		if err := os.WriteFile(filepath.Join(tmp, duoTrustName), data, 0400); err != nil {
 			return err
 		}
+		info, err := os.Stat(trustPath[0])
+		if err != nil {
+			return err
+		}
+		if info.Size() == duoReleaseIPSWSize {
+			for _, record := range duoSystemVolumeRecords {
+				data, err := readDuoTrustRecord(trustPath[0], record.name, record.size, record.digest)
+				if err != nil {
+					return fmt.Errorf("%s: %w", record.name, err)
+				}
+				if err := os.WriteFile(filepath.Join(tmp, record.name), data, 0400); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	mainCopied := false
 	for _, entry := range entries {

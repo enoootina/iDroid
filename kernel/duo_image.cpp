@@ -21,6 +21,29 @@ bool reject(std::string& error, const char* message) {
   return false;
 }
 
+// Whole-file pins from the original APFS paths, in addition to the signed
+// CodeDirectory identified by the release trust cache. Neither test confers
+// the system-volume property on an arbitrary descriptor.
+bool matches_boot_file(int fd, uint32_t filetype, off_t size) {
+  constexpr std::array<uint8_t, 32> launchd = {
+      0x55, 0x10, 0x4f, 0xd5, 0x4d, 0x17, 0xf8, 0x44,
+      0x5e, 0x2d, 0xb0, 0x96, 0xe7, 0x8a, 0xad, 0x52,
+      0x6c, 0xc7, 0x10, 0x5d, 0x50, 0x83, 0x3d, 0xfc,
+      0xd0, 0x19, 0x54, 0xa9, 0x8f, 0x49, 0x2e, 0x1f};
+  constexpr std::array<uint8_t, 32> dyld = {
+      0x15, 0x7b, 0x79, 0xdc, 0x65, 0x9f, 0xa4, 0x39,
+      0xc0, 0xb7, 0x78, 0x5d, 0xf6, 0xc2, 0xb9, 0x91,
+      0x3b, 0x04, 0x29, 0x6f, 0xbf, 0xd5, 0x6b, 0xc3,
+      0x2c, 0xaa, 0x93, 0x01, 0x95, 0xeb, 0x58, 0x6a};
+  bool linker = filetype == 7;  // MH_DYLINKER
+  if (size != (linker ? 1429936 : 639552)) return false;
+  std::vector<uint8_t> bytes(static_cast<size_t>(size));
+  if (!pread_all(fd, bytes.data(), bytes.size(), 0)) return false;
+  std::array<uint8_t, 32> digest;
+  trap::codesign_parse::sha256(bytes.data(), bytes.size(), digest.data());
+  return digest == (linker ? dyld : launchd);
+}
+
 bool within(uint64_t start, uint64_t size, uint64_t limit) {
   return start <= limit && size <= limit - start;
 }
@@ -114,16 +137,16 @@ void BootImage::clear() {
   mappings_.clear();
 }
 
-bool BootImage::load(int owned_fd, uint32_t filetype, const SystemTrustCache& trust, std::string& error) {
+bool BootImage::load(int owned_fd, uint32_t filetype, const SystemTrustCache& trust, std::string& error, bool kernel_parent) {
   clear();
   fd_ = owned_fd;
   error.clear();
-  if (parse(filetype, trust, error)) return true;
+  if (parse(filetype, trust, error, kernel_parent)) return true;
   clear();
   return false;
 }
 
-bool BootImage::parse(uint32_t filetype, const SystemTrustCache& trust, std::string& error) {
+bool BootImage::parse(uint32_t filetype, const SystemTrustCache& trust, std::string& error, bool kernel_parent) {
   struct stat st{};
   if ((filetype != kExecute && filetype != kDylinker) || fd_ < 0 || fstat(fd_, &st) ||
       !S_ISREG(st.st_mode) || st.st_size <= 0) return reject(error, "invalid Duo executable file");
@@ -162,6 +185,24 @@ bool BootImage::parse(uint32_t filetype, const SystemTrustCache& trust, std::str
   }
   if (cursor != cmds.size() || !sig_size) return reject(error, "missing or invalid Duo code signature");
   if (!pages_.load_slice(fd_, slice.offset, sig_off, sig_size, cdhash_, error)) return false;
+  if (int category = trust.constraint_category(cdhash_)) {
+    // This digest identifies the exact DER parent rule verified on 24B91034.
+    // The pinned trust record covers the CodeDirectory, including this slot.
+    static constexpr std::array<uint8_t, 32> requires_kernel_parent = {
+      0x18, 0x7b, 0x37, 0x32, 0xf9, 0x35, 0x3b, 0x99, 0x76, 0x64, 0x4d, 0x5b, 0xec, 0x9a, 0x6c, 0xc1, 0x60, 0xa0, 0x28, 0xd8, 0x7f, 0x19, 0xd9, 0x29, 0x9b, 0xe0, 0x6a, 0xa3, 0xac, 0x90, 0xc8, 0xff};
+    if (pages_.parent_constraint_hash() == requires_kernel_parent && !kernel_parent)
+      return reject(error, "Duo parent launch constraint requires a guest kernel parent");
+    // On 24B91034 category 2 requires on-system-volume OR
+    // on-authorized-authapfs-volume. The current input is a loose file;
+    // neither its pathname nor its trusted CDHash establishes its volume.
+    if (category == 2) {
+      if (!matches_boot_file(fd_, filetype, st.st_size))
+        return reject(error, "Duo bootstrap executable SHA-256 or size mismatch");
+      return reject(error, "Duo category 2: system or authorized authenticated APFS volume provenance unavailable");
+    }
+    error = "Duo executable requires launch constraint category " + std::to_string(category);
+    return false;
+  }
   if (!trust.contains_unrestricted(cdhash_)) return reject(error, "Duo executable absent from release trust cache");
   std::array<uint8_t, macho::kHeaderSize> signed_header{};
   if (!pages_.read(fd_, 0, signed_header, error)) return false;

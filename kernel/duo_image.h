@@ -16,7 +16,7 @@ class BootImage {
 
   // Takes ownership of the descriptor, including on failure. A failed load
   // leaves the image empty. Only MH_EXECUTE and MH_DYLINKER are accepted.
-  bool load(int owned_fd, uint32_t filetype, const SystemTrustCache& trust, std::string& error);
+  bool load(int owned_fd, uint32_t filetype, const SystemTrustCache& trust, std::string& error, bool kernel_parent = false);
   uint64_t header_address() const { return header_; }
   bool has_entry() const { return has_entry_; }
   uint64_t entry_address() const { return entry_; }
@@ -39,7 +39,7 @@ class BootImage {
   };
   const Mapping* mapping_at(uint64_t address) const;
   void clear();
-  bool parse(uint32_t filetype, const SystemTrustCache& trust, std::string& error);
+  bool parse(uint32_t filetype, const SystemTrustCache& trust, std::string& error, bool kernel_parent);
   int fd_ = -1;
   CodePages pages_;
   CdHash cdhash_{};

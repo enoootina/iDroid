@@ -121,6 +121,14 @@ public class DuoCheckActivity extends Activity {
         return view;
     }
 
+    private DuoVolumeTest volumeTest;
+    @Override protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        if (result != RESULT_OK || data == null || volumeTest == null) return;
+        if (request == DuoVolumeTest.PICK_FIRMWARE) volumeTest.firmwareSelected(data.getData());
+        else if (request == DuoVolumeTest.PICK) volumeTest.run(data.getData());
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         setTitle(R.string.orbit_duo_check);
@@ -146,6 +154,7 @@ public class DuoCheckActivity extends Activity {
         line(layout, 22).setText("iPhone Duo · iPhone19,4");
         line(layout, 16).setText(R.string.duo_help);
         firmware = new DuoFirmware(this, layout);
+        volumeTest = new DuoVolumeTest(this, layout);
         panel = line(layout, 24);
         rootValue = line(layout, 21);
         rootButton = new android.widget.Button(this);

@@ -3,6 +3,7 @@
 #include "duo_cache.h"
 #include "duo_dispatch.h"
 #include "duo_image.h"
+#include "duo_open.h"
 #include "duo_placement.h"
 #include "duo_segments.h"
 #include "darwin.h"
@@ -36,7 +37,9 @@ struct PlacedImage {
 };
 
 struct BootSession {
-  SystemTrustCache trust;
+  int root_fd = -1;
+  ~BootSession() { if (root_fd >= 0) close(root_fd); }
+  SystemTrustCache trust, executable_trust;
   CacheSet cache;
   std::vector<Segment> mappings;
   PlacedImage program, linker;
@@ -128,11 +131,19 @@ void prepare_boot_cache(const char* guest_dir, loader::SharedCache& metadata) {
   if (path::resolve(guest_dir, true, host) || path::resolve(system_trust_path, true, trust_path))
     fatal("Duo: cannot resolve cache or release trust metadata");
   int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+  next->root_fd = private_fd(open(path::root(), flags | O_DIRECTORY));
+  if (next->root_fd < 0) fatal("Duo system root directory: %s", strerror(errno));
   int trust_fd = open(trust_path, flags);
   if (trust_fd < 0) fatal("Duo system trust cache: %s", strerror(errno));
   bool pinned = next->trust.load(trust_fd);
   close(trust_fd);
   if (!pinned) fatal("Duo system trust cache: release digest mismatch or invalid format");
+  if (path::resolve(static_trust_path, true, trust_path)) fatal("Duo: missing system volume trust metadata");
+  int static_fd = open(trust_path, flags);
+  if (static_fd < 0) fatal("Duo static trust cache: %s", strerror(errno));
+  pinned = next->executable_trust.load(static_fd, TrustDomain::system_volume);
+  close(static_fd);
+  if (!pinned) fatal("Duo static trust cache: release digest mismatch or invalid format");
   int dir = open(host, flags | O_DIRECTORY);
   if (dir < 0) fatal("Duo cache directory: %s", strerror(errno));
   std::string error;
@@ -166,7 +177,7 @@ void prepare_boot_cache(const char* guest_dir, loader::SharedCache& metadata) {
 }
 
 int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& result,
-                    uint64_t stack_guard) {
+                    uint64_t stack_guard, bool initial_kernel_exec) {
   result = {};
   constexpr int bad_image = 8;  // Darwin ENOEXEC
   if (!session || (filetype != 2 && filetype != 7)) return bad_image;
@@ -177,13 +188,17 @@ int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& re
   if (int err = path::resolve(guest_path, true, host, canonical)) return err;
   trap::VolumeAccess opening(host);
   if (!opening) return darwin::EBUSY_;
-  int fd = private_fd(open(host, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+  const char* boot_name = dylinker ? "/usr/lib/dyld" : "/sbin/launchd";
+  bool fixed_name = !strcmp(guest_path, boot_name);
+  if (fixed_name && strcmp(canonical, boot_name)) return bad_image;
+  int fd = private_fd(fixed_name ? open_system_boot_file(session->root_fd, dylinker)
+                                 : open(host, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   if (fd < 0) return darwin::err(errno);
   struct stat st{};
   if (fstat(fd, &st)) { int err = darwin::err(errno); close(fd); return err; }
   uint32_t dev = static_cast<uint32_t>(trap::volume_dev(fd));
   std::string error;
-  if (!file.image.load(fd, filetype, session->trust, error)) {
+  if (!file.image.load(fd, filetype, session->executable_trust, error, initial_kernel_exec && fixed_name && !dylinker)) {
     logf("ikernel: Duo %s: %s", guest_path, error.c_str());
     return bad_image;
   }

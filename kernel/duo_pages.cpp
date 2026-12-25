@@ -82,6 +82,7 @@ bool CodePages::load_slice(int fd, uint64_t base, uint64_t signature_offset,
   limit_ = 0;
   page_size_ = 0;
   hashes_.clear();
+  parent_hash_ = {};
   directory_id = {};
   uint8_t header[12];
   if (base > INT64_MAX || signature_offset > INT64_MAX - base ||
@@ -104,6 +105,10 @@ bool CodePages::load_slice(int fd, uint64_t base, uint64_t signature_offset,
   Bytes slots;
   uint32_t page_size;
   if (!slot_layout(cd, signature_offset, slots, page_size, error)) return false;
+  // CodeDirectory special slot 9 is the parent launch constraint.
+  // slot_layout has checked the complete negative slot range.
+  if (be32(cd.data() + 24) >= 9)
+    memcpy(parent_hash_.data(), cd.data() + be32(cd.data() + 16) - 9 * 32, 32);
   hashes_.resize(slots.size() / 32);
   memcpy(hashes_.data(), slots.data(), slots.size());
   base_ = base;
@@ -160,37 +165,46 @@ bool check_cache_pages(const CachePart& part, CdHash& directory_id, std::string&
   return false;
 }
 
-bool SystemTrustCache::load(int fd) {
+bool SystemTrustCache::load(int fd, TrustDomain domain) {
   entries_.clear();
+  constrained_.clear();
   // Pin the complete IM4P, independently of any files supplied by the guest.
   // Source: Apple restore IPSW iPhone19,4 24B91034, BuildManifest component
   // Cryptex1,SystemTrustCache, Firmware/141-28400-104.dmg.aea.trustcache.
   constexpr uint8_t expected[32] = {
       0x25, 0x73, 0xc7, 0x98, 0xaf, 0x91, 0xe1, 0x7b, 0xed, 0xf8, 0x2e, 0xcb, 0x5b, 0x35, 0xf9, 0xb1,
       0xd1, 0xb9, 0x3f, 0xce, 0x52, 0x7c, 0x76, 0x27, 0x52, 0x60, 0x64, 0xd2, 0xc5, 0x2a, 0xb3, 0x3a};
-  std::array<uint8_t, 3191> im4p;
+  constexpr uint8_t static_digest[32] = {0xd3, 0x57, 0x1e, 0x43, 0x14, 0x71, 0xcd, 0xff, 0x0e, 0xd9, 0x06, 0xa2, 0x9a, 0x0f, 0x31, 0x2d, 0xb0, 0x0e, 0x16, 0xfa, 0x4b, 0x93, 0x1f, 0x10, 0x13, 0x95, 0xb8, 0xc9, 0x9e, 0x2f, 0xb8, 0xb8};
+  const bool system = domain == TrustDomain::system_volume;
+  std::vector<uint8_t> im4p(system ? 94129 : 3191);
   struct stat st{};
   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != static_cast<off_t>(im4p.size()) ||
       !pread_all(fd, im4p.data(), im4p.size(), 0)) return false;
   uint8_t digest[32];
   sha256(im4p.data(), im4p.size(), digest);
-  if (memcmp(expected, digest, sizeof digest)) return false;
+  if (memcmp(system ? static_digest : expected, digest, sizeof digest)) return false;
 
   // This pinned IM4P wraps a v2 trust cache in a DER OCTET STRING at offset 23.
   // The format is a version, UUID and count followed by 24-byte entries.
-  const Bytes payload = Bytes(im4p).subspan(23);
+  const Bytes payload = Bytes(im4p).subspan(system ? 25 : 23);
   const uint32_t count = le32(payload.data() + 20);
   if (le32(payload.data()) != 2 || count != (payload.size() - 24) / 24 ||
       (payload.size() - 24) % 24) return false;
   for (uint32_t i = 0; i < count; ++i) {
     auto entry = payload.subspan(24 + i * 24, 24);
     // SHA-256, with no flags, constraint category or reserved bits set.
-    if (entry[20] != 2 || entry[21] || entry[22] || entry[23]) continue;
+    if (entry[20] != 2 || entry[21] || entry[23]) continue;
     CdHash hash;
     memcpy(hash.data(), entry.data(), hash.size());
-    entries_.push_back(hash);
+    if (entry[22]) constrained_.emplace_back(hash, entry[22]);
+    else entries_.push_back(hash);
   }
-  return !entries_.empty();
+  return !entries_.empty() || !constrained_.empty();
+}
+
+int SystemTrustCache::constraint_category(const CdHash& hash) const {
+  for (const auto& entry : constrained_) if (entry.first == hash) return entry.second;
+  return 0;
 }
 
 bool SystemTrustCache::contains_unrestricted(const CdHash& hash) const {

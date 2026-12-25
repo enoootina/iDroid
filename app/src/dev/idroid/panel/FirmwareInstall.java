@@ -208,9 +208,14 @@ final class FirmwareInstall {
 
     // SCM_RIGHTS transfers the already-authorized descriptor without reopening its path.
     private void sendFirmwareFd(File path, ParcelFileDescriptor fd) throws IOException, InterruptedException {
+        sendFirmwareFd(path, fd, process, () -> stopped);
+    }
+
+    static void sendFirmwareFd(File path, ParcelFileDescriptor fd, Process process,
+            java.util.function.BooleanSupplier stopped) throws IOException, InterruptedException {
         long deadline = System.nanoTime() + 15_000_000_000L;
         IOException last = null;
-        while (!stopped && process.isAlive() && System.nanoTime() < deadline) {
+        while (!stopped.getAsBoolean() && process.isAlive() && System.nanoTime() < deadline) {
             try (LocalSocket socket = new LocalSocket()) {
                 try {
                     socket.connect(new LocalSocketAddress(path.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));
