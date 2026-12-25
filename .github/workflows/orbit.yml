@@ -9,8 +9,8 @@ permissions:
   actions: read
 jobs:
   mac-input:
-    if: github.ref_name != 'codex/orbit-macos-desktop-145' && github.ref_name != 'codex/orbit-ios-account-146'
-    runs-on: ${{ (startsWith(github.ref_name, 'codex/orbit-macos-fold-') || github.ref_name == 'codex/duo-thread-pauth') && 'macos-15' || 'macos-15-intel' }}
+    if: github.ref_name != 'codex/orbit-macos-desktop-145' && github.ref_name != 'codex/orbit-ios-account-146' && github.ref_name != 'codex/duo-thread-pauth'
+    runs-on: ${{ startsWith(github.ref_name, 'codex/orbit-macos-fold-') && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -87,7 +87,7 @@ jobs:
     if: >-
       always() && needs.fwprep.result == 'success' &&
       (needs.mac-input.result == 'success' ||
-       ((github.ref_name == 'codex/orbit-macos-desktop-145' || github.ref_name == 'codex/orbit-ios-account-146') && needs.mac-input.result == 'skipped'))
+       ((github.ref_name == 'codex/orbit-macos-desktop-145' || github.ref_name == 'codex/orbit-ios-account-146' || github.ref_name == 'codex/duo-thread-pauth') && needs.mac-input.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -114,7 +114,7 @@ jobs:
       - name: Test Wi-Fi permission changes and reconnects
         run: python3 -m unittest discover -s tests/host -p test_wifi_link.py
       - name: Recover the unchanged input helper from the verified 1.41 build
-        if: (github.ref_name == 'codex/orbit-macos-desktop-145' || github.ref_name == 'codex/orbit-ios-account-146')
+        if: (github.ref_name == 'codex/orbit-macos-desktop-145' || github.ref_name == 'codex/orbit-ios-account-146' || github.ref_name == 'codex/duo-thread-pauth')
         uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
@@ -122,14 +122,14 @@ jobs:
           name: orbit-unsigned
           path: build/orbit-141
       - name: Verify the helper before packaging
-        if: (github.ref_name == 'codex/orbit-macos-desktop-145' || github.ref_name == 'codex/orbit-ios-account-146')
+        if: (github.ref_name == 'codex/orbit-macos-desktop-145' || github.ref_name == 'codex/orbit-ios-account-146' || github.ref_name == 'codex/duo-thread-pauth')
         run: |
           echo 'e4956f1684e5dbffb3c324a03f67314dcda9233d8620f6923c4ed5043573ea2c  build/orbit-141/orbit.apk' | sha256sum -c -
           mkdir -p build/guest-installer
           unzip -p build/orbit-141/orbit.apk assets/daemons-mac/idroid-mac-input > build/guest-installer/idroid-mac-input
           echo '9467a4c634912cd6364600b85f7345a817544d2b5c5c35ca2047b652d4119342  build/guest-installer/idroid-mac-input' | sha256sum -c -
       - uses: actions/download-artifact@v7
-        if: github.ref_name != 'codex/orbit-macos-desktop-145' && github.ref_name != 'codex/orbit-ios-account-146'
+        if: github.ref_name != 'codex/orbit-macos-desktop-145' && github.ref_name != 'codex/orbit-ios-account-146' && github.ref_name != 'codex/duo-thread-pauth'
         with:
           name: mac-input
           path: build/guest-installer
