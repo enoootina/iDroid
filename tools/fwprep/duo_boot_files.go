@@ -28,6 +28,25 @@ func stageDuoBoot(imagePath, parent string) error {
 }
 
 func stageDuoBootFile(f *os.File, imagePath, parent string) error {
+	tmp, err := os.MkdirTemp(parent, ".duo-boot-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	err = readDuoBootFiles(f, imagePath, func(path string, data []byte) error {
+		dest := filepath.Join(tmp, path)
+		if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+			return err
+		}
+		return os.WriteFile(dest, data, 0500)
+	})
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(parent, "duo-boot.original"))
+}
+
+func readDuoBootFiles(f *os.File, imagePath string, consume func(string, []byte) error) error {
 	st, err := f.Stat()
 	if err != nil {
 		return err
@@ -57,11 +76,6 @@ func stageDuoBootFile(f *os.File, imagePath, parent string) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.MkdirTemp(parent, ".duo-boot-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
 	for _, item := range []struct {
 		path   string
 		id     uint64
@@ -92,15 +106,11 @@ func stageDuoBootFile(f *os.File, imagePath, parent string) error {
 		if int64(len(data)) != item.size || fmt.Sprintf("%x", sha256.Sum256(data)) != item.digest {
 			return fmt.Errorf("%s: content differs from 24B91034", item.path)
 		}
-		dest := filepath.Join(tmp, item.path)
-		if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
-			return err
-		}
-		if err := os.WriteFile(dest, data, 0500); err != nil {
+		if err := consume(item.path, data); err != nil {
 			return err
 		}
 	}
-	return os.Rename(tmp, filepath.Join(parent, "duo-boot.original"))
+	return nil
 }
 
 func checkDuoDocument(kind, socket, dest string) error {
@@ -109,6 +119,9 @@ func checkDuoDocument(kind, socket, dest string) error {
 		return err
 	}
 	defer f.Close()
+	if kind == "live-volume" {
+		return checkDuoVolumeFD(f, dest)
+	}
 	return checkOpenDuoDocument(f, kind, dest)
 }
 

@@ -43,6 +43,7 @@ struct BootSession {
   CacheSet cache;
   std::vector<Segment> mappings;
   PlacedImage program, linker;
+  bool logged_return = false;
   uint64_t stack_lo = 0, stack_hi = 0;
 };
 std::unique_ptr<BootSession> session;
@@ -88,6 +89,7 @@ void note_retired(void* cookie, uint64_t pc) {
     if (file->logged_entry || !file->image.has_entry() || !file->covers(pc) ||
         pc != file->relocated(file->image.entry_address())) continue;
     file->logged_entry = true;
+    if (file == &boot.program && file->path == "/sbin/launchd") logf("LAUNCHD_EXECUTED=1");
     const auto& id = file->image.cdhash();
     char hex[2 * sizeof(CdHash) + 1];
     constexpr char digits[] = "0123456789abcdef";
@@ -228,7 +230,14 @@ int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& re
   // verified Mach-O provides BTYPE; the native PAC context is independent.
   BootstrapThread thread(entry_pc, sp, session->linker.image.initial_btype());
   std::string error;
-  run_bootstrap(thread.frame, session.get(), fetch, error, access_memory, note_retired, &thread.call_stack);
+  run_bootstrap(thread.frame, session.get(), fetch, error, access_memory, note_retired, &thread.call_stack,
+      [](void* cookie, uint64_t pc) {
+        auto& boot = *static_cast<BootSession*>(cookie);
+        if (!boot.logged_return) {
+          boot.logged_return = true;
+          logf("PAUTH_LR_RETURN_RETIRED=1 pc=%#llx", static_cast<unsigned long long>(pc));
+        }
+      });
   fatal("Duo bootstrap stopped: %s", error.c_str());
 }
 }  // namespace idroid::duo

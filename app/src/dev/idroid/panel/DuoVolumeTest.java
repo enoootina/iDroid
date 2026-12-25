@@ -87,9 +87,6 @@ final class DuoVolumeTest {
         selectDocument(PICK);
     }
     private void outputStatus(String msg) { output.setText(msg); }
-    private static int execute(ProcessBuilder pb, StringBuilder log) throws IOException, InterruptedException {
-        return collect(pb.redirectErrorStream(true).start(), log);
-    }
     private static void document(String lib, String kind, File work, ParcelFileDescriptor fd,
                                  StringBuilder log) throws IOException, InterruptedException {
         if (fd == null) throw new IOException("Документ недоступен: " + kind);
@@ -118,11 +115,10 @@ final class DuoVolumeTest {
         if (uri == null || !running.compareAndSet(false,true)) return;
         outputStatus("Читаю образ и проверяю файлы…");
         new Thread(() -> {
-            StringBuilder log = new StringBuilder("Orbit 1.58-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
+            StringBuilder log = new StringBuilder("Orbit 1.59-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
             File work = null;
             try {
                 work = Files.createTempDirectory(host.getCacheDir().toPath(),"duo-test-").toFile();
-                File trust = new File(work,"StaticTrustCache");
                 Uri source = savedFirmware();
                 log.append(source == null ? "IPSW: Orbit Download\n" : "IPSW/ZIP: выбранный документ\n");
                 String lib = host.getApplicationInfo().nativeLibraryDir;
@@ -133,12 +129,8 @@ final class DuoVolumeTest {
                 }
                 log.append("BuildManifest + StaticTrustCache SHA-384: OK\n");
                 try (ParcelFileDescriptor fd = host.getContentResolver().openFileDescriptor(uri, "r")) {
-                    document(lib, "dmg", work, fd, log);
+                    document(lib, "live-volume", work, fd, log);
                 }
-                log.append("APFS superblocks, launchd + dyld SHA-256: OK\n");
-                int rc = execute(new ProcessBuilder(lib+"/libikernel.so","--duo-check-images",
-                      new File(work,"duo-boot.original").toString(),trust.toString()),log);
-                log.append("ikernel exit=").append(rc);
             } catch (Exception e) { log.append("Ошибка: ").append(e); }
             finally {
                 if (work != null) remove(work);

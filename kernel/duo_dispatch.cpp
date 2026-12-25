@@ -142,7 +142,8 @@ bool transfer_pair(uint32_t word, ReturnFrame& frame, void* context, AccessMemor
 }  // namespace
 
 bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, std::string& error,
-                   AccessMemory memory, InstructionRetired retired, CheckedCallStack* stack) {
+                   AccessMemory memory, InstructionRetired retired, CheckedCallStack* stack,
+                   InstructionRetired protected_return) {
   uint32_t word = 0;
   if (!read_instruction(fetch, context, frame.pc, word, error)) {
     error = "instruction fetch at PC " + hex(frame.pc) + " (opcode unavailable): " + error;
@@ -212,7 +213,9 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
           return stop("unsupported authenticated return");
         case ReturnResult::authentication_fault: return stop("return address authentication fault");
         case ReturnResult::guard_fault: return stop("guarded return record mismatch or underflow");
-        case ReturnResult::returned: break;
+        case ReturnResult::returned:
+          if (protected_return) protected_return(context, source_pc);
+          break;
       }
     }
 

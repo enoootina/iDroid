@@ -107,6 +107,24 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--duo-volume-fds")) {
+    if (!duo::identify_boot_volume(3)) { fprintf(stderr,"APFS volume descriptor rejected\n"); return 1; }
+    duo::SystemTrustCache trust;
+    if (!trust.load(4, duo::TrustDomain::system_volume)) { fprintf(stderr,"StaticTrustCache rejected\n"); return 1; }
+    puts("APFS_VOLUME_FD=verified StaticTrustCache=verified");
+    for (bool linker : {true,false}) {
+      int fd = linker ? 6 : 5;
+      int seals = fcntl(fd, F_GET_SEALS);
+      constexpr int required = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+      if (seals < 0 || (seals & required) != required) { fprintf(stderr,"Unsealed bootstrap descriptor\n"); return 1; }
+      duo::BootImage image;
+      std::string error;
+      bool accepted = image.load(fd, linker ? 7 : 2, trust, error, !linker);
+      printf("%s: %s\n",linker ? "/usr/lib/dyld" : "/sbin/launchd",accepted ? "accepted" : error.c_str());
+    }
+    puts("PREFLIGHT_ONLY=1 LAUNCHD_EXECUTED=0 PAUTH_LR_RETURN_RETIRED=0");
+    return 1;
+  }
   if (argc == 4 && !strcmp(argv[1], "--duo-check-images")) {
     duo::SystemTrustCache trust;
     int trust_fd = open(argv[3], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);

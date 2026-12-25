@@ -15,6 +15,9 @@ if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-duo-152 ]]; then GITHUB_RUN_NUMBER=5
 if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-duo-153 ]]; then GITHUB_RUN_NUMBER=53; fi
 if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-duo-154 ]]; then GITHUB_RUN_NUMBER=54; fi
 export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
+if [[ "${GITHUB_REF_NAME:-}" == codex/duo-thread-pauth ]]; then
+    export VERSION_NAME=Orbit-1.59-test VERSION_CODE=10059
+fi
 export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 if [ ! -d "$ANDROID_NDK" ]; then yes | "$sdk" "ndk;29.0.14206865" >/dev/null || test -d "$ANDROID_NDK"; fi

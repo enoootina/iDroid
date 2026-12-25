@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <fcntl.h>
 #include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -120,6 +121,24 @@ constexpr uint32_t kExecute = 2, kDylinker = 7;
 constexpr uint32_t kSegment64 = 0x19, kCodeSignature = 0x1d, kUnixThread = 5, kMain = 0x80000028u;
 constexpr uint32_t kRead = 1, kWrite = 2, kExec = 4;
 }  // namespace
+
+// Identify the open restore sample again in the receiving process. This
+// identifies its superblocks, not a seal covering every APFS object.
+bool identify_boot_volume(int fd) {
+  struct stat st{};
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != 10871635968LL ||
+      (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) return false;
+  static constexpr uint8_t expected[2][32] = {{0x10, 0x16, 0xfb, 0xcb, 0xe5, 0xdb, 0x5e, 0x87, 0xe8, 0xb6, 0x54, 0xc1, 0x76, 0xa2, 0x2b, 0x6f, 0x53, 0x53, 0xda, 0xb2, 0xcf, 0x4e, 0x4e, 0x30, 0x68, 0x90, 0xf9, 0x68, 0x1a, 0xa7, 0x9b, 0x0a},
+{0x9f, 0x75, 0x2e, 0x56, 0x2c, 0xf2, 0xc8, 0x85, 0x6a, 0x09, 0x8f, 0x45, 0x55, 0x04, 0x70, 0x57, 0xb4, 0x26, 0x19, 0x20, 0xd8, 0x08, 0x5a, 0x8f, 0xf1, 0x0a, 0x63, 0x67, 0x79, 0x45, 0x93, 0x7a}};
+  for (int i = 0; i < 2; ++i) {
+    std::array<uint8_t,4096> page;
+    uint8_t digest[32];
+    if (!pread_all(fd,page.data(),page.size(),i * 268435456LL)) return false;
+    trap::codesign_parse::sha256(page.data(),page.size(),digest);
+    if (memcmp(digest,expected[i],sizeof digest)) return false;
+  }
+  return true;
+}
 
 BootImage::~BootImage() {
   if (fd_ >= 0) close(fd_);

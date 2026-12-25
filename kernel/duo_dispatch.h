@@ -37,6 +37,6 @@ using InstructionRetired = void (*)(void*, uint64_t source_pc);
 // it cannot execute. Such a stop returns false and leaves frame at the fault.
 bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, std::string& error,
                    AccessMemory memory = nullptr, InstructionRetired retired = nullptr,
-                   CheckedCallStack* stack = nullptr);
+                   CheckedCallStack* stack = nullptr, InstructionRetired protected_return = nullptr);
 
 }  // namespace idroid::duo
