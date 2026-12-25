@@ -62,19 +62,20 @@ PointerStep step_pointer(uint32_t w, ReturnFrame& f, CheckedCallStack* stack, st
       if (f.pac_mode == PacMode::unknown) return fault(reason, "unknown guest PACM for hint");
       if (f.pac_mode == PacMode::dual) mod = two_modifiers(mod, pair ? f.x[15] : authenticate ? f.x[16] : f.pc);
     }
-  } else if ((w & 0xfedff800) == 0xd61f0800 || (w & 0xfffffbff) == 0xd65f0bff) {
+  } else if ((w & 0xffdffc1fu) == 0xd61f0000u || (w & 0xfedff800) == 0xd61f0800 || (w & 0xfffffbff) == 0xd65f0bff) {
+    const bool plain = (w & 0xffdffc1fu) == 0xd61f0000u; // BR or BLR
     const bool ret = (w & 0xfffffbff) == 0xd65f0bff;
     const bool link = !ret && (w & (1u << 21));
     const bool zero = !(w & (1u << 24));
-    if (!ret && zero && rd != 31) return PointerStep::other;
+    if (!plain && !ret && zero && rd != 31) return PointerStep::other;
     if (ret && f.pac_mode == PacMode::unknown) return fault(reason, "unknown guest PACM for return");
     value = ret ? f.x[30] : reg(f, rn);
     mod = ret ? f.sp : zero ? 0 : modifier(f, rd);
     if (ret && f.pac_mode == PacMode::dual) mod = two_modifiers(mod, f.x[16]);
     key = w & 1024 ? GuestPac::IB : GuestPac::IA;
-    uint64_t target;
-    if (!keys->auth(value, mod, key, target)) return fault(reason, "branch pointer authentication fault");
-    if ((target & 3) || !vm::range_in_guest(target, 4)) return fault(reason, "invalid authenticated target");
+    uint64_t target = value;
+    if (!plain && !keys->auth(value, mod, key, target)) return fault(reason, "branch pointer authentication fault");
+    if ((target & 3) || !vm::range_in_guest(target, 4)) return fault(reason, "invalid indirect target");
     if ((ret || link) && !guard_configured(f.guarded_stack, stack)) return fault(reason, "guarded stack unavailable");
     if (ret && stack && !stack->check_and_pop(target)) return fault(reason, "guarded return record mismatch");
     if (link) {

@@ -270,13 +270,18 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
     error = "instruction fetch at PC " + hex(frame.pc) + " (opcode unavailable): " + error;
     return false;
   }
+  uint64_t previous_pc = 0;
+  uint32_t previous_word = 0;
   for (;;) {
     auto stop = [&](const std::string& why) {
       error = "PC " + hex(frame.pc) + " instruction " + hex(word) + ": " + why;
       return false;
     };
     // Unknown or nonzero BTYPE needs landing-pad enforcement.
-    if (frame.btype && (!frame.guest_pac || !valid_indirect_landing(frame.btype, word))) return stop("unsupported branch-target protection state");
+    if (frame.btype && (!frame.guest_pac || !valid_indirect_landing(frame.btype, word))) return stop(
+        "unsupported branch-target protection state BTYPE=" + hex(frame.btype) +
+        " source_pc=" + hex(previous_pc) + " source_instruction=" + hex(previous_word) +
+        " target_page=" + hex(frame.pc & ~(vm::kPage - 1)) + " guest_GP=unresolved");
     const uint64_t source_pc = frame.pc;
     bool advanced = false;
     if (time_trap && word == 0xd4001001u && uint32_t(frame.x[16]) == uint32_t(-3)) {
@@ -432,6 +437,8 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
               " instruction " + hex(word) + ": " + error;
       return false;
     }
+    previous_pc = source_pc;
+    previous_word = word;
     word = next_word;
   }
 }

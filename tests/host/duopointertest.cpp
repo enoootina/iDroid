@@ -64,5 +64,18 @@ int main() {
     }
   }
   assert(!valid_indirect_landing(3, 0xd503245f) && valid_indirect_landing(2, 0xd503245f));
+  for (unsigned rn : {1u, 16u, 17u, 30u}) for (bool link : {false, true}) {
+    f.x[rn] = target;
+    auto pc = f.pc;
+    assert(step(0xd61f0000u | (rn << 5) | (uint32_t(link) << 21)) == PointerStep::retired);
+    assert(f.pc == target && f.btype == (link ? 2 : rn == 16 || rn == 17 ? 1 : 3));
+    if (link) assert(f.x[30] == pc + 4 && stack.check_and_pop(pc + 4));
+  }
+  for (unsigned btype : {1u, 2u, 3u}) {
+    assert(valid_indirect_landing(btype, 0xd503245f) == (btype != 3));
+    assert(valid_indirect_landing(btype, 0xd503249f) == (btype != 2));
+    assert(valid_indirect_landing(btype, 0xd50324df));
+    assert(!valid_indirect_landing(btype, 0xa9402428));
+  }
   assert(step(0xdac12041) == PointerStep::other);
 }
