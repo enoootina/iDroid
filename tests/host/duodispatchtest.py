@@ -362,6 +362,21 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(saved[0], 0xffffffff1234ffff)
         self.assertEqual(saved[1], 1)
 
+    def test_explicit_autibsp(self):
+        for auth in (0xf3a0003f, 0xdac1963e):  # PC - 4, or X17
+            frame = self.frame("begin")
+            frame[17] = BASE
+            frame[30] = self.addr("marker")
+            saved, _ = self.execute_words(frame, [0xdac1a7fe, auth])
+            self.assertEqual(saved[30], frame[30])
+            self.assertEqual(saved[32], BASE + 8)
+            signed, _ = self.execute_words(frame, [0xdac1a7fe])
+            signed[30] ^= 4
+            signed[32] = BASE
+            denied, reason = self.execute_words(signed, [0xdac1963e])
+            self.assertEqual(denied, signed)
+            self.assertIn("authentication fault", reason)
+
     def test_stack_key_b_authentication(self):
         for mode in (1, 2):
             frame = self.frame("begin")

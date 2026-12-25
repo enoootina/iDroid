@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "duo_return.h"
 #include "vm.h"
+#include "duo_guest_pac.h"
 
 #include <ptrauth.h>
 
@@ -13,10 +14,10 @@ bool guest_instruction_address(uint64_t address) {
 }
 
 bool supported_context(const ReturnFrame& frame) {
-  return frame.host_pac_context &&
+  return (frame.guest_pac ? frame.guest_pac->ready() : frame.host_pac_context && return_keys_available()) &&
          (frame.guarded_stack == GuardMode::disabled || frame.guarded_stack == GuardMode::checked) &&
          frame.btype == 0 &&
-         guest_instruction_address(frame.pc) && return_keys_available();
+         guest_instruction_address(frame.pc);
 }
 
 // Arm ComputePAC2QARMA uses site[36:5] concatenated with SP[35:4].
@@ -72,7 +73,8 @@ ReturnResult step_qarma_return(uint32_t instruction, ReturnFrame& frame, Checked
 
   uint64_t modifier = qarma_modifier(frame.sp, second);
   uint64_t target;
-  bool ok = key_b ? authenticate<ptrauth_key_asib>(frame.x[30], modifier, target)
+  bool ok = frame.guest_pac ? frame.guest_pac->auth_code(frame.x[30], modifier, key_b, target)
+             : key_b ? authenticate<ptrauth_key_asib>(frame.x[30], modifier, target)
                   : authenticate<ptrauth_key_asia>(frame.x[30], modifier, target);
   if (!ok) return ReturnResult::authentication_fault;
   if (stack) {
@@ -91,18 +93,29 @@ SignResult step_qarma_sign(uint32_t instruction, ReturnFrame& frame) {
   constexpr uint32_t paciasppc = 0xdac1a3fe, pacibsppc = 0xdac1a7fe;
   constexpr uint32_t pacibsp = 0xd503237f, autibsp = 0xd50323ff;
   const bool implicit = instruction == pacibsp || instruction == autibsp;
-  if (!implicit && instruction != paciasppc && instruction != pacibsppc) return SignResult::other;
+  const bool aut_imm = (instruction & 0xffc0001fu) == 0xf380001fu;
+  const bool aut_reg = (instruction & 0xfffff81fu) == 0xdac1901eu;
+  if (!aut_reg && !aut_imm && !implicit && instruction != paciasppc && instruction != pacibsppc) return SignResult::other;
   if (implicit && frame.pac_mode == PacMode::unknown) return SignResult::unsupported;
   if (!supported_context(frame))
     return SignResult::unsupported;
 
   void* lr = reinterpret_cast<void*>(frame.x[30]);
-  const uint64_t site = instruction == autibsp ? frame.x[16] : frame.pc;
+  uint64_t site = instruction == autibsp ? frame.x[16] : frame.pc;
+  if (aut_imm) site -= ((instruction >> 5) & 0xffffu) * 4;
+  if (aut_reg) {
+    unsigned rn = (instruction >> 5) & 31;
+    site = rn == 31 ? 0 : frame.x[rn];
+  }
   const uint64_t modifier = implicit && frame.pac_mode == PacMode::single
       ? frame.sp : qarma_modifier(frame.sp, site);
-  if (instruction == autibsp) {
+  if (instruction == autibsp || aut_imm || aut_reg) {
     uint64_t target;
-    if (!authenticate<ptrauth_key_asib>(frame.x[30], modifier, target))
+    const bool key_b = instruction == autibsp || (aut_imm ? (instruction & (1u << 21)) : (instruction & (1u << 10)));
+    const bool ok = frame.guest_pac ? frame.guest_pac->auth_code(frame.x[30], modifier, key_b, target)
+                    : key_b ? authenticate<ptrauth_key_asib>(frame.x[30], modifier, target)
+                            : authenticate<ptrauth_key_asia>(frame.x[30], modifier, target);
+    if (!ok)
       return SignResult::authentication_fault;
     frame.x[30] = target;
     frame.pc += 4;
@@ -110,6 +123,11 @@ SignResult step_qarma_sign(uint32_t instruction, ReturnFrame& frame) {
   }
   // An entry frame may sign a zero LR. Signing does not branch to LR.
   if (frame.x[30] && !guest_instruction_address(frame.x[30])) return SignResult::unsupported;
+  if (frame.guest_pac) {
+    frame.x[30] = frame.guest_pac->sign_code(frame.x[30], modifier, instruction != paciasppc);
+    frame.pc += 4;
+    return SignResult::signed_lr;
+  }
   void* signed_lr = instruction == paciasppc
       ? ptrauth_sign_unauthenticated(lr, ptrauth_key_asia, modifier)
       : ptrauth_sign_unauthenticated(lr, ptrauth_key_asib, modifier);

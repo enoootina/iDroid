@@ -143,7 +143,7 @@ void quiescent_tick() {
     quiescent::publish(counter, g_shared->pace, step, cntvct);
 }
 
-void install() {
+void install(bool allow_direct_time) {
   const int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-commpage", 1 /*MFD_CLOEXEC*/));
   void* shared = fd >= 0 && ftruncate(fd, kSharedSize) == 0
                      ? mmap(g_shared, kSharedSize, PROT_READ | PROT_WRITE, MAP_SHARED | (g_shared ? MAP_FIXED : 0), fd, 0)
@@ -188,7 +188,7 @@ void install() {
   }
   // The A15 timebase is also used by Swift when it converts task deadlines to ticks.
   // Only let the guest read the hardware counter directly when its frequency matches.
-  const bool direct = host_rate == kFrequency;
+  const bool direct = allow_direct_time && host_rate == kFrequency;
   put<uint64_t>(rw, 0x088, direct ? kFrequency - boot_counter : 0);
   put<uint8_t>(rw, 0x090, direct ? 1 : 0);  // USER_TIMEBASE_SPEC or USER_TIMEBASE_NONE
   put<uint8_t>(rw, 0x091, 0);                          // no continuous hw clock

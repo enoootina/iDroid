@@ -16,7 +16,7 @@ if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-duo-153 ]]; then GITHUB_RUN_NUMBER=5
 if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-duo-154 ]]; then GITHUB_RUN_NUMBER=54; fi
 export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
 if [[ "${GITHUB_REF_NAME:-}" == codex/duo-thread-pauth ]]; then
-    export VERSION_NAME=Orbit-1.63-test VERSION_CODE=10063
+    export VERSION_NAME=Orbit-1.64-test VERSION_CODE=10064
 fi
 export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -51,6 +51,8 @@ python3 tests/host/orbit_access_test.py
 scripts/build.sh
 scripts/build-fwprep.sh android
 if [[ "${GITHUB_REF_NAME:-}" == codex/duo-thread-pauth ]]; then
+    c++ -std=c++20 -Wall -Wextra -Werror -Ikernel tests/host/duoguestpactest.cpp -o "$probe_classes/guest-pac"
+    "$probe_classes/guest-pac"
     rootlib="$PWD/build/android/libduoroot.so"
     compiler="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
     env GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$compiler" \
@@ -114,6 +116,7 @@ with zipfile.ZipFile('build/orbit-140-base/orbit.apk') as old,zipfile.ZipFile('b
         dst.writestr(x,buf)
     if helper not in dst.namelist(): dst.writestr(helper,rebuilt)
     if os.environ.get('GITHUB_REF_NAME') == 'codex/duo-thread-pauth':
+        dst.write('docs/licenses/QEMU-LGPL-2.1.txt', 'assets/licenses/QEMU-LGPL-2.1.txt', compress_type=zipfile.ZIP_DEFLATED)
         for name, source in [('libikernelduo.so','ikernelduo'),('libduoroot.so','libduoroot.so')]:
             dst.write('build/android/'+source, 'lib/arm64-v8a/'+name, compress_type=zipfile.ZIP_DEFLATED)
     assert len(set(dst.namelist()))==len(dst.namelist())

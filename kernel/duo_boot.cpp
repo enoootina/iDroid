@@ -7,6 +7,8 @@
 #include "duo_placement.h"
 #ifdef IDROID_DUO_SYSTEM_ROOT
 #include "identity.h"
+#include "commpage.h"
+#include "duo_guest_pac.h"
 #include "ipc.h"
 #include "mig.h"
 #include "proc.h"
@@ -45,6 +47,7 @@ struct PlacedImage {
 
 struct BootSession {
 #ifdef IDROID_DUO_SYSTEM_ROOT
+  GuestPac pac;
   std::unique_ptr<SystemRoot> system_root;
 #endif
   int root_fd = -1;
@@ -54,6 +57,7 @@ struct BootSession {
   std::vector<Segment> mappings;
   PlacedImage program, linker;
   bool logged_return = false;
+  bool logged_clock_trap = false;
   uint64_t stack_lo = 0, stack_hi = 0;
 };
 std::unique_ptr<BootSession> session;
@@ -127,6 +131,13 @@ bool access_memory(void* cookie, uint64_t address, void* bytes, size_t count, bo
     error = "bootstrap data write outside the mapped main stack";
     return false;
   }
+#ifdef IDROID_DUO_SYSTEM_ROOT
+  if (boot.system_root && address >= vm::kCommpage && address - vm::kCommpage < vm::kPage &&
+      count <= vm::kPage - (address - vm::kCommpage)) {
+    memcpy(bytes, reinterpret_cast<const void*>(address), count);
+    return true;
+  }
+#endif
   std::span<uint8_t> out(static_cast<uint8_t*>(bytes), count);
   for (const PlacedImage* file : {&boot.linker, &boot.program})
     if (file->covers(address)) return file->image.read_data(file->unslid(address), out, error);
@@ -154,6 +165,8 @@ int boot_system_volume(int volume, int archive) {
   identity::use_release_duo();
   path::set_root(".");
   vm::reserve_all();
+  // The interpreted CPU obtains its virtual timebase through the Mach clock trap.
+  commpage::install(false);
   shm::init();
   ipc::init(1);
   proc::init_first(1);
@@ -178,6 +191,10 @@ int boot_system_volume(int volume, int archive) {
       exe.has_cdhash = true;
       memcpy(exe.cdhash, file.image.cdhash().data(), sizeof exe.cdhash);
     }
+  }
+  if (!boot->pac.initialize()) {
+    logf("DUO_STOP_STAGE=guest_key_initialization errno=%d", errno);
+    return 1;
   }
   session = std::move(boot);
   const char* argv[] = {"/sbin/launchd", nullptr};
@@ -294,6 +311,12 @@ int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& re
   // verified Mach-O provides BTYPE; the native PAC context is independent.
   BootstrapThread thread(entry_pc, sp, session->linker.image.initial_btype());
   std::string error;
+#ifdef IDROID_DUO_SYSTEM_ROOT
+  if (session->system_root) {
+    thread.frame.guest_pac = &session->pac;
+    logf("DUO_GUEST_PAC=QARMA5 keys=5 code_va_bits=39");
+  }
+#endif
   run_bootstrap(thread.frame, session.get(), fetch, error, access_memory, note_retired, &thread.call_stack,
       [](void* cookie, uint64_t pc) {
         auto& boot = *static_cast<BootSession*>(cookie);
@@ -301,7 +324,18 @@ int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& re
           boot.logged_return = true;
           logf("PAUTH_LR_RETURN_RETIRED=1 pc=%#llx", static_cast<unsigned long long>(pc));
         }
-      });
+      }
+#ifdef IDROID_DUO_SYSTEM_ROOT
+      , [](void* cookie, uint64_t pc, uint64_t x16) -> uint64_t {
+        auto& boot = *static_cast<BootSession*>(cookie);
+        if (!boot.logged_clock_trap) {
+          logf("DUO_SVC PC=%#llx immediate=0x80 x16=%#llx", (unsigned long long)pc, (unsigned long long)x16);
+          boot.logged_clock_trap = true;
+        }
+        return commpage::absolute_time();
+      }
+#endif
+      );
   logf("DUO_STOP_STAGE=guest PC=%#llx LAUNCHD_EXECUTED=%u PAUTH_LR_RETURN_RETIRED=%u",
        static_cast<unsigned long long>(thread.frame.pc),
        static_cast<unsigned>(session->program.logged_entry), static_cast<unsigned>(session->logged_return));

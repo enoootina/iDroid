@@ -78,11 +78,57 @@ bool move_wide(uint32_t word, ReturnFrame& frame) {
   return true;
 }
 
+// Subtraction flags for CMP, after truncation to the architectural width.
+void compare(ReturnFrame& frame, uint64_t a, uint64_t b, bool wide) {
+  const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
+  const uint64_t sign = uint64_t{1} << (wide ? 63 : 31);
+  a &= mask;
+  b &= mask;
+  const uint64_t result = (a - b) & mask;
+  frame.nzcv = ((result & sign) ? 8 : 0) | (result == 0 ? 4 : 0) |
+               (a >= b ? 2 : 0) | (((a ^ b) & (a ^ result) & sign) ? 1 : 0);
+}
+
+bool condition(unsigned cond, unsigned flags) {
+  bool n = flags & 8, z = flags & 4, c = flags & 2, v = flags & 1;
+  const bool values[] = {z, c, n, v, c && !z, n == v, n == v && !z, true};
+  return values[cond >> 1] ^ ((cond & 1) && cond != 15);
+}
+
 // A64 ADD/SUB (immediate, no flags), MOV (register alias of ORR), ADR and
 // ADRP. Unimplemented hints can change security state; accept only exact NOP.
 bool sequential(uint32_t word, ReturnFrame& frame) {
   const unsigned rd = word & 31;
-  if ((word & 0x1f800000u) == 0x12000000u) {
+  const unsigned rn = (word >> 5) & 31, rm = (word >> 16) & 31;
+  const uint64_t a = rn == 31 ? 0 : frame.x[rn], b = rm == 31 ? 0 : frame.x[rm];
+  const bool wide = word >> 31;
+  if ((word & 0x7f80001fu) == 0x7100001fu) {
+    compare(frame, rn == 31 ? frame.sp : a, ((word >> 10) & 4095) << ((word & (1u << 22)) ? 12 : 0), wide);
+  } else if ((word & 0x7fe0fc1fu) == 0x6b00001fu) {
+    compare(frame, a, b, wide);
+  } else if ((word & 0x7fe00c00u) == 0x1a800000u) {  // CSEL
+    const uint64_t value = condition((word >> 12) & 15, frame.nzcv) ? a : b;
+    if (rd != 31) frame.x[rd] = wide ? value : uint32_t(value);
+  } else if ((word & 0x7fe0fc00u) == 0x0b000000u) {
+    if (rd != 31) frame.x[rd] = wide ? a + b : uint32_t(a + b);
+  } else if ((word & 0x7f800000u) == 0x53000000u && ((word >> 22) & 1) == wide &&
+             ((word >> 10) & 63) == (wide ? 63u : 31u) && ((word >> 16) & 63) < (wide ? 64u : 32u)) {
+    if (rd != 31) frame.x[rd] = (wide ? a : uint32_t(a)) >> ((word >> 16) & 63);
+  } else if ((word & 0x7e000000u) == 0x34000000u) {
+    uint64_t value = rd == 31 ? 0 : frame.x[rd];
+    if (!wide) value = uint32_t(value);
+    frame.pc += ((value != 0) == bool(word & (1u << 24))) ?
+                   sign_extend((word >> 5) & 0x7ffff, 19) << 2 : 4;
+    return true;
+  } else if ((word & 0x7e000000u) == 0x36000000u) {
+    const unsigned bit = (wide ? 32 : 0) + ((word >> 19) & 31);
+    const bool set = rd != 31 && ((frame.x[rd] >> bit) & 1);
+    frame.pc += set == bool(word & (1u << 24)) ? sign_extend((word >> 5) & 0x3fff, 14) << 2 : 4;
+    return true;
+  } else if ((word & 0xff000010u) == 0x54000000u) {
+    frame.pc += condition(word & 15, frame.nzcv) ? sign_extend((word >> 5) & 0x7ffff, 19) << 2 : 4;
+    return true;
+  } else if ((word & 0x1f800000u) == 0x12000000u) {
     if (!logical_immediate(word, frame)) return false;
   } else if ((word & 0x1f800000u) == 0x12800000u) {
     if (!move_wide(word, frame)) return false;
@@ -190,7 +236,7 @@ bool transfer_pair(uint32_t word, ReturnFrame& frame, void* context, AccessMemor
 
 bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, std::string& error,
                    AccessMemory memory, InstructionRetired retired, CheckedCallStack* stack,
-                   InstructionRetired protected_return) {
+                   InstructionRetired protected_return, MachTimeTrap time_trap) {
   uint32_t word = 0;
   if (!read_instruction(fetch, context, frame.pc, word, error)) {
     error = "instruction fetch at PC " + hex(frame.pc) + " (opcode unavailable): " + error;
@@ -204,11 +250,34 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
     // Unknown or nonzero BTYPE needs landing-pad enforcement.
     if (frame.btype != 0) return stop("unsupported branch-target protection state");
     const uint64_t source_pc = frame.pc;
-    if ((word & 0xffe0001fu) == 0xd4000001u) {
+    bool advanced = false;
+    if (time_trap && word == 0xd4001001u && uint32_t(frame.x[16]) == uint32_t(-3)) {
+      frame.x[0] = time_trap(context, frame.pc, frame.x[16]);
+      frame.pc += 4;
+      advanced = true;
+    } else if (word == 0xd5033fdfu) {  // ISB SY: every guest word is fetched afresh.
+      asm volatile("isb" ::: "memory");
+      frame.pc += 4;
+      advanced = true;
+    } else if ((word & 0xffe0001fu) == 0xd4000001u) {
       return stop("DUO_STOP_REASON=UNSUPPORTED_SVC immediate=" + hex((word >> 5) & 0xffffu) +
                   " x16=" + hex(frame.x[16]));
     }
-    bool advanced = sequential(word, frame);
+    if (!advanced && ((word & 0xffc00000u) == 0x39400000u ||
+                      (word & 0xffe00c00u) == 0x38400000u)) {
+      const unsigned rn = (word >> 5) & 31, rt = word & 31;
+      const uint64_t base = rn == 31 ? frame.sp : frame.x[rn];
+      const uint64_t offset = (word & (1u << 24)) ? (word >> 10) & 0xfff :
+                              sign_extend((word >> 12) & 511, 9);
+      if (rn == 31 && (base & 15)) return stop("misaligned stack pointer");
+      uint8_t value;
+      std::string reason;
+      if (!transfer_data(context, memory, base + offset, 1, &value, 1, false, reason)) return stop(reason);
+      if (rt != 31) frame.x[rt] = value;
+      frame.pc += 4;
+      advanced = true;
+    }
+    if (!advanced) advanced = sequential(word, frame);
     if (!advanced && (word & 0xbf800000u) == 0xb9000000u) {
       std::string reason;
       if (!transfer_word(word, frame, context, memory, reason)) return stop(reason);
@@ -224,7 +293,7 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
       switch (step_qarma_sign(word, frame)) {
         case SignResult::other: break;
         case SignResult::unsupported:
-          if (!frame.host_pac_context) return stop("guest PAC signing context unverified");
+          if (!frame.host_pac_context && !frame.guest_pac) return stop("guest PAC signing context unverified");
           return stop("unsupported return-address signing context or address");
         case SignResult::authentication_fault: return stop("return address authentication fault");
         case SignResult::authenticated_lr:
@@ -261,7 +330,7 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
       switch (step_qarma_return(word, frame, stack)) {
         case ReturnResult::other: return stop("unsupported instruction");
         case ReturnResult::unsupported:
-          if (!frame.host_pac_context)
+          if (!frame.host_pac_context && !frame.guest_pac)
             return stop("unsupported authenticated return (guest PAC context unverified)");
           if (!guard_configured(frame.guarded_stack, stack))
             return stop("unsupported authenticated return (guarded stack unavailable)");

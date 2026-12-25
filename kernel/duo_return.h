@@ -46,6 +46,7 @@ inline bool guard_configured(GuardMode mode, const CheckedCallStack* stack) {
 // state is deliberately unsupported until the executor has filled it in.
 enum class PacMode : uint8_t { unknown, single, dual };
 
+class GuestPac;
 struct ReturnFrame {
   uint64_t x[31]{}, sp{}, pc{};
   GuardMode guarded_stack = GuardMode::unknown;
@@ -55,6 +56,7 @@ struct ReturnFrame {
   bool host_pac_context = false;
   PacMode pac_mode = PacMode::unknown;
   uint8_t nzcv = 0;  // N, Z, C, V in bits 3..0.
+  const GuestPac* guest_pac = nullptr;
 };
 
 enum class ReturnResult : uint32_t { other, unsupported, authentication_fault, returned, guard_fault };
