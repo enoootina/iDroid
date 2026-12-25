@@ -37,6 +37,16 @@ void apply(const char* k, const char* v) {
 
 }  // namespace
 
+#ifdef IDROID_DUO_SYSTEM_ROOT
+void use_release_duo() {
+  apply("machine", "iPhone19,4");
+  apply("os_build", "24B91034");
+  apply("board", "V68AP");
+  apply("target_type", "V68");
+  g_loaded = true;
+}
+#endif
+
 const Identity& get() {
   if (g_loaded) return g_id;
   g_loaded = true;

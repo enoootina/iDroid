@@ -16,7 +16,7 @@ if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-duo-153 ]]; then GITHUB_RUN_NUMBER=5
 if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-duo-154 ]]; then GITHUB_RUN_NUMBER=54; fi
 export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
 if [[ "${GITHUB_REF_NAME:-}" == codex/duo-thread-pauth ]]; then
-    export VERSION_NAME=Orbit-1.61-test VERSION_CODE=10061
+    export VERSION_NAME=Orbit-1.62-test VERSION_CODE=10062
 fi
 export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -50,6 +50,16 @@ cc -fPIC -shared -Wall -Wextra -Werror tests/host/orbit_no_link.c -o "$probe_cla
 python3 tests/host/orbit_access_test.py
 scripts/build.sh
 scripts/build-fwprep.sh android
+if [[ "${GITHUB_REF_NAME:-}" == codex/duo-thread-pauth ]]; then
+    rootlib="$PWD/build/android/libduoroot.so"
+    compiler="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+    env GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$compiler" \
+        sh tools/fwprep/with-apfs.sh build -buildmode=c-shared -tags duoroot -trimpath \
+        -ldflags="-s -w" -o "$rootlib" .
+    cmake -S . -B build/android -DDUO_ROOT_LIBRARY="$rootlib"
+    cmake --build build/android --target ikernelduo
+    "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" build/android/ikernelduo
+fi
 for unit in iokit.cpp ipc.cpp; do
   ninja -C build/android -t deps > build/android/orbit-deps
   grep -F "kernel/$unit" build/android/orbit-deps >/dev/null
@@ -103,6 +113,9 @@ with zipfile.ZipFile('build/orbit-140-base/orbit.apk') as old,zipfile.ZipFile('b
         if x.filename=='assets/revision.txt':buf=(os.environ['GITHUB_SHA']+'\n').encode()
         dst.writestr(x,buf)
     if helper not in dst.namelist(): dst.writestr(helper,rebuilt)
+    if os.environ.get('GITHUB_REF_NAME') == 'codex/duo-thread-pauth':
+        for name, source in [('libikernelduo.so','ikernelduo'),('libduoroot.so','libduoroot.so')]:
+            dst.write('build/android/'+source, 'lib/arm64-v8a/'+name, compress_type=zipfile.ZIP_DEFLATED)
     assert len(set(dst.namelist()))==len(dst.namelist())
 PY
 "$BT/zipalign" -P 16 -f 4 unsigned.apk orbit.apk

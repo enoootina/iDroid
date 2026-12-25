@@ -67,6 +67,7 @@ int map_executable(const char* guest_path, Image* out, bool initial_kernel_exec 
 // Allocates the main thread's stack and writes KernelArgs:
 //   [mh] [argc] argv... 0 envp... 0 apple... 0
 // Returns the initial sp.
+uint64_t main_stack_guard();
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port);
 

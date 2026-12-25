@@ -5,6 +5,13 @@
 #include "duo_image.h"
 #include "duo_open.h"
 #include "duo_placement.h"
+#ifdef IDROID_DUO_SYSTEM_ROOT
+#include "identity.h"
+#include "ipc.h"
+#include "mig.h"
+#include "proc.h"
+#include "shm.h"
+#endif
 #include "duo_segments.h"
 #include "darwin.h"
 #include "fileport.h"
@@ -37,6 +44,9 @@ struct PlacedImage {
 };
 
 struct BootSession {
+#ifdef IDROID_DUO_SYSTEM_ROOT
+  std::unique_ptr<SystemRoot> system_root;
+#endif
   int root_fd = -1;
   ~BootSession() { if (root_fd >= 0) close(root_fd); }
   SystemTrustCache trust, executable_trust;
@@ -126,6 +136,60 @@ bool access_memory(void* cookie, uint64_t address, void* bytes, size_t count, bo
 }  // namespace
 
 void reset_boot() { session.reset(); }
+
+#ifdef IDROID_DUO_SYSTEM_ROOT
+int boot_system_volume(int volume, int archive) {
+  log_init();
+  auto boot = std::make_unique<BootSession>();
+  boot->system_root = std::make_unique<SystemRoot>(volume, archive);
+  if (!*boot->system_root) {
+    logf("DUO_STOP_STAGE=system_volume LAUNCHD_EXECUTED=0 PAUTH_LR_RETURN_RETIRED=0");
+    return 1;
+  }
+  int fd = boot->system_root->open("StaticTrustCache");
+  if (fd < 0) return 1;
+  bool trusted = boot->executable_trust.load(fd, TrustDomain::system_volume);
+  close(fd);
+  if (!trusted) { logf("DUO_STOP_REASON=STATIC_TRUST_CACHE"); return 1; }
+  identity::use_release_duo();
+  path::set_root(".");
+  vm::reserve_all();
+  shm::init();
+  ipc::init(1);
+  proc::init_first(1);
+  const uint32_t main_thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  if (!main_thread_port) { logf("DUO_STOP_REASON=THREAD_PORT"); return 1; }
+  loader::Image exe{};
+  for (bool linker : {false, true}) {
+    auto& file = linker ? boot->linker : boot->program;
+    file.path = linker ? "/usr/lib/dyld" : "/sbin/launchd";
+    std::string error;
+    if (!file.image.open_system(*boot->system_root, linker, boot->executable_trust, error)) {
+      logf("DUO_STOP_STAGE=image file=%s error=%s LAUNCHD_EXECUTED=0 PAUTH_LR_RETURN_RETIRED=0",
+           file.path.c_str(), error.c_str());
+      return 1;
+    }
+    file.base = reserve_image_span(file.image.min_address(), file.image.end_address(), linker,
+                                   file.image.position_independent(), loader::main_stack_guard());
+    if (!file.base) { logf("DUO_STOP_REASON=IMAGE_PLACEMENT file=%s", file.path.c_str()); return 1; }
+    if (!linker) {
+      exe.mh = file.relocated(file.image.header_address());
+      exe.ino = 0x0fffffff0008574aULL;
+      exe.has_cdhash = true;
+      memcpy(exe.cdhash, file.image.cdhash().data(), sizeof exe.cdhash);
+    }
+  }
+  session = std::move(boot);
+  const char* argv[] = {"/sbin/launchd", nullptr};
+  const char* envp[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", nullptr};
+  uint64_t lo, hi;
+  const uint64_t sp = loader::build_stack(exe, argv[0], 1, argv, envp, &lo, &hi, main_thread_port);
+  const auto& linker = session->linker;
+  const uint64_t entry = linker.relocated(linker.image.entry_address());
+  logf("DUO_START_IMAGE=/usr/lib/dyld PC=%#llx SP=%#llx", (unsigned long long)entry, (unsigned long long)sp);
+  enter_bootstrap(entry, sp, lo, hi);
+}
+#endif
 
 void prepare_boot_cache(const char* guest_dir, loader::SharedCache& metadata) {
   auto next = std::make_unique<BootSession>();
@@ -241,6 +305,11 @@ int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& re
   logf("DUO_STOP_STAGE=guest PC=%#llx LAUNCHD_EXECUTED=%u PAUTH_LR_RETURN_RETIRED=%u",
        static_cast<unsigned long long>(thread.frame.pc),
        static_cast<unsigned>(session->program.logged_entry), static_cast<unsigned>(session->logged_return));
+#ifdef IDROID_DUO_SYSTEM_ROOT
+  logf("DUO_GUEST_STOP=%s", error.c_str());
+  _exit(79);
+#else
   fatal("Duo bootstrap stopped: %s", error.c_str());
+#endif
 }
 }  // namespace idroid::duo

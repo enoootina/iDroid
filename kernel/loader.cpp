@@ -1606,6 +1606,8 @@ uint64_t layout_stack_args(uint64_t lo, uint64_t hi, uint64_t exe_mh, const char
 
 }  // namespace
 
+uint64_t main_stack_guard() { return kMainStackGuard; }
+
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
   // iOS: a 1 MiB main stack just below the shared region's neighbourhood; we take 8 MiB.

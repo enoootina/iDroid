@@ -7,6 +7,9 @@ namespace idroid::duo {
 
 // One verified set of backing files per exec, never used by the native mapper.
 void reset_boot();
+#ifdef IDROID_DUO_SYSTEM_ROOT
+int boot_system_volume(int volume, int archive);
+#endif
 void prepare_boot_cache(const char* guest_dir, loader::SharedCache& metadata);
 int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& result,
                     uint64_t stack_guard, bool initial_kernel_exec);

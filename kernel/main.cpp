@@ -36,6 +36,7 @@
 #include "commpage.h"
 #include "loader.h"
 #include "duo_image.h"
+#include "duo_boot.h"
 #include "duo_open.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -108,6 +109,10 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef IDROID_DUO_SYSTEM_ROOT
+  if (argc == 2 && !strcmp(argv[1], "--boot-duo-system")) return duo::boot_system_volume(3, 4);
+  return 2;
+#endif
   const bool release_fds = argc == 2 && !strcmp(argv[1], "--duo-release-fds");
   if (release_fds || (argc == 2 && !strcmp(argv[1], "--duo-volume-fds"))) {
     auto stop_before_guest = [](const char* reason, int code) {

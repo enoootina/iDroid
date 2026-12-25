@@ -136,10 +136,36 @@ func verifiedReleaseVolume(ipsw, volume *os.File, work string) (*image, error) {
 			return nil, err
 		}
 		defer os.Remove(tmp)
-		ref, err = openImage(tmp)
+		// Pin the expanded AEA against a second read from the authenticated ZIP.
+		// Subsequent reads use the index even if the temporary backing changes.
+		member, err := arc.members[duoSystemAEA].Open()
 		if err != nil {
 			return nil, err
 		}
+		whole := sha256.New()
+		count, err := io.Copy(whole, io.LimitReader(member, duoSystemAEASize+1))
+		member.Close()
+		if err != nil {
+			return nil, err
+		}
+		if count != duoSystemAEASize {
+			return nil, fmt.Errorf("expanded OS member size mismatch")
+		}
+		f, err := os.Open(tmp)
+		if err != nil {
+			return nil, err
+		}
+		indexed, err := indexRelease(f, count, fmt.Sprintf("%x", whole.Sum(nil)))
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		ref, err = openImageSource(tmp, indexed, count)
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		ref.file = f
 	}
 	st, err = volume.Stat()
 	if err != nil {

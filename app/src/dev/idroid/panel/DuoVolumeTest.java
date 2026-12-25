@@ -27,7 +27,7 @@ final class DuoVolumeTest {
         this.host = host;
         prefs = host.getSharedPreferences("duo_volume_probe", Context.MODE_PRIVATE);
         Button pick = new Button(host);
-        pick.setText("Проверить образ Duo (.dmg)");
+        pick.setText("Запустить тест загрузки Duo");
         layout.addView(pick);
         pick.setOnClickListener(v -> {
             if (running.get()) { outputStatus("Проверка выполняется"); return; }
@@ -97,10 +97,7 @@ final class DuoVolumeTest {
             FirmwareInstall.sendFirmwareFd(socket, fd, p, () -> false);
             FirmwareInstall.sendFirmwareFd(new File(work, kind + ".sock.ipsw"), firmware, p, () -> false);
             int status = collect(p, log);
-            if (status == 78 && "release-volume".equals(kind)) {
-                log.append("Запуск остановлен до первого гостевого потока: ikernel не подтвердил допуск системного тома.\n");
-                return;
-            }
+            if (status == 79) return; // The guest interpreter emitted the instruction and retirement records.
             if (status != 0) throw new IOException(kind + " (fwprep exit=" + status + ")");
         } finally { p.destroy(); }
     }
@@ -121,7 +118,7 @@ final class DuoVolumeTest {
         if (uri == null || !running.compareAndSet(false,true)) return;
         outputStatus("Сверяю полный IPSW и системный образ. Проверка может занять несколько минут…");
         new Thread(() -> {
-            StringBuilder log = new StringBuilder("Orbit 1.61-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
+            StringBuilder log = new StringBuilder("Orbit 1.62-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
             File work = null;
             try {
                 work = Files.createTempDirectory(host.getCacheDir().toPath(),"duo-test-").toFile();

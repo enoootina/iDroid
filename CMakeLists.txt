@@ -83,3 +83,15 @@ target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
 
 set_source_files_properties(kernel/duo_rebase.cpp kernel/duo_return.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.3-a;-fptrauth-intrinsics")
+
+# Separate executable so loading Go's APFS reader cannot change the address space
+# or signal handling of regular iOS and macOS guests.
+if(DUO_ROOT_LIBRARY)
+  get_target_property(kernel_sources ikernel SOURCES)
+  add_executable(ikernelduo ${kernel_sources})
+  target_compile_definitions(ikernelduo PRIVATE IDROID_DUO_SYSTEM_ROOT)
+  target_include_directories(ikernelduo PRIVATE kernel)
+  add_library(duoroot SHARED IMPORTED)
+  set_target_properties(duoroot PROPERTIES IMPORTED_LOCATION "${DUO_ROOT_LIBRARY}" IMPORTED_NO_SONAME TRUE)
+  target_link_libraries(ikernelduo PRIVATE duoroot)
+endif()

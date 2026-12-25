@@ -147,6 +147,9 @@ BootImage::~BootImage() {
 void BootImage::clear() {
   if (fd_ >= 0) close(fd_);
   fd_ = -1;
+#ifdef IDROID_DUO_SYSTEM_ROOT
+  system_root_ = nullptr;
+#endif
   header_ = entry_ = minimum_ = end_ = 0;
   cdhash_ = {};
   pie_ = false;
@@ -164,6 +167,25 @@ bool BootImage::load(int owned_fd, uint32_t filetype, const SystemTrustCache& tr
   clear();
   return false;
 }
+
+#ifdef IDROID_DUO_SYSTEM_ROOT
+bool BootImage::open_system(const SystemRoot& root, bool linker, const SystemTrustCache& trust, std::string& error) {
+  clear();
+  error.clear();
+  fd_ = root.open(linker ? "usr/lib/dyld" : "sbin/launchd");
+  if (fd_ < 0) return reject(error, "system bootstrap inode unavailable");
+  constexpr int required = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+  const int seals = fcntl(fd_, F_GET_SEALS);
+  if (seals < 0 || (seals & required) != required) {
+    clear();
+    return reject(error, "mutable release file");
+  }
+  system_root_ = &root;
+  if (parse(linker ? kDylinker : kExecute, trust, error, !linker)) return true;
+  clear();
+  return false;
+}
+#endif
 
 bool BootImage::parse(uint32_t filetype, const SystemTrustCache& trust, std::string& error, bool kernel_parent) {
   struct stat st{};
@@ -217,12 +239,15 @@ bool BootImage::parse(uint32_t filetype, const SystemTrustCache& trust, std::str
     if (category == 2) {
       if (!matches_boot_file(fd_, filetype, st.st_size))
         return reject(error, "Duo bootstrap executable SHA-256 or size mismatch");
-      return reject(error, kMissingVolumeProvenance);
+#ifdef IDROID_DUO_SYSTEM_ROOT
+      if (!system_root_)
+#endif
+        return reject(error, kMissingVolumeProvenance);
+    } else {
+      error = "Duo executable requires launch constraint category " + std::to_string(category);
+      return false;
     }
-    error = "Duo executable requires launch constraint category " + std::to_string(category);
-    return false;
-  }
-  if (!trust.contains_unrestricted(cdhash_)) return reject(error, "Duo executable absent from release trust cache");
+  } else if (!trust.contains_unrestricted(cdhash_)) return reject(error, "Duo executable absent from release trust cache");
   std::array<uint8_t, macho::kHeaderSize> signed_header{};
   if (!pages_.read(fd_, 0, signed_header, error)) return false;
   if (raw != signed_header) return reject(error, "Duo executable header changed while verifying");

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "duo_pages.h"
+#include "duo_system_root.h"
 
 namespace idroid::duo {
 
@@ -21,6 +22,9 @@ class BootImage {
   // Takes ownership of the descriptor, including on failure. A failed load
   // leaves the image empty. Only MH_EXECUTE and MH_DYLINKER are accepted.
   bool load(int owned_fd, uint32_t filetype, const SystemTrustCache& trust, std::string& error, bool kernel_parent = false);
+#ifdef IDROID_DUO_SYSTEM_ROOT
+  bool open_system(const SystemRoot& root, bool linker, const SystemTrustCache& trust, std::string& error);
+#endif
   uint64_t header_address() const { return header_; }
   bool has_entry() const { return has_entry_; }
   uint64_t entry_address() const { return entry_; }
@@ -44,6 +48,9 @@ class BootImage {
   const Mapping* mapping_at(uint64_t address) const;
   void clear();
   bool parse(uint32_t filetype, const SystemTrustCache& trust, std::string& error, bool kernel_parent);
+#ifdef IDROID_DUO_SYSTEM_ROOT
+  const SystemRoot* system_root_ = nullptr;
+#endif
   int fd_ = -1;
   CodePages pages_;
   CdHash cdhash_{};

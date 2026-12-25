@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
@@ -129,12 +130,18 @@ func checkDuoDocument(kind, socket, dest string) error {
 			return err
 		}
 		defer archive.Close()
-		ref, err := verifiedReleaseVolume(archive, f, dest)
+		self, err := os.Executable()
 		if err != nil {
 			return err
 		}
-		defer ref.Close()
-		return checkDuoVolumeSource(f, archive, ref, dest)
+		lib := filepath.Dir(self)
+		cmd := exec.Command(filepath.Join(lib, "libikernelduo.so"), "--boot-duo-system")
+		cmd.Dir = dest
+		cmd.ExtraFiles = []*os.File{f, archive}
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		cmd.Env = append(os.Environ(), "LD_LIBRARY_PATH="+lib)
+		return cmd.Run()
 	}
 	if kind == "live-volume" {
 		return checkDuoVolumeFD(f, dest)
