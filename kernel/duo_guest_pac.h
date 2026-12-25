@@ -45,18 +45,35 @@ class GuestPac {
   bool ready() const { return ready_; }
   // Virtual EL0 instruction address regime: TTBR0, 39 VA bits, TBI off.
   // PAuth2 retains the range selector at bit 55. All executable guest VMAs
-  // are in the lower range. DA, DB and GA are reserved for their own opcodes.
+  // are in the lower range. Data and generic instructions select their own keys.
   static constexpr uint64_t va_mask = (uint64_t{1} << 39) - 1;
   static constexpr uint64_t pac_mask = ~(va_mask | (uint64_t{1} << 55));
-  uint64_t sign_code(uint64_t address, uint64_t modifier, bool key_b) const {
-    auto pac = qarma::pauth_computepac_architected(address, modifier, keys_[key_b ? IB : IA], false);
-    return address ^ (pac & pac_mask);
+  // The interpreted bootstrap uses the same untagged VA regime for code and data.
+  static uint64_t strip(uint64_t value) {
+    return (value & (uint64_t{1} << 55)) ? value | pac_mask : value & ~pac_mask;
   }
-  bool auth_code(uint64_t signed_value, uint64_t modifier, bool key_b, uint64_t& target) const {
-    const uint64_t candidate = signed_value & va_mask;
-    if (sign_code(candidate, modifier, key_b) != signed_value) return false;
-    target = candidate;
+  uint64_t sign(uint64_t value, uint64_t modifier, Key key) const {
+    // AddPAC with FEAT_PAuth2 and TBI off. Bit 63 selects the input range;
+    // bit 55 carries it in the signed representation.
+    const bool upper = value >> 63;
+    const uint64_t extended = upper ? value | ~va_mask : value & va_mask;
+    uint64_t pac = qarma::pauth_computepac_architected(extended, modifier, keys_[key], false);
+    return (value & va_mask) | ((pac ^ value) & pac_mask) | (uint64_t(upper) << 55);
+  }
+  bool auth(uint64_t value, uint64_t modifier, Key key, uint64_t& target) const {
+    const uint64_t original = strip(value);
+    if (sign(original, modifier, key) != value) return false;
+    target = original;
     return true;
+  }
+  uint64_t generic(uint64_t value, uint64_t modifier) const {
+    return qarma::pauth_computepac_architected(value, modifier, keys_[GA], false) & 0xffffffff00000000ull;
+  }
+  uint64_t sign_code(uint64_t address, uint64_t modifier, bool key_b) const {
+    return sign(address, modifier, key_b ? IB : IA);
+  }
+  bool auth_code(uint64_t value, uint64_t modifier, bool key_b, uint64_t& target) const {
+    return auth(value, modifier, key_b ? IB : IA, target);
   }
  private:
   std::array<qarma::ARMPACKey, 5> keys_{};

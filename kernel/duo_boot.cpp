@@ -314,6 +314,7 @@ int open_boot_image(const char* guest_path, uint32_t filetype, loader::Image& re
 #ifdef IDROID_DUO_SYSTEM_ROOT
   if (session->system_root) {
     thread.frame.guest_pac = &session->pac;
+    thread.frame.pac_mode = PacMode::single;  // Fresh virtual EL0 exec, PSTATE.PACM clear.
     logf("DUO_GUEST_PAC=QARMA5 keys=5 code_va_bits=39");
   }
 #endif

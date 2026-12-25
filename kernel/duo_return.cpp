@@ -13,10 +13,10 @@ bool guest_instruction_address(uint64_t address) {
   return !(address & 3) && vm::range_in_guest(address, 4);
 }
 
-bool supported_context(const ReturnFrame& frame) {
+bool supported_context(const ReturnFrame& frame, bool implicit_landing = false) {
   return (frame.guest_pac ? frame.guest_pac->ready() : frame.host_pac_context && return_keys_available()) &&
          (frame.guarded_stack == GuardMode::disabled || frame.guarded_stack == GuardMode::checked) &&
-         frame.btype == 0 &&
+         (frame.btype == 0 || implicit_landing) &&
          guest_instruction_address(frame.pc);
 }
 
@@ -97,7 +97,9 @@ SignResult step_qarma_sign(uint32_t instruction, ReturnFrame& frame) {
   const bool aut_reg = (instruction & 0xfffff81fu) == 0xdac1901eu;
   if (!aut_reg && !aut_imm && !implicit && instruction != paciasppc && instruction != pacibsppc) return SignResult::other;
   if (implicit && frame.pac_mode == PacMode::unknown) return SignResult::unsupported;
-  if (!supported_context(frame))
+  const bool implicit_landing = frame.guest_pac && (instruction == paciasppc || instruction == pacibsppc) &&
+                                (frame.btype == 1 || frame.btype == 2);
+  if (!supported_context(frame, implicit_landing))
     return SignResult::unsupported;
 
   void* lr = reinterpret_cast<void*>(frame.x[30]);
@@ -124,6 +126,7 @@ SignResult step_qarma_sign(uint32_t instruction, ReturnFrame& frame) {
   // An entry frame may sign a zero LR. Signing does not branch to LR.
   if (frame.x[30] && !guest_instruction_address(frame.x[30])) return SignResult::unsupported;
   if (frame.guest_pac) {
+    frame.btype = 0;
     frame.x[30] = frame.guest_pac->sign_code(frame.x[30], modifier, instruction != paciasppc);
     frame.pc += 4;
     return SignResult::signed_lr;

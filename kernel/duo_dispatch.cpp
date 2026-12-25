@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "duo_dispatch.h"
 #include "duo_simd.h"
+#include "duo_pointer.h"
 #include "vm.h"
 
 #include <charconv>
@@ -103,13 +104,39 @@ bool sequential(uint32_t word, ReturnFrame& frame) {
   const unsigned rn = (word >> 5) & 31, rm = (word >> 16) & 31;
   const uint64_t a = rn == 31 ? 0 : frame.x[rn], b = rm == 31 ? 0 : frame.x[rm];
   const bool wide = word >> 31;
-  if ((word & 0x7f80001fu) == 0x7100001fu) {
-    compare(frame, rn == 31 ? frame.sp : a, ((word >> 10) & 4095) << ((word & (1u << 22)) ? 12 : 0), wide);
+  if ((word & 0x7f800000u) == 0x71000000u) {  // SUBS immediate, including CMP
+    uint64_t base = rn == 31 ? frame.sp : a;
+    uint64_t imm = ((word >> 10) & 4095) << ((word & (1u << 22)) ? 12 : 0);
+    compare(frame, base, imm, wide);
+    if (rd != 31) frame.x[rd] = wide ? base - imm : uint32_t(base - imm);
+  } else if ((word & 0x7fe00410u) == 0x7a400000u) {  // CCMP immediate or register
+    if (condition((word >> 12) & 15, frame.nzcv))
+      compare(frame, a, (word & (1u << 11)) ? rm : b, wide);
+    else frame.nzcv = word & 15;
   } else if ((word & 0x7fe0fc1fu) == 0x6b00001fu) {
     compare(frame, a, b, wide);
   } else if ((word & 0x7fe00c00u) == 0x1a800000u) {  // CSEL
     const uint64_t value = condition((word >> 12) & 15, frame.nzcv) ? a : b;
     if (rd != 31) frame.x[rd] = wide ? value : uint32_t(value);
+  } else if ((word & 0x7fa00000u) == 0x13800000u && ((word >> 22) & 1) == wide) { // EXTR
+    const unsigned shift = (word >> 10) & 63, width = wide ? 64 : 32;
+    if (shift >= width) return false;
+    uint64_t value = (wide ? b : uint32_t(b)) >> shift;
+    if (shift) value |= a << (width - shift);
+    if (rd != 31) frame.x[rd] = wide ? value : uint32_t(value);
+  } else if ((word & 0x7fe08000u) == 0x1b000000u) {  // MADD, including MUL
+    const unsigned acc = (word >> 10) & 31;
+    const uint64_t value = a * b + (acc == 31 ? 0 : frame.x[acc]);
+    if (rd != 31) frame.x[rd] = wide ? value : uint32_t(value);
+  } else if ((word & 0xffe08000u) == 0x9ba00000u) {  // UMADDL, including UMULL
+    const unsigned acc = (word >> 10) & 31;
+    if (rd != 31) frame.x[rd] = uint64_t(uint32_t(a)) * uint32_t(b) + (acc == 31 ? 0 : frame.x[acc]);
+  } else if ((word & 0xffe0e000u) == 0x9a002000u) {  // ADDPT
+    const uint64_t base = rn == 31 ? frame.sp : a;
+    const uint64_t result = base + (b << ((word >> 10) & 7));
+    // Stop before retirement when the checked arithmetic requires poisoning.
+    if ((base ^ result) >> 56) return false;
+    (rd == 31 ? frame.sp : frame.x[rd]) = result;
   } else if ((word & 0x7fe0fc00u) == 0x0b000000u) {
     if (rd != 31) frame.x[rd] = wide ? a + b : uint32_t(a + b);
   } else if ((word & 0x7f800000u) == 0x53000000u && ((word >> 22) & 1) == wide &&
@@ -181,7 +208,7 @@ bool transfer_word(uint32_t word, ReturnFrame& frame, void* context, AccessMemor
   const unsigned rn = (word >> 5) & 31;
   const unsigned rt = word & 31;
   const uint64_t base = rn == 31 ? frame.sp : frame.x[rn];
-  const size_t width = (word & (1u << 30)) ? 8 : 4;
+  const size_t width = size_t{1} << (word >> 30);
   const uint64_t offset = ((word >> 10) & 0xfffu) * width;
   if ((rn == 31 && (base & 15)) || base > UINT64_MAX - offset) {
     error = "misaligned stack pointer or address overflow";
@@ -249,7 +276,7 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
       return false;
     };
     // Unknown or nonzero BTYPE needs landing-pad enforcement.
-    if (frame.btype != 0) return stop("unsupported branch-target protection state");
+    if (frame.btype && (!frame.guest_pac || !valid_indirect_landing(frame.btype, word))) return stop("unsupported branch-target protection state");
     const uint64_t source_pc = frame.pc;
     bool advanced = false;
     if (time_trap && word == 0xd4001001u && uint32_t(frame.x[16]) == uint32_t(-3)) {
@@ -263,6 +290,43 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
     } else if ((word & 0xffe0001fu) == 0xd4000001u) {
       return stop("DUO_STOP_REASON=UNSUPPORTED_SVC immediate=" + hex((word >> 5) & 0xffffu) +
                   " x16=" + hex(frame.x[16]));
+    }
+    if (!advanced && (word & 0x3fa00c00u) == 0x38200800u && (word & (1u << 14))) {
+      // Register offset: UXTW, LSL, SXTW or SXTX, optionally scaled.
+      const unsigned rn = (word >> 5) & 31, rt = word & 31, rm = (word >> 16) & 31;
+      const uint64_t base = rn == 31 ? frame.sp : frame.x[rn];
+      if (rn == 31 && (base & 15)) return stop("misaligned stack pointer");
+      uint64_t offset = rm == 31 ? 0 : frame.x[rm];
+      if (!(word & (1u << 13))) offset = (word & (1u << 15)) ? uint64_t(int64_t(int32_t(offset))) : uint32_t(offset);
+      const unsigned size = word >> 30;
+      if (word & (1u << 12)) offset <<= size;
+      const bool load = word & (1u << 22);
+      uint64_t value = !load && rt != 31 ? frame.x[rt] : 0;
+      std::string reason;
+      if (!transfer_data(context, memory, base + offset, 1, &value, size_t{1} << size, !load, reason))
+        return stop(reason);
+      if (load && rt != 31) frame.x[rt] = value;
+      frame.pc += 4;
+      advanced = true;
+    }
+    if (!advanced && (word & 0x3fa00000u) == 0x38000000u && ((word >> 10) & 3) != 2) {
+      // Integer unscaled, pre-index and post-index accesses.
+      unsigned rn = (word >> 5) & 31, rt = word & 31, mode = (word >> 10) & 3;
+      uint64_t& base = rn == 31 ? frame.sp : frame.x[rn];
+      int offset = int(((word >> 12) & 511) ^ 256) - 256;
+      uint64_t indexed, value = rt == 31 ? 0 : frame.x[rt];
+      if (mode && rn == rt && rn != 31) return stop("overlapping writeback registers");
+      if ((rn == 31 && (base & 15)) || __builtin_add_overflow(base, offset, &indexed))
+        return stop("misaligned stack pointer or address overflow");
+      const bool load = word & (1u << 22);
+      if (load) value = 0;
+      std::string reason;
+      if (!transfer_data(context, memory, mode == 1 ? base : indexed, 1, &value,
+                         size_t{1} << (word >> 30), !load, reason)) return stop(reason);
+      if (load && rt != 31) frame.x[rt] = value;
+      if (mode) base = indexed;
+      frame.pc += 4;
+      advanced = true;
     }
     if (!advanced && ((word & 0xffc00000u) == 0x39400000u ||
                       (word & 0xffe00c00u) == 0x38400000u)) {
@@ -286,8 +350,15 @@ bool run_bootstrap(ReturnFrame& frame, void* context, FetchInstruction fetch, st
         case SimdResult::other: break;
       }
     }
+    if (!advanced) {
+      std::string reason;
+      auto result = step_pointer(word, frame, stack, reason);
+      if (result == PointerStep::fault) return stop(reason);
+      advanced = result != PointerStep::other;
+      // The PAuth_LR counter is emitted only by the explicit LR-return path.
+    }
     if (!advanced) advanced = sequential(word, frame);
-    if (!advanced && (word & 0xbf800000u) == 0xb9000000u) {
+    if (!advanced && (word & 0x3f800000u) == 0x39000000u) {
       std::string reason;
       if (!transfer_word(word, frame, context, memory, reason)) return stop(reason);
       advanced = true;

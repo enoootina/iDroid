@@ -118,7 +118,7 @@ final class DuoVolumeTest {
         if (uri == null || !running.compareAndSet(false,true)) return;
         outputStatus("Сверяю полный IPSW и системный образ. Проверка может занять несколько минут…");
         new Thread(() -> {
-            StringBuilder log = new StringBuilder("Orbit 1.65-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
+            StringBuilder log = new StringBuilder("Orbit 1.66-test · Duo 24B91034 · ").append(android.os.Build.MODEL).append('\n');
             File work = null;
             try {
                 work = Files.createTempDirectory(host.getCacheDir().toPath(),"duo-test-").toFile();

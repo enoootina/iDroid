@@ -16,7 +16,7 @@ if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-duo-153 ]]; then GITHUB_RUN_NUMBER=5
 if [[ "${GITHUB_REF_NAME:-}" == codex/orbit-duo-154 ]]; then GITHUB_RUN_NUMBER=54; fi
 export VERSION_NAME="Orbit-1.$GITHUB_RUN_NUMBER" VERSION_CODE=$((10000+GITHUB_RUN_NUMBER))
 if [[ "${GITHUB_REF_NAME:-}" == codex/duo-thread-pauth ]]; then
-    export VERSION_NAME=Orbit-1.65-test VERSION_CODE=10065
+    export VERSION_NAME=Orbit-1.66-test VERSION_CODE=10066
 fi
 export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -53,6 +53,8 @@ scripts/build-fwprep.sh android
 if [[ "${GITHUB_REF_NAME:-}" == codex/duo-thread-pauth ]]; then
     c++ -std=c++20 -Wall -Wextra -Werror -Ikernel tests/host/duoguestpactest.cpp -o "$probe_classes/guest-pac"
     "$probe_classes/guest-pac"
+    c++ -std=c++20 -Wall -Wextra -Werror -Ikernel tests/host/duopointertest.cpp kernel/duo_pointer.cpp -o "$probe_classes/guest-pointer"
+    "$probe_classes/guest-pointer"
     rootlib="$PWD/build/android/libduoroot.so"
     compiler="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
     env GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$compiler" \

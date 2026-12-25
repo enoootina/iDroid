@@ -263,7 +263,7 @@ def build(cpu, tmp):
         "-Wl,--gc-sections,-u,begin,-u,consume_test_record,-u,dispatch_fresh_exec,-Ttext=0x100000,-e,dispatch_test",
         "-I", fixture.KERNEL, wrapper, asm,
         "-Wl,--wrap=memcpy,--wrap=memmove,--wrap=memset,--wrap=strlen",
-        fixture.KERNEL / "duo_simd.cpp", fixture.KERNEL / "duo_dispatch.cpp", fixture.KERNEL / "duo_return.cpp", "-o", output,
+        fixture.KERNEL / "duo_pointer.cpp", fixture.KERNEL / "duo_simd.cpp", fixture.KERNEL / "duo_dispatch.cpp", fixture.KERNEL / "duo_return.cpp", "-o", output,
     ], check=True)
     with output.open("rb") as stream:
         elf = ELFFile(stream)
